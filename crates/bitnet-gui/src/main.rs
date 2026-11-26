@@ -310,7 +310,6 @@ impl StartupVisibility {
 #[derive(Debug, Clone, Copy)]
 enum SettingFlag {
     StartHidden,
-    UserAutostart,
     GuiAutostart,
     CheckUpdates,
     AutoUpdate,
@@ -324,6 +323,19 @@ enum NumericSetting {
     RequestTimeout,
     LogRetention,
     HistoryRetention,
+}
+
+impl NumericSetting {
+    fn widget_id(self) -> &'static str {
+        match self {
+            Self::StatusInterval => "setting-status-interval",
+            Self::HealthInterval => "setting-health-interval",
+            Self::RetryMaximum => "setting-retry-maximum",
+            Self::RequestTimeout => "setting-request-timeout",
+            Self::LogRetention => "setting-log-retention",
+            Self::HistoryRetention => "setting-history-retention",
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -342,14 +354,12 @@ enum Confirmation {
     DeleteAccount(String),
     DeleteRule(String),
     DeleteProfile(String),
-    Shutdown,
     Maintenance(MaintenanceAction),
     Ipv6Repair(Ipv6RepairRequest),
     ClearLogs {
         scope: Scope,
         bytes: u64,
     },
-    PersonalMode,
 }
 
 impl Confirmation {
@@ -367,10 +377,7 @@ impl Confirmation {
                             | MaintenanceAction::ResetIpv6Stack
                     )
             }
-            Self::DeleteRule(_)
-            | Self::DeleteProfile(_)
-            | Self::Shutdown
-            | Self::ClearLogs { .. } => true,
+            Self::DeleteRule(_) | Self::DeleteProfile(_) | Self::ClearLogs { .. } => true,
             _ => false,
         }
     }
@@ -517,6 +524,7 @@ enum Message {
     Navigate(Page),
     ModeChanged(Mode),
     ServiceObserved(bitnet_core::ServiceStatus),
+    StartupMigration(Result<(), AppError>),
     SetServiceAutostart(bool),
     SwitchPersonal,
     ShowAdvancedChanged(bool),
@@ -544,8 +552,10 @@ enum Message {
     NetworkTab(NetworkSection),
     NetworkPage(usize),
     BeginRule,
-    SaveSettings,
-    RevertSettings,
+    CommitNumber(u64),
+    CheckNumberFocus,
+    NumberFocus(u64, bool),
+    SubmitNumber,
     Run(Command),
     Ask(Confirmation),
     Confirm,
@@ -791,7 +801,6 @@ struct App {
     network_section: NetworkSection,
     health_detail: Option<HealthDetail>,
     native_service: Option<bitnet_core::ServiceStatus>,
-    personal_after_stop: bool,
     network_offset: usize,
     notice: Option<(bool, String)>,
     notice_until: Option<Instant>,
@@ -803,6 +812,8 @@ struct App {
     pending_settings: bool,
     pending_account_settings: Option<Settings>,
     credential_request: Option<CredentialRequest>,
+    number_edit: Option<NumericSetting>,
+    settings_due: bool,
     settings_epoch: u64,
     saved_epoch: u64,
     request_epoch: u64,
@@ -826,8 +837,13 @@ struct App {
 
 impl App {
     fn new(startup: Startup) -> (Self, Task<Message>) {
-        let mode = startup.mode;
-        let client = Client::new(mode.into());
+        let preferred = Client::frontend_scope(&Client::service_status());
+        let mode = if preferred == Scope::System && !preview_only() {
+            Mode::System
+        } else {
+            startup.mode
+        };
+        let client = Client::frontend(mode.into());
         let tray = tray::Tray::new().ok();
         let mut app = Self {
             client,
@@ -862,7 +878,6 @@ impl App {
             network_section: NetworkSection::Adapters,
             health_detail: None,
             native_service: None,
-            personal_after_stop: false,
             network_offset: 0,
             notice: None,
             notice_until: None,
@@ -874,6 +889,8 @@ impl App {
             pending_settings: false,
             pending_account_settings: None,
             credential_request: None,
+            number_edit: None,
+            settings_due: false,
             settings_epoch: 0,
             saved_epoch: 0,
             request_epoch: 0,
@@ -893,6 +910,12 @@ impl App {
             trust_offset: 0,
         };
         let mut tasks = vec![Self::connect(app.client.clone()), Self::observe_service()];
+        if !preview_only() {
+            tasks.push(Task::perform(
+                Client::retire_legacy_personal_autostart(),
+                Message::StartupMigration,
+            ));
+        }
         if cfg!(windows) && !preview_only() {
             tasks.push(Self::observe_ipv6_stack_reset());
         }
@@ -904,15 +927,7 @@ impl App {
 
     fn connect(client: Client) -> Task<Message> {
         Task::perform(
-            async move {
-                match client.status().await {
-                    Ok(snapshot) => Ok(snapshot),
-                    Err(_) => {
-                        client.ensure_running().await?;
-                        client.status().await
-                    }
-                }
-            },
+            async move { client.connect_frontend(true).await },
             Message::Connected,
         )
     }
@@ -1136,7 +1151,12 @@ impl App {
         } else {
             "BitNet"
         };
-        format!("{app} · {}", self.page.label(self.english()))
+        let advanced = if self.show_advanced {
+            self.t(" 高级模式", " Advanced mode")
+        } else {
+            ""
+        };
+        format!("{app}{advanced} · {}", self.page.label(self.english()))
     }
     fn theme(&self, _: window::Id) -> Option<Theme> {
         match self.appearance {
@@ -1159,6 +1179,17 @@ impl App {
                 Subscription::none()
             },
             window::close_requests().map(Message::WindowCloseRequested),
+            iced::event::listen_with(|event, _, _| match event {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                ))
+                | iced::Event::Keyboard(iced::keyboard::Event::KeyReleased {
+                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Tab),
+                    ..
+                }) => Some(Message::CheckNumberFocus),
+                iced::Event::Window(window::Event::Unfocused) => Some(Message::SubmitNumber),
+                _ => None,
+            }),
             iced::keyboard::listen().filter_map(|event| match event {
                 iced::keyboard::Event::KeyPressed {
                     key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape),
@@ -1304,8 +1335,44 @@ impl App {
             .or_else(|| self.snapshot.as_ref().map(|s| &s.service))
     }
     fn observe_service() -> Task<Message> {
-        Task::perform(async { Client::service_status() }, Message::ServiceObserved)
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(Client::service_status)
+                    .await
+                    .unwrap_or_else(|_| bitnet_core::ServiceStatus {
+                        installed: true,
+                        detail: Some("Service query was interrupted".into()),
+                        ..Default::default()
+                    })
+            },
+            Message::ServiceObserved,
+        )
     }
+    fn supports_ipv6_observation(&self) -> bool {
+        self.snapshot_current
+            && self.snapshot.as_ref().is_some_and(|snapshot| {
+                snapshot
+                    .capabilities
+                    .iter()
+                    .any(|capability| capability == "observe_ipv6")
+            })
+    }
+
+    fn refresh_view_ipv6(&self) -> Task<Message> {
+        if !self.supports_ipv6_observation() {
+            return Task::none();
+        }
+        let client = self.client.clone();
+        Task::future(async move {
+            client
+                .command(Command::ObserveIpv6 {
+                    check_external: true,
+                })
+                .await
+        })
+        .discard()
+    }
+
     fn can_read_log_size(&self) -> bool {
         self.snapshot_current
             && !self.busy
@@ -1330,10 +1397,25 @@ impl App {
         }
         self.polling = true;
         let epoch = self.request_epoch;
+        let visible = self.window.is_some();
+        #[cfg(windows)]
+        let visible = visible && !self.window_hidden;
+        let observe_ipv6 = self.page == Page::Status && visible && self.supports_ipv6_observation();
         Task::perform(
             {
                 let client = self.client.clone();
-                async move { client.status().await }
+                async move {
+                    if observe_ipv6 {
+                        client
+                            .command(Command::ObserveIpv6 {
+                                check_external: false,
+                            })
+                            .await?
+                            .snapshot()
+                    } else {
+                        client.status().await
+                    }
+                }
             },
             move |result| Message::Refreshed(epoch, result),
         )
@@ -1504,6 +1586,12 @@ impl App {
         })
     }
     fn save_settings(&mut self) -> Task<Message> {
+        if self.busy || !self.snapshot_current {
+            self.settings_due = self.draft.dirty;
+            return Task::none();
+        }
+        self.settings_due = false;
+        self.number_edit = None;
         match self.draft.validated(self.english()) {
             Ok(settings) => {
                 // Edits belong to the revision they started from. A later status
@@ -1515,6 +1603,9 @@ impl App {
                 })
             }
             Err(error) => {
+                if let Some(snapshot) = &self.snapshot {
+                    self.draft = SettingsDraft::new(snapshot.settings.clone());
+                }
                 self.error(error);
                 Task::none()
             }
@@ -1580,7 +1671,13 @@ impl App {
                 } else {
                     Self::observe_service()
                 };
-                let status = self.refresh();
+                let status = if !self.snapshot_current && !self.busy && !self.connecting {
+                    self.request_epoch = self.request_epoch.wrapping_add(1);
+                    self.connecting = true;
+                    Self::connect(self.client.clone())
+                } else {
+                    self.refresh()
+                };
                 let notification = self
                     .pending_notification
                     .take()
@@ -1595,7 +1692,13 @@ impl App {
                 let update = self.check_desktop_update(CheckTrigger::Scheduled);
                 let log_size = self.refresh_settings_log_size();
                 let ipv6_recheck = self.recheck_ipv6_after_boot();
+                let settings = if self.settings_due {
+                    self.save_settings()
+                } else {
+                    Task::none()
+                };
                 Task::batch([
+                    settings,
                     status,
                     service,
                     notification,
@@ -1641,11 +1744,17 @@ impl App {
                 let hidden = self
                     .startup_visibility
                     .hidden(tray_available, &self.draft.settings);
-                if self.window.is_none() && !hidden {
+                let window = if self.window.is_none() && !hidden {
                     self.open_window()
                 } else {
                     Task::none()
-                }
+                };
+                let ipv6 = if self.window.is_some() && !hidden && self.page == Page::Status {
+                    self.refresh_view_ipv6()
+                } else {
+                    Task::none()
+                };
+                Task::batch([window, ipv6])
             }
             Message::Refreshed(epoch, result) => {
                 self.polling = false;
@@ -1670,8 +1779,12 @@ impl App {
                 let expected_account_settings = self.pending_account_settings.take();
                 match result {
                     Ok(ReplyData::Snapshot(snapshot)) => {
-                        if self.pending_settings && self.saved_epoch == self.settings_epoch {
-                            self.draft.dirty = false;
+                        if self.pending_settings {
+                            if self.saved_epoch == self.settings_epoch {
+                                self.draft.dirty = false;
+                            } else {
+                                self.draft.settings.revision = snapshot.settings.revision;
+                            }
                         }
                         // Rebase only the revision produced by our account
                         // write. A poll or a different settings write must
@@ -1768,10 +1881,24 @@ impl App {
                     Err(error) if credential_request.is_some() => {
                         self.show_notice(true, error.message)
                     }
-                    Err(error) => self.error(error),
+                    Err(error) => {
+                        if self.pending_settings {
+                            self.draft.dirty = false;
+                            self.number_edit = None;
+                            self.settings_due = false;
+                            if let Some(snapshot) = self.snapshot.clone() {
+                                self.apply_snapshot(snapshot);
+                            }
+                        }
+                        self.error(error);
+                    }
                 }
                 self.pending_settings = false;
-                self.refresh()
+                if self.settings_due {
+                    self.save_settings()
+                } else {
+                    self.refresh()
+                }
             }
             Message::Navigate(page) if page.requires_advanced() && !self.show_advanced => {
                 Task::none()
@@ -1803,7 +1930,12 @@ impl App {
                 Page::Settings => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    self.settings_tab_entered()
+                    Task::batch([self.settings_tab_entered(), Self::observe_service()])
+                }
+                Page::Status => {
+                    self.enabling_automatic = false;
+                    self.page = page;
+                    self.refresh_view_ipv6()
                 }
                 _ => {
                     self.enabling_automatic = false;
@@ -1813,7 +1945,6 @@ impl App {
             },
             Message::MaintenanceCompleted(result) => {
                 self.busy = false;
-                let personal = std::mem::take(&mut self.personal_after_stop) && result.is_ok();
                 match result {
                     Ok(result) => {
                         let message = if result.details["ipv6_renewed"] == true {
@@ -1833,54 +1964,61 @@ impl App {
                     }
                     Err(error) => self.error(error),
                 }
-                let status = if personal {
-                    self.update(Message::ModeChanged(Mode::User))
-                } else {
-                    self.refresh()
-                };
-                Task::batch([status, Self::observe_service()])
+                Self::observe_service()
             }
             Message::ServiceObserved(service) => {
+                let scope = Client::frontend_scope(&service);
+                let reliable = service.detail.is_none() || service.running || !service.installed;
                 self.native_service = Some(service);
+                if !reliable
+                    || preview_only()
+                    || self.busy
+                    || self.connecting
+                    || scope == self.mode.into()
+                {
+                    return Task::none();
+                }
+                if scope == Scope::System {
+                    self.update(Message::ModeChanged(Mode::System))
+                } else {
+                    self.update(Message::SwitchPersonal)
+                }
+            }
+            Message::StartupMigration(result) => {
+                if let Err(error) = result {
+                    self.error(error);
+                }
                 Task::none()
             }
             Message::SetServiceAutostart(enabled) => {
-                if self.show_advanced {
+                if self.show_advanced
+                    && self.observed_service().is_some_and(|service| {
+                        service.installed && service.detail.is_none() && service.enabled != enabled
+                    })
+                {
                     self.maintain(MaintenanceAction::SetAutostart { enabled })
                 } else {
                     Task::none()
                 }
             }
-            Message::SwitchPersonal => {
-                if self.busy || self.connecting || self.mode_switch_has_pending_changes() {
-                    return Task::none();
-                }
-                if self
-                    .observed_service()
-                    .is_some_and(|service| service.running)
-                {
-                    self.update(Message::Ask(Confirmation::PersonalMode))
-                } else {
-                    self.update(Message::ModeChanged(Mode::User))
-                }
-            }
+            Message::SwitchPersonal => self.update(Message::ModeChanged(Mode::User)),
             Message::ModeChanged(mode) => {
                 if self.busy || self.connecting {
                     return Task::none();
                 }
                 if self.mode_switch_has_pending_changes() {
-                    self.error(AppError::new(
-                        ErrorCode::Busy,
+                    self.show_notice(
+                        true,
                         self.t(
-                            "请先保存或放弃当前修改",
-                            "Save or discard your changes before switching modes",
-                        ),
-                    ));
-                    return Task::none();
+                            "后台已切换，请在新后台重新输入尚未提交的内容",
+                            "The background engine changed. Enter pending input again.",
+                        )
+                        .into(),
+                    );
                 }
                 self.mode = mode;
                 self.request_epoch = self.request_epoch.wrapping_add(1);
-                self.client = Client::exact(mode.into());
+                self.client = Client::frontend(mode.into());
                 self.snapshot = None;
                 self.snapshot_current = false;
                 self.connection_error = None;
@@ -1905,6 +2043,9 @@ impl App {
                 self.settings_actions.reset_scope();
                 self.update_policy = UpdatePolicy::new();
                 self.draft = SettingsDraft::new(Settings::default());
+                self.number_edit = None;
+                self.settings_due = false;
+                self.settings_epoch = self.settings_epoch.wrapping_add(1);
                 self.connecting = true;
                 Self::connect(self.client.clone())
             }
@@ -1925,7 +2066,11 @@ impl App {
             }
             Message::HealthDetail(detail) => {
                 self.health_detail = detail;
-                Task::none()
+                if detail == Some(HealthDetail::Ipv6) {
+                    self.refresh_view_ipv6()
+                } else {
+                    Task::none()
+                }
             }
             Message::ShowAdvancedChanged(show) => {
                 if self.show_advanced != show {
@@ -2007,19 +2152,7 @@ impl App {
                 Some(Confirmation::DeleteProfile(id)) => {
                     self.execute(Command::ProfileDelete { id })
                 }
-                Some(Confirmation::Shutdown) => self.execute(Command::Shutdown),
                 Some(Confirmation::Maintenance(action)) => self.maintain(action),
-                Some(Confirmation::PersonalMode) => {
-                    self.personal_after_stop = !preview_only()
-                        && !self.busy
-                        && !self.connecting
-                        && !self.mode_switch_has_pending_changes();
-                    if self.personal_after_stop {
-                        self.maintain(MaintenanceAction::ServiceStop)
-                    } else {
-                        Task::none()
-                    }
-                }
                 Some(Confirmation::SwitchAccount(target)) => {
                     self.switch_saved_account(target, true)
                 }
@@ -2173,7 +2306,7 @@ impl App {
                 }
                 .into();
                 self.mark_settings_dirty();
-                Task::none()
+                self.save_settings()
             }
             Message::AppearanceChanged(appearance) => {
                 self.appearance = appearance;
@@ -2184,7 +2317,7 @@ impl App {
                 }
                 .into();
                 self.mark_settings_dirty();
-                Task::none()
+                self.save_settings()
             }
             Message::LogLevelChanged(level) => {
                 if !self.show_advanced {
@@ -2192,7 +2325,7 @@ impl App {
                 }
                 self.draft.settings.log_level = level;
                 self.mark_settings_dirty();
-                Task::none()
+                self.save_settings()
             }
             Message::FlagChanged(flag, value) => {
                 if !self.show_advanced && !matches!(flag, SettingFlag::NotifyErrors) {
@@ -2200,14 +2333,13 @@ impl App {
                 }
                 match flag {
                     SettingFlag::StartHidden => self.draft.settings.start_hidden = value,
-                    SettingFlag::UserAutostart => self.draft.settings.user_autostart = value,
                     SettingFlag::GuiAutostart => self.draft.settings.gui_autostart = value,
                     SettingFlag::CheckUpdates => self.draft.settings.check_updates = value,
                     SettingFlag::AutoUpdate => self.draft.settings.auto_update = value,
                     SettingFlag::NotifyErrors => self.draft.settings.notify_errors = value,
                 }
                 self.mark_settings_dirty();
-                Task::none()
+                self.save_settings()
             }
             Message::NumberChanged(field, value) => {
                 if !self.show_advanced {
@@ -2222,13 +2354,45 @@ impl App {
                     NumericSetting::HistoryRetention => self.draft.history_retention = value,
                 }
                 self.mark_settings_dirty();
-                Task::none()
+                self.number_edit = Some(field);
+                let epoch = self.settings_epoch;
+                Task::perform(tokio::time::sleep(Duration::from_millis(500)), move |_| {
+                    Message::CommitNumber(epoch)
+                })
             }
-            Message::SaveSettings => self.save_settings(),
+            Message::CommitNumber(epoch) => {
+                if self.number_edit.is_some() && epoch == self.settings_epoch {
+                    self.save_settings()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::SubmitNumber => {
+                if self.number_edit.is_some() {
+                    self.save_settings()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::CheckNumberFocus => {
+                let Some(field) = self.number_edit else {
+                    return Task::none();
+                };
+                let epoch = self.settings_epoch;
+                iced::widget::operation::is_focused(field.widget_id())
+                    .map(move |focused| Message::NumberFocus(epoch, focused))
+            }
+            Message::NumberFocus(epoch, focused) => {
+                if !focused {
+                    self.update(Message::CommitNumber(epoch))
+                } else {
+                    Task::none()
+                }
+            }
             Message::AutomaticChanged(false) => {
                 self.draft.settings.automatic = false;
                 self.mark_settings_dirty();
-                Task::none()
+                self.save_settings()
             }
             Message::AutomaticChanged(true) => {
                 let Some(snapshot) = self
@@ -2261,16 +2425,6 @@ impl App {
                     self.error(AppError::new(
                         ErrorCode::Credentials,
                         self.t("请先保存校园账户", "Save a campus account first"),
-                    ));
-                    return Task::none();
-                }
-                if self.draft.dirty {
-                    self.error(AppError::new(
-                        ErrorCode::Busy,
-                        self.t(
-                            "请先保存或放弃当前设置",
-                            "Save or discard pending settings first",
-                        ),
                     ));
                     return Task::none();
                 }
@@ -2326,26 +2480,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::RevertSettings => {
-                let settings = self
-                    .snapshot
-                    .as_ref()
-                    .map(|snapshot| snapshot.settings.clone())
-                    .unwrap_or_default();
-                self.set_language(if settings.language == "en" {
-                    Language::English
-                } else {
-                    Language::Chinese
-                });
-                self.appearance = match settings.theme.as_str() {
-                    "light" => Appearance::Light,
-                    "dark" => Appearance::Dark,
-                    _ => Appearance::System,
-                };
-                self.draft = SettingsDraft::new(settings);
-                self.settings_epoch = self.settings_epoch.wrapping_add(1);
-                Task::none()
-            }
             Message::SettingsTabChanged(tab) => {
                 if tab.requires_advanced() && !self.show_advanced {
                     return Task::none();
@@ -2364,6 +2498,7 @@ impl App {
                     self.draft.retry_maximum = defaults.retry_max_secs.to_string();
                     self.draft.request_timeout = defaults.request_timeout_secs.to_string();
                     self.mark_settings_dirty();
+                    return self.save_settings();
                 }
                 Task::none()
             }
@@ -2472,6 +2607,7 @@ impl App {
                             self.health_editor = None;
                             self.clear_notice();
                             self.mark_settings_dirty();
+                            return self.save_settings();
                         }
                         Err(error) => self.error(error),
                     }
@@ -2484,10 +2620,8 @@ impl App {
                 Task::none()
             }
             Message::ToggleAlternateAdapters => {
-                if self.show_advanced {
-                    self.alternate_adapters = !self.alternate_adapters;
-                    self.network_offset = 0;
-                }
+                self.alternate_adapters = !self.alternate_adapters;
+                self.network_offset = 0;
                 Task::none()
             }
             Message::NetworkBack => {
@@ -2507,7 +2641,7 @@ impl App {
                 Task::none()
             }
             Message::InterfaceSelected(value) => {
-                if self.busy || !self.snapshot_current || self.draft.dirty {
+                if self.busy || !self.snapshot_current {
                     return Task::none();
                 }
                 let selected = if let Some((id, ssid)) = value {
@@ -2593,16 +2727,6 @@ impl App {
                 Task::none()
             }
             Message::ProfileSave => {
-                if self.draft.dirty {
-                    self.error(AppError::new(
-                        ErrorCode::Busy,
-                        self.t(
-                            "请先保存或放弃当前设置，再保存环境配置",
-                            "Save or discard pending settings before capturing a profile",
-                        ),
-                    ));
-                    return Task::none();
-                }
                 let name = self.profile_name.trim();
                 let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.snapshot_current)
                 else {
@@ -2617,19 +2741,7 @@ impl App {
                     name: name.into(),
                 })
             }
-            Message::ProfileSelect(id) => {
-                if self.draft.dirty {
-                    self.error(AppError::new(
-                        ErrorCode::Busy,
-                        self.t(
-                            "请先保存或放弃当前设置，再切换环境配置",
-                            "Save or discard pending settings before switching profiles",
-                        ),
-                    ));
-                    return Task::none();
-                }
-                self.execute(Command::ProfileSelect { id })
-            }
+            Message::ProfileSelect(id) => self.execute(Command::ProfileSelect { id }),
             Message::RuleNameChanged(value) => {
                 self.rule.name = value;
                 Task::none()
@@ -3020,7 +3132,6 @@ mod tests {
             network_offset: 0,
             health_detail: None,
             native_service: None,
-            personal_after_stop: false,
             notice: None,
             notice_until: None,
             connection_error: None,
@@ -3031,6 +3142,8 @@ mod tests {
             pending_settings: false,
             pending_account_settings: None,
             credential_request: None,
+            number_edit: None,
+            settings_due: false,
             settings_epoch: 0,
             saved_epoch: 0,
             request_epoch: 0,
@@ -3162,12 +3275,12 @@ mod tests {
         reply.settings.automatic = true;
         reply.settings.blocked_accounts.push("first".into());
         app.apply_snapshot(reply.clone());
-        let _ = app.update(Message::AutomaticChanged(false));
         let _ = app.execute(Command::AccountPut {
             id: "first".into(),
             username: "test-user".into(),
             password: Secret::new("test-password"),
         });
+        let _ = app.update(Message::AutomaticChanged(false));
         reply.settings.revision = 8;
         reply.settings.selected_account = Some("first".into());
         reply.settings.blocked_accounts.clear();
@@ -3175,6 +3288,7 @@ mod tests {
 
         let submitted = app.draft.validated(app.english()).unwrap();
         assert!(app.draft.dirty);
+        assert!(app.pending_settings);
         assert!(!submitted.automatic);
         assert_eq!(submitted.revision, 8);
         assert_eq!(submitted.selected_account.as_deref(), Some("first"));
@@ -3187,12 +3301,12 @@ mod tests {
         reply.settings.revision = 7;
         reply.settings.automatic = true;
         app.apply_snapshot(reply.clone());
-        let _ = app.update(Message::AutomaticChanged(false));
         let _ = app.execute(Command::AccountPut {
             id: "first".into(),
             username: "test-user".into(),
             password: Secret::new("test-password"),
         });
+        let _ = app.update(Message::AutomaticChanged(false));
         reply.settings.revision = 9;
         reply.settings.selected_account = Some("first".into());
         reply.settings.language = "en".into();
@@ -3380,7 +3494,7 @@ mod tests {
         )))));
         assert!(app.draft.dirty);
         assert!(app.draft.settings.start_hidden);
-        assert!(!app.busy);
+        assert!(app.busy && app.pending_settings);
     }
 
     #[test]
@@ -3421,7 +3535,9 @@ mod tests {
         let _ = app.update(Message::NetworkTab(NetworkSection::Ipv6));
         let _ = app.update(Message::SettingsTabChanged(SettingsTab::Checks));
         let _ = app.update(Message::OpenHealthEditor);
-        let _ = app.update(Message::Ask(Confirmation::Shutdown));
+        let _ = app.update(Message::Ask(Confirmation::Maintenance(
+            MaintenanceAction::ServiceStop,
+        )));
 
         assert_eq!(app.page, Page::Status);
         assert_eq!(app.network_section, NetworkSection::Adapters);
@@ -3576,16 +3692,17 @@ mod tests {
     }
 
     #[test]
-    fn unsaved_password_blocks_switching_before_stopping_system_service() {
+    fn automatic_fallback_discards_credentials_entered_for_the_old_scope() {
         let mut app = fixture();
         app.mode = Mode::System;
-        app.snapshot.as_mut().unwrap().service.running = true;
         app.account.password = "fixture-password".into();
-        let _ = app.update(Message::SwitchPersonal);
+        let _ = app.update(Message::ServiceObserved(bitnet_core::ServiceStatus {
+            installed: true,
+            ..Default::default()
+        }));
+        assert!(app.account.password.is_empty());
         assert!(app.confirmation.is_none());
-        app.confirmation = Some(Confirmation::PersonalMode);
-        let _ = app.update(Message::Confirm);
-        assert!(!app.personal_after_stop && !app.busy);
-        assert_eq!(app.mode, Mode::System);
+        assert_eq!(app.mode, Mode::User);
+        assert!(app.connecting);
     }
 }

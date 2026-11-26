@@ -1,4 +1,5 @@
 mod app;
+mod management;
 mod ui;
 
 use app::{App, Request};
@@ -23,7 +24,7 @@ use tokio::{task::JoinHandle, time::MissedTickBehavior};
 #[derive(Parser)]
 #[command(version, about = "BitNet 校园网终端界面")]
 struct Args {
-    /// 默认使用当前用户入口，已安装系统后台时连接系统后台
+    /// 默认连接运行中的系统后台，否则自动启动个人后台
     #[arg(long, value_enum, default_value = "user")]
     scope: ScopeArg,
     #[arg(long)]
@@ -84,29 +85,73 @@ fn start(args: Args) -> io::Result<()> {
     let mut output = io::stdout();
     execute!(output, EnterAlternateScreen, Hide)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(output))?;
-    runtime.block_on(run(&mut terminal, Client::new(scope)))
+    runtime.block_on(run(&mut terminal, scope))
 }
 
 struct Work {
     request: Request,
-    task: JoinHandle<Result<bitnet_core::ReplyData, bitnet_core::AppError>>,
+    task: JoinHandle<Result<management::Output, bitnet_core::AppError>>,
 }
 
 impl Work {
-    fn start(client: &Client, request: Request) -> Self {
-        let client = client.clone();
-        let task = tokio::spawn(async move { request.send(&client).await });
+    fn start(requested_scope: Scope, app: &mut App, request: Request) -> Self {
+        let job = app.management.take_job();
+        let scope = app
+            .snapshot
+            .as_ref()
+            .map_or(requested_scope, |snapshot| snapshot.scope);
+        let current = app.snapshot.as_ref().map(|snapshot| snapshot.scope);
+        let english = app.english();
+        let observe = app.page == app::Page::Status;
+        let task = tokio::spawn(async move {
+            if let Some(job) = job {
+                return job.run(english).await;
+            }
+            let scope = if requested_scope == Scope::User && request.is_status() {
+                tokio::task::spawn_blocking(|| Client::frontend_scope(&Client::service_status()))
+                    .await
+                    .map_err(|_| {
+                        bitnet_core::AppError::new(
+                            bitnet_core::ErrorCode::Internal,
+                            "后台状态查询已中断",
+                        )
+                    })?
+            } else {
+                scope
+            };
+            let client = Client::frontend(scope);
+            if request.is_status() {
+                let snapshot = client.connect_frontend(current != Some(scope)).await?;
+                if observe
+                    && snapshot
+                        .capabilities
+                        .iter()
+                        .any(|item| item == "observe_ipv6")
+                {
+                    return client
+                        .command(bitnet_core::Command::ObserveIpv6 {
+                            check_external: request == Request::EnterStatus,
+                        })
+                        .await
+                        .map(management::Output::Reply);
+                }
+                return Ok(management::Output::Reply(bitnet_core::ReplyData::Snapshot(
+                    Box::new(snapshot),
+                )));
+            }
+            request.send(&client).await.map(management::Output::Reply)
+        });
         Self { request, task }
     }
 }
 
-async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, client: Client) -> io::Result<()> {
-    let mut app = App::new(client.scope);
+async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, scope: Scope) -> io::Result<()> {
+    let mut app = App::new(scope);
     app.resize(terminal.size()?.height);
     let mut events = EventStream::new();
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut work = Some(Work::start(&client, Request::Status));
+    let mut work = Some(Work::start(scope, &mut app, Request::EnterStatus));
     let exit = exit_signal();
     tokio::pin!(exit);
     let mut redraw = true;
@@ -135,7 +180,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, client: Client) 
                 None => break,
             },
             _ = refresh.tick() => {
-                if work.is_none() {
+                if work.is_none() && app.management.prompt().is_none() {
                     next = app.poll_request();
                 }
             }
@@ -147,8 +192,8 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, client: Client) 
             }
         }
         if let Some(request) = next {
-            work = Some(Work::start(&client, request));
-            redraw |= request != Request::Status;
+            work = Some(Work::start(scope, &mut app, request));
+            redraw |= !request.is_status();
         }
     }
     if let Some(work) = work {

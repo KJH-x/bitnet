@@ -16,6 +16,9 @@ mod vector;
 #[cfg(feature = "geometry")]
 mod geometry;
 
+#[cfg(test)]
+mod render_audit;
+
 use crate::core::backend;
 use crate::core::border;
 use crate::core::image;
@@ -81,7 +84,14 @@ impl Renderer {
 
         for layer in self.layers.iter() {
             renderer.set_transform(scale);
-            renderer.push_clip_path(&into_rect(layer.bounds).to_path(ACCURACY));
+
+            // An unbounded layer has nothing to clip against; `Rectangle::INFINITE`
+            // would turn into a clip path with NaN corners.
+            let layer_clip = is_finite(layer.bounds);
+
+            if layer_clip {
+                renderer.push_clip_path(&into_rect(layer.bounds).to_path(ACCURACY));
+            }
 
             for (quad, background) in &layer.quads {
                 let shadow = quad.shadow;
@@ -225,55 +235,67 @@ impl Renderer {
             }
 
             for item in &layer.text {
-                for text in item.as_slice() {
-                    match text {
+                for primitive in item.as_slice() {
+                    match &primitive.text {
                         Text::Paragraph {
-                            paragraph,
                             position,
                             color,
                             clip_bounds,
                             transformation,
+                            ..
                         } => {
+                            let Some(snapshot) = &primitive.glyphs else {
+                                continue;
+                            };
+
                             let transformation =
                                 Transformation::scale(viewport.scale_factor()) * *transformation;
-
-                            renderer.push_clip_path(
-                                &into_rect(*clip_bounds * transformation).to_path(ACCURACY),
-                            );
-
-                            self.text.draw_paragraph(
-                                paragraph,
-                                *position,
-                                *color,
-                                renderer,
+                            let clip = physical_clip(
+                                *clip_bounds,
                                 transformation,
+                                layer.bounds,
+                                viewport.scale_factor(),
                             );
 
-                            renderer.pop_clip();
+                            with_clip(renderer, clip, |renderer| {
+                                self.text.draw_snapshot(
+                                    snapshot,
+                                    *position,
+                                    *color,
+                                    renderer,
+                                    transformation,
+                                );
+                            });
                         }
                         Text::Editor {
-                            editor,
                             position,
                             color,
                             clip_bounds,
                             transformation,
+                            ..
                         } => {
+                            let Some(snapshot) = &primitive.glyphs else {
+                                continue;
+                            };
+
                             let transformation =
                                 Transformation::scale(viewport.scale_factor()) * *transformation;
-
-                            renderer.push_clip_path(
-                                &into_rect(*clip_bounds * transformation).to_path(ACCURACY),
-                            );
-
-                            self.text.draw_editor(
-                                editor,
-                                *position,
-                                *color,
-                                renderer,
+                            let clip = physical_clip(
+                                *clip_bounds,
                                 transformation,
+                                layer.bounds,
+                                viewport.scale_factor(),
                             );
 
-                            renderer.pop_clip();
+                            with_clip(renderer, clip, |renderer| {
+                                self.text.draw_snapshot(
+                                    snapshot,
+                                    *position,
+                                    *color,
+                                    renderer,
+                                    transformation,
+                                );
+                            });
                         }
                         Text::Cached {
                             content,
@@ -291,76 +313,130 @@ impl Renderer {
                         } => {
                             let transformation = Transformation::scale(viewport.scale_factor())
                                 * item.transformation();
-
-                            let Some(clip_bounds) = (*clip_bounds * transformation)
-                                .intersection(&(layer.bounds * transformation))
-                            else {
-                                continue;
-                            };
-
-                            renderer.push_clip_path(&into_rect(clip_bounds).to_path(ACCURACY));
-
-                            self.text.draw_cached(
-                                content,
-                                *bounds,
-                                *color,
-                                *size,
-                                *line_height,
-                                *font,
-                                *align_x,
-                                *align_y,
-                                *shaping,
-                                *wrapping,
-                                *ellipsis,
-                                renderer,
+                            let clip = physical_clip(
+                                *clip_bounds,
                                 transformation,
+                                layer.bounds,
+                                viewport.scale_factor(),
                             );
 
-                            renderer.pop_clip();
+                            with_clip(renderer, clip, |renderer| {
+                                self.text.draw_cached(
+                                    content,
+                                    *bounds,
+                                    *color,
+                                    *size,
+                                    *line_height,
+                                    *font,
+                                    *align_x,
+                                    *align_y,
+                                    *shaping,
+                                    *wrapping,
+                                    *ellipsis,
+                                    renderer,
+                                    transformation,
+                                );
+                            });
                         }
                         Text::Raw {
                             raw,
                             transformation,
                         } => {
-                            let Some(buffer) = raw.buffer.upgrade() else {
-                                return;
+                            let Some(snapshot) = &primitive.glyphs else {
+                                continue;
                             };
 
                             let transformation =
                                 Transformation::scale(viewport.scale_factor()) * *transformation;
 
-                            let (width, height) = buffer.size();
-
-                            let clip_bounds = Rectangle::new(
-                                raw.position,
-                                Size::new(
-                                    width.unwrap_or(layer.bounds.width),
-                                    height.unwrap_or(layer.bounds.height),
-                                ),
-                            );
-
-                            renderer.push_clip_path(
-                                &into_rect(clip_bounds * transformation).to_path(ACCURACY),
-                            );
-
-                            self.text.draw_raw(
-                                &buffer,
-                                raw.position,
-                                raw.color,
-                                renderer,
+                            let clip = physical_clip(
+                                raw.clip_bounds,
                                 transformation,
+                                layer.bounds,
+                                viewport.scale_factor(),
                             );
 
-                            renderer.pop_clip();
+                            with_clip(renderer, clip, |renderer| {
+                                self.text.draw_snapshot(
+                                    snapshot,
+                                    raw.position,
+                                    raw.color,
+                                    renderer,
+                                    transformation,
+                                );
+                            });
                         }
                     }
                 }
             }
 
-            renderer.pop_clip();
+            if layer_clip {
+                renderer.pop_clip();
+            }
         }
 
         self.text.trim_cache();
+    }
+}
+
+/// What is left of a primitive clip after intersecting it with its layer.
+#[derive(Debug, Clone, Copy)]
+enum Clip {
+    /// The primitive lies outside its layer: nothing will be visible.
+    Empty,
+    /// No clip path is needed; the layer clip (if any) already applies.
+    Unbounded,
+    /// Clip to this rectangle, in physical pixels.
+    Bounded(Rectangle),
+}
+
+fn is_finite(rectangle: Rectangle) -> bool {
+    rectangle.x.is_finite()
+        && rectangle.y.is_finite()
+        && rectangle.width.is_finite()
+        && rectangle.height.is_finite()
+}
+
+/// Converts a primitive clip to physical pixels and clamps it to its layer.
+///
+/// Every text path goes through here, so a primitive without a clip cannot
+/// silently escape the layer clip into a NaN clip path.
+fn physical_clip(
+    clip_bounds: Rectangle,
+    transformation: Transformation,
+    layer_bounds: Rectangle,
+    scale: f32,
+) -> Clip {
+    // Layer bounds were transformed by Stack::push_clip. Only the
+    // primitive's clip still needs the child transform (e.g. scroll offset).
+    let clip = is_finite(clip_bounds)
+        .then(|| clip_bounds * transformation)
+        .filter(|clip| is_finite(*clip));
+    let layer = is_finite(layer_bounds)
+        .then(|| layer_bounds * scale)
+        .filter(|clip| is_finite(*clip));
+    match (clip, layer) {
+        (Some(clip), Some(layer)) => clip.intersection(&layer).map_or(Clip::Empty, Clip::Bounded),
+        (Some(clip), None) | (None, Some(clip)) => Clip::Bounded(clip),
+        (None, None) => Clip::Unbounded,
+    }
+}
+
+fn with_clip(
+    renderer: &mut vello_cpu::RenderContext,
+    clip: Clip,
+    draw: impl FnOnce(&mut vello_cpu::RenderContext),
+) {
+    use vello_cpu::kurbo::Shape;
+
+    match clip {
+        Clip::Empty => {}
+        Clip::Unbounded => draw(renderer),
+        Clip::Bounded(clip) => {
+            renderer.push_clip_path(&into_rect(clip).to_path(ACCURACY));
+            draw(renderer);
+            renderer.pop_clip();
+        }
     }
 }
 
@@ -527,6 +603,13 @@ impl core::text::Renderer for Renderer {
     ) {
         let (layer, transformation) = self.layers.current_mut();
         layer.draw_text(text, position, color, clip_bounds, transformation);
+    }
+}
+
+impl graphics::text::Renderer for Renderer {
+    fn fill_raw(&mut self, raw: crate::graphics::text::Raw) {
+        let (layer, transformation) = self.layers.current_mut();
+        layer.draw_text_raw(raw, transformation);
     }
 }
 
@@ -1004,8 +1087,8 @@ fn screenshot(renderer: &mut Renderer, viewport: &Viewport, background_color: Co
 #[cfg(test)]
 mod damage_clip {
     use super::*;
-    use iced_graphics::core::Renderer as _;
     use iced_graphics::core::renderer::Quad;
+    use iced_graphics::core::Renderer as _;
 
     fn scene() -> Renderer {
         let mut renderer = Renderer::new(renderer::Settings::default());
@@ -1340,5 +1423,299 @@ mod damage_clip {
             (8, 148, 24, 12)
         );
         assert!(damage.next().is_none());
+    }
+}
+
+#[cfg(test)]
+mod text_ink {
+    use super::*;
+    use crate::core::alignment;
+    use crate::core::renderer::Quad;
+    use crate::core::renderer::Renderer as _;
+    use crate::core::text::editor::Editor as _;
+    use crate::core::text::parser::PlainText;
+    use crate::core::text::Renderer as _;
+    use crate::core::text::{Alignment, Ellipsis, LineHeight, Paragraph as _, Shaping, Wrapping};
+    use crate::core::Pixels;
+    use crate::graphics::text::Editor as TextEditor;
+
+    const WIDTH: u16 = 200;
+    const HEIGHT: u16 = 64;
+    const EDITOR_BOUNDS: Size = Size {
+        width: 138.0,
+        height: 492.4,
+    };
+    const TEXT_BOUNDS: Rectangle = Rectangle {
+        x: 8.0,
+        y: 8.0,
+        width: 138.0,
+        height: 20.3,
+    };
+
+    fn viewport() -> Viewport {
+        Viewport::with_physical_size(
+            Size::new(u32::from(WIDTH), u32::from(HEIGHT)),
+            renderer::Scale {
+                window: 1.0,
+                application: 1.0,
+            },
+        )
+    }
+
+    fn editor(value: &str) -> TextEditor {
+        let mut editor = TextEditor::with_text(value);
+
+        editor.update(
+            EDITOR_BOUNDS,
+            Font::default(),
+            Pixels(16.0),
+            LineHeight::default(),
+            Wrapping::WordOrGlyph,
+            Alignment::Left,
+            None,
+            &mut PlainText,
+        );
+
+        editor
+    }
+
+    fn paragraph(value: &str) -> crate::graphics::text::Paragraph {
+        crate::graphics::text::Paragraph::with_text(crate::core::Text {
+            content: value,
+            bounds: TEXT_BOUNDS.size(),
+            size: Pixels(16.0),
+            line_height: LineHeight::default(),
+            font: Font::default(),
+            align_x: Alignment::Left,
+            align_y: alignment::Vertical::Top,
+            shaping: Shaping::Advanced,
+            wrapping: Wrapping::WordOrGlyph,
+            ellipsis: Ellipsis::None,
+            hint_factor: None,
+        })
+    }
+
+    fn begin(renderer: &mut Renderer, background: Color) {
+        renderer.reset(Rectangle::with_size(Size::new(
+            f32::from(WIDTH),
+            f32::from(HEIGHT),
+        )));
+        renderer.start_layer(Rectangle::with_size(Size::new(
+            f32::from(WIDTH),
+            f32::from(HEIGHT),
+        )));
+        renderer.fill_quad(
+            Quad {
+                bounds: Rectangle::with_size(Size::new(f32::from(WIDTH), f32::from(HEIGHT))),
+                ..Default::default()
+            },
+            background,
+        );
+    }
+
+    fn frame(renderer: &mut Renderer, editor: &TextEditor, color: Color) {
+        begin(renderer, Color::WHITE);
+        renderer.fill_editor(editor, TEXT_BOUNDS.position(), color, TEXT_BOUNDS);
+        renderer.end_layer();
+    }
+
+    fn ink(buffer: &[u8], area: Rectangle) -> usize {
+        ink_where(buffer, area, |pixel| {
+            pixel.iter().all(|channel| *channel < 200)
+        })
+    }
+
+    fn ink_where(buffer: &[u8], area: Rectangle, predicate: impl Fn(&[u8]) -> bool) -> usize {
+        let mut count = 0;
+
+        for y in area.y as u32..(area.y + area.height) as u32 {
+            for x in area.x as u32..(area.x + area.width) as u32 {
+                let i = ((y * u32::from(WIDTH) + x) as usize) * 4;
+
+                if predicate(&[buffer[i], buffer[i + 1], buffer[i + 2]]) {
+                    count += 1;
+                }
+            }
+        }
+
+        count
+    }
+
+    fn ink_rows(buffer: &[u8], area: Rectangle) -> (u32, u32) {
+        let mut first = u32::MAX;
+        let mut last = 0;
+
+        for y in area.y as u32..(area.y + area.height) as u32 {
+            for x in area.x as u32..(area.x + area.width) as u32 {
+                let i = ((y * u32::from(WIDTH) + x) as usize) * 4;
+
+                if [buffer[i], buffer[i + 1], buffer[i + 2]]
+                    .iter()
+                    .all(|channel| *channel < 200)
+                {
+                    first = first.min(y);
+                    last = last.max(y);
+                }
+            }
+        }
+
+        (first, last)
+    }
+
+    #[test]
+    fn paragraph_text_produces_pixels() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        let paragraph = paragraph("300");
+
+        begin(&mut renderer, Color::WHITE);
+        renderer.fill_paragraph(
+            &paragraph,
+            TEXT_BOUNDS.position(),
+            Color::BLACK,
+            TEXT_BOUNDS,
+        );
+        renderer.end_layer();
+
+        let buffer = screenshot(&mut renderer, &viewport(), Color::WHITE);
+
+        assert!(
+            ink(&buffer, TEXT_BOUNDS) > 0,
+            "paragraph text produced no pixels"
+        );
+    }
+
+    #[test]
+    fn editor_text_produces_pixels() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        let editor = editor("300");
+
+        frame(&mut renderer, &editor, Color::BLACK);
+
+        let buffer = screenshot(&mut renderer, &viewport(), Color::WHITE);
+
+        assert!(
+            ink(&buffer, TEXT_BOUNDS) > 0,
+            "editor text produced no pixels"
+        );
+    }
+
+    /// The compositor re-renders retained layers to answer screenshot requests.
+    /// That render can happen after the widget has replaced the `Arc` behind the
+    /// `editor::Weak`, so the recorded primitive must stay renderable on its own.
+    #[test]
+    fn editor_text_survives_a_dropped_widget() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+
+        {
+            let editor = editor("300");
+            frame(&mut renderer, &editor, Color::BLACK);
+        }
+
+        let buffer = screenshot(&mut renderer, &viewport(), Color::WHITE);
+
+        assert!(
+            ink(&buffer, TEXT_BOUNDS) > 0,
+            "editor text disappeared once the widget was dropped"
+        );
+    }
+
+    #[test]
+    fn editor_text_stays_inside_its_line_box() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        let editor = editor("300");
+
+        frame(&mut renderer, &editor, Color::BLACK);
+
+        let buffer = screenshot(&mut renderer, &viewport(), Color::WHITE);
+        let (first, last) = ink_rows(&buffer, TEXT_BOUNDS);
+
+        assert!(first != u32::MAX, "editor text produced no pixels");
+        assert!(
+            first >= TEXT_BOUNDS.y as u32 && last < (TEXT_BOUNDS.y + TEXT_BOUNDS.height) as u32,
+            "editor glyphs left their line box: rows {first}..={last}"
+        );
+    }
+
+    #[test]
+    fn translucent_text_is_translucent() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        let editor = editor("300");
+        let translucent_bounds = Rectangle {
+            y: TEXT_BOUNDS.y + 30.0,
+            ..TEXT_BOUNDS
+        };
+
+        // The same glyphs are painted opaque first, so a glyph cache that keyed
+        // without alpha would reuse the opaque bitmap for the translucent copy.
+        begin(&mut renderer, Color::WHITE);
+        renderer.fill_editor(&editor, TEXT_BOUNDS.position(), Color::BLACK, TEXT_BOUNDS);
+        renderer.fill_editor(
+            &editor,
+            translucent_bounds.position(),
+            Color::from_rgba(0.0, 0.0, 0.0, 0.5),
+            translucent_bounds,
+        );
+        renderer.end_layer();
+
+        let buffer = screenshot(&mut renderer, &viewport(), Color::WHITE);
+
+        let opaque = darkest(&buffer, TEXT_BOUNDS);
+        let translucent = darkest(&buffer, translucent_bounds);
+
+        assert!(opaque < 40, "opaque text should be opaque, got {opaque}");
+        assert!(
+            (110..=145).contains(&translucent),
+            "half transparent text over white should land near 127, got {translucent}"
+        );
+    }
+
+    fn darkest(buffer: &[u8], area: Rectangle) -> u8 {
+        let mut darkest = 255;
+
+        for y in area.y as u32..(area.y + area.height) as u32 {
+            for x in area.x as u32..(area.x + area.width) as u32 {
+                let i = ((y * u32::from(WIDTH) + x) as usize) * 4;
+
+                darkest = darkest.min(buffer[i]);
+            }
+        }
+
+        darkest
+    }
+
+    #[test]
+    fn editor_damage_tracks_content() {
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        let background = Color::WHITE;
+
+        let first = editor("60");
+        frame(&mut renderer, &first, Color::BLACK);
+        let previous = Frame {
+            background,
+            layers: renderer.layers().to_vec(),
+        };
+
+        // A rebuilt widget with the same value is not a visual change.
+        let same = editor("60");
+        frame(&mut renderer, &same, Color::BLACK);
+        let current = renderer.layers().to_vec();
+
+        assert!(
+            previous.damage(&current).is_empty(),
+            "an unchanged editor should not damage anything"
+        );
+
+        // A new value must repaint the editor.
+        let changed = editor("600");
+        frame(&mut renderer, &changed, Color::BLACK);
+
+        let damage = previous.damage(renderer.layers());
+
+        assert!(
+            damage
+                .iter()
+                .any(|region| region.intersection(&TEXT_BOUNDS).is_some()),
+            "a changed editor value did not damage its region: {damage:?}"
+        );
     }
 }

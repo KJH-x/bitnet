@@ -2,18 +2,15 @@ use super::{action_style, card, page_window, pair};
 use crate::design;
 use crate::settings_actions::{Action, ExportTo};
 use crate::{
-    format_log_size, preview_only, tray, App, Appearance, Confirmation, HealthCondition,
-    HealthTarget, Language, Message, Mode, NumericSetting, SettingFlag, SettingsTab,
+    format_log_size, tray, App, Appearance, Confirmation, HealthCondition, HealthTarget, Language,
+    Message, NumericSetting, SettingFlag, SettingsTab,
 };
 use bitnet_core::{Command, APP_VERSION};
 use bitnet_launcher::WebAction;
 use iced::{
     advanced::text as paragraph,
     alignment,
-    widget::{
-        button, checkbox, column, container, pick_list, row, text, text_editor, text_input,
-        toggler, Space,
-    },
+    widget::{button, checkbox, column, container, pick_list, row, text, text_editor, Space},
     Background, Element, Font, Length, Pixels, Size, Theme,
 };
 use std::sync::OnceLock;
@@ -65,34 +62,9 @@ impl App {
             SettingsTab::Updates => self.update_settings(),
             SettingsTab::Transfer => self.transfer_settings(),
         };
-        let footer = row![
-            button(text(self.t("保存设置", "Save settings")).size(d.typography.body))
-                .on_press_maybe(
-                    (self.draft.dirty && !self.busy && self.snapshot_current)
-                        .then_some(Message::SaveSettings)
-                )
-                .padding([d.space.xs + 1.0, d.space.md])
-                .style(design::solid),
-            button(text(self.t("放弃修改", "Discard changes")).size(d.typography.body))
-                .on_press_maybe(self.draft.dirty.then_some(Message::RevertSettings))
-                .padding([d.space.xs + 1.0, d.space.md])
-                .style(design::flat_button),
-            Space::new().width(Length::Fill),
-            text(if self.draft.dirty {
-                self.t("有未保存修改", "Unsaved changes")
-            } else if self.snapshot_current {
-                self.t("设置已同步", "Settings synchronized")
-            } else {
-                self.t("后台未连接", "Engine disconnected")
-            })
-            .size(12),
-        ]
-        .spacing(8)
-        .align_y(alignment::Vertical::Center);
         column![
             tabs.wrap(),
             container(section).height(Length::Fill).width(Length::Fill),
-            footer,
         ]
         .height(Length::Fill)
         .spacing(if compact { 6 } else { 9 })
@@ -183,13 +155,13 @@ impl App {
     fn general_settings(&self) -> Element<'_, Message> {
         let english = self.english();
         let d = design::get();
-        let can_edit = self.mode == Mode::User && self.snapshot_current && !self.busy;
-        let autorun = self.t("系统登录时启动 BitNet", "Start BitNet at sign-in");
+        let can_edit = self.snapshot_current && !self.busy && !self.connecting;
+        let autorun = self.t("登录时启动", "Start at sign-in");
         let hidden_unavailable = !self.draft.settings.gui_autostart;
         let resume = self.snapshot.as_ref().is_some_and(|snapshot| {
             snapshot.settings.automatic && (snapshot.settings.paused || snapshot.verification_hold)
         });
-        let mut body = column![
+        let interface = column![
             setting_row(
                 self.t("界面语言", "Language").to_string(),
                 setting_control(
@@ -199,6 +171,7 @@ impl App {
                         ToString::to_string,
                     )
                     .on_select(Message::LanguageChanged)
+                    .style(design::picker)
                     .width(Length::Fill)
                     .into(),
                 ),
@@ -212,98 +185,115 @@ impl App {
                         move |value: &Appearance| value.label(english).to_string(),
                     )
                     .on_select(Message::AppearanceChanged)
+                    .style(design::picker)
                     .width(Length::Fill)
                     .into(),
                 ),
             ),
-            checkbox(self.draft.settings.automatic)
-                .label(self.t("自动认证", "Automatic authentication"))
-                .on_toggle_maybe(
-                    (!self.busy && self.snapshot_current).then_some(Message::AutomaticChanged),
-                ),
         ]
         .spacing(d.space.xs);
-        body = body.push(
-            toggler(self.show_advanced)
-                .label(self.t("显示高级设置", "Show advanced settings"))
-                .text_size(d.typography.body)
-                .on_toggle(Message::ShowAdvancedChanged),
-        );
+
+        let mut behaviour = column![checkbox(self.draft.settings.automatic)
+            .label(self.t("自动认证", "Automatic authentication"))
+            .on_toggle_maybe(
+                (!self.busy && self.snapshot_current).then_some(Message::AutomaticChanged),
+            )]
+        .spacing(d.space.xs);
         if resume {
-            body = body.push(
+            behaviour = behaviour.push(
                 button(text(
                     self.t("恢复自动认证", "Resume automatic authentication"),
                 ))
                 .on_press_maybe(
-                    (self.snapshot_current && !self.busy && !self.draft.dirty)
-                        .then_some(Message::Run(Command::Resume)),
+                    (self.snapshot_current && !self.busy).then_some(Message::Run(Command::Resume)),
                 )
                 .style(design::flat_button),
             );
         }
+
+        let mut sections: Vec<Element<'_, Message>> = vec![interface.into(), behaviour.into()];
+
         if self.show_advanced {
-            body = body
-                .push(Self::rule(false))
-                .push(
-                    text(self.t("启动与窗口", "Startup and window")).font(design::family_medium()),
-                )
-                .push(
-                    checkbox(self.draft.settings.gui_autostart)
-                        .label(autorun)
-                        .on_toggle_maybe(can_edit.then_some(|value| {
-                            Message::FlagChanged(SettingFlag::GuiAutostart, value)
-                        })),
-                )
-                .push(
-                    checkbox(self.draft.settings.start_hidden)
-                        .label(self.t(
-                            "自动启动时隐藏主窗口",
-                            "Hide the window when started automatically",
-                        ))
-                        .on_toggle_maybe((can_edit && !hidden_unavailable).then_some(|value| {
-                            Message::FlagChanged(SettingFlag::StartHidden, value)
-                        })),
-                );
+            let mut startup = column![
+                text(self.t("桌面客户端启动行为", "Desktop startup")).font(design::family_medium()),
+                checkbox(self.draft.settings.gui_autostart)
+                    .label(autorun)
+                    .on_toggle_maybe(can_edit.then_some(|value| {
+                        Message::FlagChanged(SettingFlag::GuiAutostart, value)
+                    })),
+                checkbox(self.draft.settings.start_hidden)
+                    .label(self.t("启动时隐藏窗口", "Hide the window on startup",))
+                    .on_toggle_maybe((can_edit && !hidden_unavailable).then_some(|value| {
+                        Message::FlagChanged(SettingFlag::StartHidden, value)
+                    })),
+            ]
+            .spacing(d.space.xs);
             if hidden_unavailable {
-                body = body.push(setting_hint(self.t(
+                startup = startup.push(setting_hint(self.t(
                     "先开启登录时启动 BitNet，才能选择隐藏窗口。",
                     "Enable sign-in startup to choose whether the window stays hidden.",
                 )));
             }
-            body = body.push(
-                checkbox(self.draft.settings.user_autostart)
-                    .label(self.t(
-                        "系统登录时启动个人后台",
-                        "Start the personal engine at sign-in",
-                    ))
-                    .on_toggle_maybe(can_edit.then_some(|value| {
-                        Message::FlagChanged(SettingFlag::UserAutostart, value)
-                    })),
-            );
-            if self.mode == Mode::System {
-                body = body.push(setting_hint(self.t(
-                    "切回个人后台后可修改这些启动选项。",
-                    "Switch to the personal engine to edit these startup options.",
-                )));
-            }
             if !self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-                body = body.push(setting_hint(self.t(
+                startup = startup.push(setting_hint(self.t(
                     "系统托盘不可用，自动启动时也会显示窗口。",
                     "Automatic startup opens the window while the system tray is unavailable.",
                 )));
             }
+            sections.push(startup.into());
+            let service = self.observed_service();
+            let installed =
+                service.is_some_and(|status| status.installed && status.detail.is_none());
+            let enabled = service.is_some_and(|status| status.enabled);
+            let mut background = column![
+                text(self.t("后台启动行为", "Service startup")).font(design::family_medium()),
+                checkbox(enabled)
+                    .label(self.t("开机时启动", "Start at boot"))
+                    .on_toggle_maybe(
+                        (installed && !self.busy && !self.connecting && !super::preview_only())
+                            .then_some(Message::SetServiceAutostart)
+                    ),
+            ]
+            .spacing(d.space.xs);
+            if !installed {
+                background = background.push(setting_hint(self.t(
+                    "请先安装系统后台服务。",
+                    "Install the system service first.",
+                )));
+            }
+            sections.push(background.into());
         }
-        card(
-            body.push(Self::rule(false))
-                .push(text(self.t("通知", "Notifications")).font(design::family_medium()))
-                .push(
-                    checkbox(self.draft.settings.notify_errors)
-                        .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
-                        .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value)),
-                ),
-        )
-        .padding(10)
-        .into()
+
+        sections.push(
+            column![
+                text(self.t("通知", "Notifications")).font(design::family_medium()),
+                checkbox(self.draft.settings.notify_errors)
+                    .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
+                    .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value)),
+            ]
+            .spacing(d.space.xs)
+            .into(),
+        );
+
+        sections.push(
+            column![
+                text(self.t("高级", "Advanced")).font(design::family_medium()),
+                checkbox(self.show_advanced)
+                    .label(self.t("显示高级设置", "Show advanced settings"))
+                    .on_toggle(Message::ShowAdvancedChanged),
+            ]
+            .spacing(d.space.xs)
+            .into(),
+        );
+
+        let mut body = column![].spacing(d.space.sm);
+        for (index, section) in sections.into_iter().enumerate() {
+            if index > 0 {
+                body = body.push(Self::rule(false));
+            }
+            body = body.push(section);
+        }
+        card(body).padding(10).into()
     }
 
     fn check_settings(&self, width: f32) -> Element<'_, Message> {
@@ -426,6 +416,7 @@ impl App {
                     .to_owned(),
                 Length::Fill,
                 alignment::Horizontal::Left,
+                design::family(),
                 false,
             ));
         }
@@ -438,21 +429,29 @@ impl App {
             };
             preview = preview.push(
                 row![
-                    preview_cell(target.url, Length::Fill, alignment::Horizontal::Left, true),
+                    preview_cell(
+                        target.url,
+                        Length::Fill,
+                        alignment::Horizontal::Left,
+                        Font::MONOSPACE,
+                        true
+                    ),
                     preview_cell(
                         target.condition.label(english).to_owned(),
                         Length::Fixed(method_width),
-                        alignment::Horizontal::Center,
+                        alignment::Horizontal::Right,
+                        design::family(),
                         false,
                     ),
                     preview_cell(
                         value,
                         Length::Fixed(value_width),
                         alignment::Horizontal::Center,
-                        true
+                        Font::MONOSPACE,
+                        true,
                     ),
                 ]
-                .spacing(d.space.sm)
+                .spacing(d.space.md)
                 .align_y(alignment::Vertical::Center),
             );
         }
@@ -548,6 +547,7 @@ impl App {
                             .to_owned(),
                         )
                         .on_select(|level| Message::LogLevelChanged(level.to_owned()))
+                        .style(design::picker)
                         .width(Length::Fill)
                         .into(),
                     ),
@@ -621,7 +621,7 @@ impl App {
                     label
                 })
                 .on_press_maybe(
-                    (!self.busy && !self.connecting && !preview_only() && !checking)
+                    (!self.busy && !self.connecting && !super::preview_only() && !checking)
                         .then_some(action),
                 )
                 .style(action_style),
@@ -690,7 +690,7 @@ impl App {
             for (index, value) in targets.iter().enumerate() {
                 content = content.push(
                     row![
-                        text_input("http://…", value)
+                        super::input("http://…", value)
                             .on_input(move |value| Message::SettingsAction(
                                 Action::Ipv6TargetChanged(index, value)
                             ))
@@ -723,6 +723,7 @@ impl App {
                 content.into(),
                 Message::SettingsAction(Action::CloseIpv6Editor),
                 660,
+                None,
             ));
         }
         let install = self.settings_actions.update_install.as_ref()?;
@@ -786,6 +787,7 @@ impl App {
             content.into(),
             Message::SettingsAction(Action::CloseInstaller),
             560,
+            None,
         ))
     }
 }
@@ -802,14 +804,15 @@ fn health_preview_metrics(english: bool) -> (f32, f32) {
     static CHINESE: OnceLock<(f32, f32)> = OnceLock::new();
     let measurements = if english { &ENGLISH } else { &CHINESE };
     *measurements.get_or_init(|| {
-        let size = design::get().typography.meta;
-        let measure = |label: &str| {
+        let design = design::get();
+        let size = design.typography.meta;
+        let measure = |label: &str, font: Font| {
             Para::with_text(paragraph::Text {
                 content: label,
                 bounds: Size::INFINITE,
                 size: Pixels(size),
                 line_height: paragraph::LineHeight::default(),
-                font: Font::MONOSPACE,
+                font,
                 align_x: paragraph::Alignment::Left,
                 align_y: alignment::Vertical::Center,
                 shaping: paragraph::Shaping::Auto,
@@ -819,13 +822,14 @@ fn health_preview_metrics(english: bool) -> (f32, f32) {
             })
             .min_width()
         };
+        let ascii = (measure("0000000000", Font::MONOSPACE) / 10.0).max(size * 0.5);
         let width = HealthCondition::ALL
             .into_iter()
-            .map(|condition| measure(condition.label(english)))
+            .map(|condition| measure(condition.label(english), design::family()))
             .fold(0.0, f32::max)
             .ceil();
-        let ascii = (measure("0000000000") / 10.0).max(size * 0.5);
-        (width + 2.0, ascii)
+        // Air on both sides keeps the centred label clear of its neighbours.
+        (width + 2.0 * design.space.xs, ascii)
     })
 }
 
@@ -833,11 +837,12 @@ fn preview_cell(
     value: String,
     width: Length,
     horizontal: alignment::Horizontal,
+    font: Font,
     ellipsis: bool,
 ) -> Element<'static, Message> {
     container(
         text(value)
-            .font(Font::MONOSPACE)
+            .font(font)
             .size(design::get().typography.meta)
             .style(design::text_style(design::muted))
             .width(Length::Fill)
@@ -851,6 +856,7 @@ fn preview_cell(
             }),
     )
     .width(width)
+    .padding([0.0, design::get().space.xs])
     .clip(true)
     .into()
 }
@@ -892,8 +898,10 @@ fn setting_number<'a>(
     setting_row(
         label.to_string(),
         setting_control(
-            text_input("", value)
+            super::input("", value)
+                .id(field.widget_id())
                 .on_input(move |value| Message::NumberChanged(field, value))
+                .on_submit(Message::SubmitNumber)
                 .align_x(alignment::Horizontal::Center)
                 .padding(5)
                 .width(Length::Fill)

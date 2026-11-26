@@ -1,4 +1,5 @@
 use crate::app::{display_text, scope_label, App, Page, Request};
+use crate::management;
 use bitnet_core::{now_secs, HistoryEvent};
 use ratatui::{
     layout::{Constraint, Layout, Rect},
@@ -25,10 +26,8 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App, request: Option<Request>) {
         Constraint::Length(2),
     ])
     .areas(area);
-    let title = match app.page {
-        Page::Status => "连接状态",
-        Page::History => "事件日志",
-    };
+    let english = app.english();
+    let title = app.page.title(english);
     let simulation = app.status.as_ref().is_some_and(|status| status.simulation);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
@@ -43,8 +42,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App, request: Option<Request>) {
     );
     let mut hint = match app.page {
         Page::Status => {
-            status(frame, app, content);
-            "Tab 日志 · r 刷新 · c 检测 · l 登录 · a 暂停/恢复 · s 启动 · q 退出"
+            let [summary, actions] =
+                Layout::vertical([Constraint::Percentage(60), Constraint::Min(3)]).areas(content);
+            status(frame, app, summary);
+            menu(frame, app, actions);
+            if english {
+                "Tab pages · ↑↓ Enter actions · c check · l sign in · a pause/resume · q quit"
+            } else {
+                "Tab 切页 · ↑↓ Enter 操作 · c 检测 · l 登录 · a 暂停/恢复 · q 退出"
+            }
         }
         Page::History => {
             history(frame, app, content);
@@ -53,7 +59,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App, request: Option<Request>) {
             } else if app.history_detail {
                 "Enter / Esc 返回日志 · q 退出"
             } else {
-                "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 详情 · w Web UI · r 刷新 · Tab 状态"
+                "↑↓ 选择 · PgUp/PgDn 翻页 · Enter 详情 · w Web UI · r 刷新 · Tab 切页"
+            }
+        }
+        _ => {
+            menu(frame, app, content);
+            if english {
+                "Tab / Shift+Tab pages · ↑↓ select · Enter act · q quit"
+            } else {
+                "Tab / Shift+Tab 切页 · ↑↓ 选择 · Enter 操作 · q 退出"
             }
         }
     }
@@ -65,10 +79,15 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App, request: Option<Request>) {
             " · p 显示 IP"
         });
     }
-    let notice = request
-        .filter(|request| *request != Request::Status)
-        .map(|request| format!("正在{}…", request.label()))
-        .or_else(|| app.notice.clone())
+    let notice = app
+        .management
+        .prompt()
+        .or_else(|| {
+            request
+                .filter(|request| !request.is_status())
+                .map(|request| format!("正在{}…", request.label()))
+                .or_else(|| app.notice.clone())
+        })
         .unwrap_or_default();
     frame.render_widget(
         Paragraph::new(vec![
@@ -109,7 +128,7 @@ fn status(frame: &mut Frame<'_>, app: &App, content: Rect) {
                 200,
                 app.addresses_revealed,
             )),
-            Line::raw("按 s 启动个人引擎，按 r 重试。"),
+            Line::raw("正在自动连接后台，可按 r 重试。"),
         ]
     };
     frame.render_widget(
@@ -117,6 +136,88 @@ fn status(frame: &mut Frame<'_>, app: &App, content: Rect) {
             .block(Block::bordered().title(" 连接 "))
             .wrap(Wrap { trim: false }),
         content,
+    );
+}
+
+fn menu(frame: &mut Frame<'_>, app: &App, area: Rect) {
+    let entries = management::entries(app);
+    let cursor = app.management.cursor.min(entries.len().saturating_sub(1));
+    let title = match app.page {
+        Page::Status => " 操作 ",
+        _ => app.page.title(app.english()),
+    };
+    let height = usize::from(area.height.saturating_sub(2)).max(1);
+    let mut lines = Vec::new();
+    if app.page == Page::Status {
+        if let Some(statistics) = &app.management.statistics {
+            lines.push(Line::raw(format!(
+                "成功 {} · 失败 {} · 重连 {} · 在线 {} 分钟",
+                statistics.login_successes,
+                statistics.login_failures,
+                statistics.reconnects,
+                statistics.observed_online_seconds / 60,
+            )));
+        }
+        if let Some(finding) = app
+            .management
+            .report
+            .as_ref()
+            .and_then(|report| report.findings.first())
+        {
+            lines.push(Line::raw(display_text(
+                finding,
+                200,
+                app.addresses_revealed,
+            )));
+        }
+    }
+    if app.page == Page::Service {
+        if let Some(snapshot) = &app.snapshot {
+            let service = &snapshot.service;
+            lines.push(Line::raw(format!(
+                "系统后台 · {} · {}",
+                if !service.installed {
+                    "未安装"
+                } else if service.running {
+                    "运行中"
+                } else {
+                    "已停止"
+                },
+                if service.enabled {
+                    "开机启动已启用"
+                } else {
+                    "开机启动已停用"
+                },
+            )));
+        }
+    }
+    let rows = height.saturating_sub(lines.len()).max(1);
+    let start = cursor / rows * rows;
+    lines.extend(
+        entries
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(rows)
+            .map(|(index, entry)| {
+                let selected = index == cursor;
+                let label = display_text(&entry.label, 200, app.addresses_revealed);
+                Line::styled(
+                    format!("{} {label}", if selected { "›" } else { " " }),
+                    if selected { EMPHASIS } else { Style::default() },
+                )
+            }),
+    );
+    if lines.is_empty() {
+        lines.push(Line::raw(if app.page == Page::Accounts {
+            "暂无账户。可在 GUI 中验证新账户，或使用 bitctl。"
+        } else {
+            "暂时没有可用操作。"
+        }));
+    }
+    frame.render_widget(
+        Paragraph::new(lines).block(Block::bordered().title(title)),
+        area,
     );
 }
 

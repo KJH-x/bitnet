@@ -3,9 +3,7 @@ use crate::core::text::{Alignment, Ellipsis, Shaping, Wrapping};
 use crate::core::{Color, Font, Pixels, Point, Rectangle, Transformation};
 use crate::graphics::text::cache::{self, Cache};
 use crate::graphics::text::cosmic_text;
-use crate::graphics::text::editor;
 use crate::graphics::text::font_system;
-use crate::graphics::text::paragraph;
 
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
@@ -38,53 +36,40 @@ impl Pipeline {
         self.cache = RefCell::new(Cache::new());
     }
 
-    pub fn draw_paragraph(
+    /// Draws a recorded text layout. Paragraphs, editors and raw text all keep
+    /// the layout they were recorded with, so drawing never depends on the
+    /// widget that produced it still being alive.
+    pub fn draw_snapshot(
         &mut self,
-        paragraph: &paragraph::Weak,
+        snapshot: &TextSnapshot,
         position: Point,
         color: Color,
         renderer: &mut vello_cpu::RenderContext,
         transformation: Transformation,
     ) {
-        let Some(paragraph) = paragraph.upgrade() else {
-            return;
-        };
-
         let mut font_system = font_system().write().expect("Write font system");
 
-        draw(
+        let position = position * transformation;
+        let scale = transformation.scale_factor();
+        let scroll = snapshot.scroll.horizontal;
+
+        draw_glyphs(
             font_system.raw(),
             &mut self.glyph_cache,
-            paragraph.buffer(),
-            position,
+            snapshot.runs.iter().flat_map(|run| {
+                let line_y = run.line_y;
+
+                run.glyphs.iter().map(move |glyph| {
+                    (
+                        glyph.physical((position.x - scroll, position.y), scale),
+                        glyph.color_opt,
+                        line_y,
+                    )
+                })
+            }),
             color,
             renderer,
-            transformation,
-        );
-    }
-
-    pub fn draw_editor(
-        &mut self,
-        editor: &editor::Weak,
-        position: Point,
-        color: Color,
-        renderer: &mut vello_cpu::RenderContext,
-        transformation: Transformation,
-    ) {
-        let Some(editor) = editor.upgrade() else {
-            return;
-        };
-
-        let mut font_system = font_system().write().expect("Write font system");
-
-        draw(
-            font_system.raw(),
-            &mut self.glyph_cache,
-            editor.buffer(),
-            position,
-            color,
-            renderer,
-            transformation,
+            scale,
         );
     }
 
@@ -149,31 +134,69 @@ impl Pipeline {
         );
     }
 
-    pub fn draw_raw(
-        &mut self,
-        buffer: &cosmic_text::Buffer,
-        position: Point,
-        color: Color,
-        renderer: &mut vello_cpu::RenderContext,
-        transformation: Transformation,
-    ) {
-        let mut font_system = font_system().write().expect("Write font system");
-
-        draw(
-            font_system.raw(),
-            &mut self.glyph_cache,
-            buffer,
-            position,
-            color,
-            renderer,
-            transformation,
-        );
-    }
-
     pub fn trim_cache(&mut self) {
         self.cache.get_mut().trim();
         self.glyph_cache.trim();
     }
+}
+
+/// The laid out glyphs of a text primitive, captured when the primitive is
+/// recorded.
+///
+/// Neither an `editor::Weak` nor a `paragraph::Weak` can be relied on until the
+/// frame is presented: the compositor re-renders retained layers to answer
+/// screenshot requests, and an `Editor` replaces its internal `Arc` whenever it
+/// is updated. Recording the layout keeps the primitive renderable without
+/// keeping the widget alive.
+#[derive(Debug, Clone)]
+pub struct TextSnapshot {
+    runs: Vec<TextRun>,
+    scroll: cosmic_text::Scroll,
+}
+
+#[derive(Debug, Clone)]
+struct TextRun {
+    line_y: f32,
+    glyphs: Vec<cosmic_text::LayoutGlyph>,
+}
+
+impl TextSnapshot {
+    pub fn new(buffer: &cosmic_text::Buffer) -> Self {
+        TextSnapshot {
+            runs: buffer
+                .layout_runs()
+                .map(|run| TextRun {
+                    line_y: run.line_y,
+                    glyphs: run.glyphs.to_vec(),
+                })
+                .collect(),
+            scroll: buffer.scroll(),
+        }
+    }
+}
+
+impl PartialEq for TextSnapshot {
+    fn eq(&self, other: &Self) -> bool {
+        self.scroll == other.scroll
+            && self.runs.len() == other.runs.len()
+            && self
+                .runs
+                .iter()
+                .zip(&other.runs)
+                .all(|(a, b)| a.line_y == b.line_y && glyphs_eq(&a.glyphs, &b.glyphs))
+    }
+}
+
+fn glyphs_eq(a: &[cosmic_text::LayoutGlyph], b: &[cosmic_text::LayoutGlyph]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| {
+            a.font_id == b.font_id
+                && a.glyph_id == b.glyph_id
+                && a.font_size == b.font_size
+                && a.x == b.x
+                && a.y == b.y
+                && a.color_opt == b.color_opt
+        })
 }
 
 fn draw(
@@ -186,56 +209,75 @@ fn draw(
     transformation: Transformation,
 ) {
     let position = position * transformation;
-
-    let mut swash = cosmic_text::SwashCache::new();
+    let scale = transformation.scale_factor();
     let scroll = buffer.scroll();
 
-    for run in buffer.layout_runs() {
-        for glyph in run.glyphs {
-            let physical_glyph = glyph.physical(
-                (position.x - scroll.horizontal, position.y),
-                transformation.scale_factor(),
-            );
+    draw_glyphs(
+        font_system,
+        glyph_cache,
+        buffer.layout_runs().flat_map(|run| {
+            let line_y = run.line_y;
 
-            if let Some((pixmap, placement)) = glyph_cache.allocate(
-                physical_glyph.cache_key,
-                glyph.color_opt.map(from_color).unwrap_or(color),
-                font_system,
-                &mut swash,
-            ) {
-                // TODO
-                let _opacity =
-                    color.a * glyph.color_opt.map(|c| c.a() as f32 / 255.0).unwrap_or(1.0);
+            run.glyphs.iter().map(move |glyph| {
+                (
+                    glyph.physical((position.x - scroll.horizontal, position.y), scale),
+                    glyph.color_opt,
+                    line_y,
+                )
+            })
+        }),
+        color,
+        renderer,
+        scale,
+    );
+}
 
-                renderer.set_paint(vello_cpu::peniko::Brush::Image(
-                    vello_cpu::peniko::ImageBrush {
-                        image: vello_cpu::ImageSource::Pixmap(pixmap.clone()),
-                        sampler: vello_cpu::peniko::ImageSampler::new()
-                            // .with_alpha(opacity) // TODO: Uncomment once vello_cpu supports it
-                            .with_quality(vello_cpu::peniko::ImageQuality::Low),
-                    },
-                ));
+fn draw_glyphs(
+    font_system: &mut cosmic_text::FontSystem,
+    glyph_cache: &mut GlyphCache,
+    glyphs: impl Iterator<Item = (cosmic_text::PhysicalGlyph, Option<cosmic_text::Color>, f32)>,
+    color: Color,
+    renderer: &mut vello_cpu::RenderContext,
+    scale: f32,
+) {
+    let mut swash = cosmic_text::SwashCache::new();
 
-                let position = Point {
-                    x: physical_glyph.x as f32 + placement.left as f32,
-                    y: physical_glyph.y as f32 - placement.top as f32
-                        + run.line_y * transformation.scale_factor(),
-                };
+    for (physical_glyph, color_opt, line_y) in glyphs {
+        if let Some((pixmap, placement)) = glyph_cache.allocate(
+            physical_glyph.cache_key,
+            color_opt.map(from_color).unwrap_or(color),
+            font_system,
+            &mut swash,
+        ) {
+            // The glyph pixmap is already tinted and premultiplied, so the paint
+            // keeps the full opacity it was rasterized with.
+            renderer.set_paint(vello_cpu::peniko::Brush::Image(
+                vello_cpu::peniko::ImageBrush {
+                    image: vello_cpu::ImageSource::Pixmap(pixmap.clone()),
+                    sampler: vello_cpu::peniko::ImageSampler::new()
+                        .with_alpha(1.0)
+                        .with_quality(vello_cpu::peniko::ImageQuality::Low),
+                },
+            ));
 
-                renderer.set_transform(vello_cpu::kurbo::Affine::translate((
-                    f64::from(position.x),
-                    f64::from(position.y),
-                )));
+            let position = Point {
+                x: physical_glyph.x as f32 + placement.left as f32,
+                y: physical_glyph.y as f32 - placement.top as f32 + line_y * scale,
+            };
 
-                renderer.fill_rect(&super::into_rect(Rectangle {
-                    x: 0.0,
-                    y: 0.0,
-                    width: f32::from(pixmap.width()),
-                    height: f32::from(pixmap.height()),
-                }));
+            renderer.set_transform(vello_cpu::kurbo::Affine::translate((
+                f64::from(position.x),
+                f64::from(position.y),
+            )));
 
-                renderer.reset_transform();
-            }
+            renderer.fill_rect(&super::into_rect(Rectangle {
+                x: 0.0,
+                y: 0.0,
+                width: f32::from(pixmap.width()),
+                height: f32::from(pixmap.height()),
+            }));
+
+            renderer.reset_transform();
         }
     }
 }
@@ -249,10 +291,10 @@ fn from_color(color: cosmic_text::Color) -> Color {
 #[derive(Debug, Clone, Default)]
 struct GlyphCache {
     entries: FxHashMap<
-        (cosmic_text::CacheKey, [u8; 3]),
+        (cosmic_text::CacheKey, [u8; 4]),
         (Arc<vello_cpu::Pixmap>, cosmic_text::Placement),
     >,
-    recently_used: FxHashSet<(cosmic_text::CacheKey, [u8; 3])>,
+    recently_used: FxHashSet<(cosmic_text::CacheKey, [u8; 4])>,
     trim_count: usize,
 }
 
@@ -272,8 +314,8 @@ impl GlyphCache {
         swash: &mut cosmic_text::SwashCache,
     ) -> Option<(&Arc<vello_cpu::Pixmap>, cosmic_text::Placement)> {
         let color = super::into_color(color).premultiply();
-        let vello_cpu::color::PremulRgba8 { r, g, b, .. } = color.to_rgba8();
-        let key = (cache_key, [r, g, b]);
+        let vello_cpu::color::PremulRgba8 { r, g, b, a } = color.to_rgba8();
+        let key = (cache_key, [r, g, b, a]);
 
         if let hash_map::Entry::Vacant(entry) = self.entries.entry(key) {
             // TODO: Outline support
@@ -290,7 +332,6 @@ impl GlyphCache {
 
             match image.content {
                 cosmic_text::SwashContent::Mask => {
-                    // TODO: Blend alpha
                     let mut i = 0;
 
                     for y in 0..height {
@@ -312,7 +353,6 @@ impl GlyphCache {
 
                     for y in 0..height {
                         for x in 0..width {
-                            // TODO: Blend alpha
                             buffer.set_pixel(
                                 x,
                                 y,
@@ -331,7 +371,25 @@ impl GlyphCache {
                     }
                 }
                 cosmic_text::SwashContent::SubpixelMask => {
-                    // TODO
+                    // Per subpixel coverage is averaged into a single grayscale
+                    // coverage; the glyph is drawn, not dropped.
+                    let mut i = 0;
+
+                    for y in 0..height {
+                        for x in 0..width {
+                            let coverage = f32::from(image.data[i])
+                                + f32::from(image.data[i + 1])
+                                + f32::from(image.data[i + 2]);
+
+                            buffer.set_pixel(
+                                x,
+                                y,
+                                color.multiply_alpha(coverage / (3.0 * 255.0)).to_rgba8(),
+                            );
+
+                            i += 4;
+                        }
+                    }
                 }
             }
 

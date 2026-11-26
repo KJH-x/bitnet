@@ -9,19 +9,54 @@ use std::{
 pub struct Client {
     pub scope: Scope,
     exact_scope: bool,
+    frontend: bool,
 }
 impl Client {
     pub fn new(scope: Scope) -> Self {
         Self {
             scope,
             exact_scope: false,
+            frontend: false,
         }
     }
     pub fn exact(scope: Scope) -> Self {
         Self {
             scope,
             exact_scope: true,
+            frontend: false,
         }
+    }
+    pub fn frontend(scope: Scope) -> Self {
+        Self {
+            frontend: true,
+            ..Self::exact(scope)
+        }
+    }
+
+    pub fn frontend_scope(service: &ServiceStatus) -> Scope {
+        if service.running || (service.installed && service.detail.is_some()) {
+            Scope::System
+        } else {
+            Scope::User
+        }
+    }
+
+    pub async fn retire_legacy_personal_autostart() -> Result<(), AppError> {
+        if simulation_only() {
+            return Ok(());
+        }
+        let mut preferences = read_preferences();
+        if !preferences.engine {
+            return Ok(());
+        }
+        super::maintenance::execute(
+            Scope::User,
+            super::maintenance::MaintenanceAction::SetAutostart { enabled: false },
+            false,
+        )
+        .await?;
+        preferences.engine = false;
+        write_preferences(&preferences)
     }
     pub fn service_status() -> ServiceStatus {
         if simulation_only() {
@@ -62,7 +97,7 @@ impl Client {
             return super::ipc::request(Scope::User, command).await;
         }
         let effective = self.effective_scope();
-        let personal = self.scope == Scope::User && effective == Scope::System;
+        let personal = self.frontend || (self.scope == Scope::User && effective == Scope::System);
         let mut requested_preferences = None;
         if personal {
             if let Command::SettingsPut { settings, .. } = &mut command {
@@ -70,18 +105,27 @@ impl Client {
                 requested_preferences = Some(UserPreferences {
                     engine: settings.user_autostart,
                     gui: settings.gui_autostart,
+                    start_hidden: self.frontend.then_some(settings.start_hidden),
                 });
                 // Shared service settings never represent a particular user's login items.
-                let current = super::ipc::request(Scope::System, Command::Status)
+                let current = super::ipc::request(effective, Command::Status)
                     .await?
                     .snapshot()?;
                 settings.user_autostart = current.settings.user_autostart;
                 settings.gui_autostart = current.settings.gui_autostart;
+                if self.frontend {
+                    settings.start_hidden = current.settings.start_hidden;
+                }
             }
         }
         let mut result = super::ipc::request(effective, command).await?;
-        if let Some(preferences) = requested_preferences {
+        if let Some(mut preferences) = requested_preferences {
             let old = read_preferences();
+            if self.frontend {
+                preferences.engine = old.engine;
+            } else {
+                preferences.start_hidden = old.start_hidden;
+            }
             if preferences.engine != old.engine {
                 super::maintenance::execute(
                     Scope::User,
@@ -114,26 +158,41 @@ impl Client {
                     )
                 })?;
             }
-            let path = bitnet_platform::paths(Scope::User)?
-                .data_dir
-                .join("preferences.json");
-            super::persistence::atomic_write(
-                &path,
-                &serde_json::to_vec(&preferences)
-                    .map_err(|_| AppError::new(ErrorCode::Internal, "个人设置编码失败"))?,
-            )?;
+            write_preferences(&preferences)?;
         }
         if personal {
             if let ReplyData::Snapshot(snapshot) = &mut result {
                 let preferences = read_preferences();
-                snapshot.settings.user_autostart = preferences.engine;
+                snapshot.settings.user_autostart = !self.frontend && preferences.engine;
                 snapshot.settings.gui_autostart = preferences.gui;
+                if self.frontend {
+                    if let Some(start_hidden) = preferences.start_hidden {
+                        snapshot.settings.start_hidden = start_hidden;
+                    }
+                }
             }
         }
         Ok(result)
     }
     pub async fn status(&self) -> Result<Snapshot, AppError> {
         self.command(Command::Status).await?.snapshot()
+    }
+
+    pub async fn connect_frontend(&self, handoff: bool) -> Result<Snapshot, AppError> {
+        let snapshot = match self.status().await {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                self.ensure_running().await?;
+                self.status().await?
+            }
+        };
+        if handoff && self.frontend && snapshot.scope == Scope::System && !simulation_only() {
+            let personal = Self::exact(Scope::User);
+            if personal.status().await.is_ok() {
+                personal.command(Command::Shutdown).await?;
+            }
+        }
+        Ok(snapshot)
     }
     pub async fn ensure_running(&self) -> Result<(), AppError> {
         if self.status().await.is_ok() {
@@ -159,7 +218,9 @@ impl Client {
         }
         if self.exact_scope {
             let service = Self::service_status();
-            if service.running || service.detail.is_some() {
+            if service.running
+                || (service.detail.is_some() && (!self.frontend || service.installed))
+            {
                 return Err(AppError::new(
                     ErrorCode::Busy,
                     "请先停止系统后台，再启动个人引擎",
@@ -200,6 +261,8 @@ fn simulation_only() -> bool {
 struct UserPreferences {
     engine: bool,
     gui: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_hidden: Option<bool>,
 }
 fn read_preferences() -> UserPreferences {
     use std::io::Read;
@@ -209,7 +272,12 @@ fn read_preferences() -> UserPreferences {
     if let Ok(file) = std::fs::File::open(paths.data_dir.join("preferences.json")) {
         let mut bytes = Vec::new();
         if file.take(4096).read_to_end(&mut bytes).is_ok() && bytes.len() < 4096 {
-            if let Ok(value) = serde_json::from_slice(&bytes) {
+            if let Ok(mut value) = serde_json::from_slice::<UserPreferences>(&bytes) {
+                if value.start_hidden.is_none() {
+                    value.start_hidden = super::persistence::read_settings(&paths.config_file)
+                        .ok()
+                        .map(|settings| settings.start_hidden);
+                }
                 return value;
             }
         }
@@ -218,8 +286,17 @@ fn read_preferences() -> UserPreferences {
         .map(|s| UserPreferences {
             engine: s.user_autostart,
             gui: s.gui_autostart,
+            start_hidden: Some(s.start_hidden),
         })
         .unwrap_or_default()
+}
+fn write_preferences(preferences: &UserPreferences) -> Result<(), AppError> {
+    let path = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join("preferences.json");
+    let encoded = serde_json::to_vec(preferences)
+        .map_err(|_| AppError::new(ErrorCode::Internal, "个人设置编码失败"))?;
+    super::persistence::atomic_write(&path, &encoded)
 }
 pub fn engine_path() -> Result<PathBuf, AppError> {
     let current = std::env::current_exe()

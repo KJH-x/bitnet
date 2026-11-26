@@ -35,6 +35,7 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub checked_at: u64,
     pub findings: Vec<String>,
     pub text: String,
     pub ipv6: Ipv6Assessment,
@@ -96,6 +97,7 @@ pub async fn collect_with_ipv6(
     selected: Option<crate::maintenance::InterfaceTarget>,
 ) -> Report {
     let mut snapshot = snapshot.unwrap_or_else(|| Snapshot::new(Scope::User));
+    let checked_at = bitnet_core::now_secs();
     let simulation = simulation
         || snapshot
             .capabilities
@@ -105,23 +107,25 @@ pub async fn collect_with_ipv6(
         Some(health) if !simulation => health,
         _ => probe_ipv6_locally(&snapshot.settings, simulation).await,
     };
-    let (native, dns, probes, reference, repeated_dns_failure) = if simulation {
+    let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = if simulation {
         (
             NativeEvidence::default(),
             vec![],
             vec![],
             ipv6::ReferenceProbe::default(),
             false,
+            campus_icmp_unavailable(english, true),
         )
     } else {
         let destinations = ipv6::route_targets(&fresh);
         let native = tokio::task::spawn_blocking(move || native_evidence(&destinations, None));
-        let (native, dns, probes, reference, repeated_dns_failure) = tokio::join!(
+        let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = tokio::join!(
             native,
             check_dns(&snapshot),
             check_targets(),
             ipv6::reference_probe(&fresh, &snapshot.settings),
             ipv6::confirm_dns_failure(&fresh, &snapshot.settings),
+            campus_icmp(english),
         );
         (
             native.unwrap_or_else(|_| NativeEvidence {
@@ -132,6 +136,7 @@ pub async fn collect_with_ipv6(
             probes,
             reference,
             repeated_dns_failure,
+            campus_icmp,
         )
     };
     let controller = if simulation {
@@ -176,6 +181,8 @@ pub async fn collect_with_ipv6(
             tcp: probes,
             controller,
             ipv6: ipv6_rows,
+            campus_icmp,
+            checked_at,
         },
         ipv6,
         english,
@@ -188,6 +195,8 @@ struct ReportRows {
     tcp: Rows,
     controller: Rows,
     ipv6: Rows,
+    campus_icmp: Rows,
+    checked_at: u64,
 }
 
 pub async fn open_in_browser(
@@ -252,6 +261,15 @@ fn launch_browser(uri: &str) -> bool {
 }
 
 fn capture(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
+    capture_result(program, args, timeout)
+        .and_then(|(ok, output)| (ok == Some(true)).then_some(output))
+}
+
+fn capture_result(
+    program: &Path,
+    args: &[&str],
+    timeout: Duration,
+) -> Option<(Option<bool>, String)> {
     let mut process = Command::new(program);
     process
         .args(args)
@@ -270,22 +288,131 @@ fn capture(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
         pipe.take(OUTPUT_LIMIT as u64 + 1)
             .read_to_end(&mut bytes)
             .ok()?;
-        (bytes.len() <= OUTPUT_LIMIT).then(|| String::from_utf8_lossy(&bytes).into_owned())
+        (bytes.len() <= OUTPUT_LIMIT).then(|| decode_output(&bytes))
     });
     let started = Instant::now();
-    loop {
+    let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) if status.success() => return reader.join().ok().flatten(),
+            Ok(Some(status)) => break Some(status.success()),
             Ok(None) if started.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(30))
             }
             _ => {
                 let _ = child.kill();
                 let _ = child.wait();
-                return None;
+                break None;
             }
         }
+    };
+    reader.join().ok().flatten().map(|output| (status, output))
+}
+
+fn decode_output(bytes: &[u8]) -> String {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        return text.into();
     }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+        let mut utf16 = vec![0; bytes.len()];
+        // Windows networking utilities write the system OEM code page when piped.
+        let length = unsafe {
+            MultiByteToWideChar(
+                CP_OEMCP,
+                0,
+                bytes.as_ptr(),
+                bytes.len() as i32,
+                utf16.as_mut_ptr(),
+                utf16.len() as i32,
+            )
+        };
+        if length > 0 {
+            return String::from_utf16_lossy(&utf16[..length as usize]);
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+const CAMPUS_ICMP: [(&str, &str, &[&str]); 3] = [
+    ("10.0.0.55", "ping", &["-n", "4", "-w", "1000", "10.0.0.55"]),
+    (
+        "10.0.0.55",
+        "tracert -d",
+        &["-d", "-h", "16", "-w", "800", "10.0.0.55"],
+    ),
+    (
+        "10.0.0.54",
+        "tracert -d",
+        &["-d", "-h", "16", "-w", "800", "10.0.0.54"],
+    ),
+];
+
+fn campus_icmp_unavailable(english: bool, simulation: bool) -> Rows {
+    let reason = if simulation {
+        t(english, "模拟模式未执行", "Skipped in simulation")
+    } else {
+        t(english, "仅支持 Windows", "Windows only")
+    };
+    CAMPUS_ICMP
+        .iter()
+        .map(|(target, probe, _)| {
+            vec![
+                (*target).into(),
+                (*probe).into(),
+                reason.into(),
+                "—".into(),
+                "—".into(),
+            ]
+        })
+        .collect()
+}
+
+#[cfg(not(windows))]
+async fn campus_icmp(english: bool) -> Rows {
+    campus_icmp_unavailable(english, false)
+}
+
+#[cfg(windows)]
+async fn campus_icmp(english: bool) -> Rows {
+    let rows = CAMPUS_ICMP.map(|(target, label, args)| async move {
+        let start = Instant::now();
+        let result = tokio::task::spawn_blocking(move || {
+            let root = std::path::PathBuf::from(std::env::var_os("SystemRoot")?);
+            if !root.is_absolute() {
+                return None;
+            }
+            let program = if label == "ping" {
+                "ping.exe"
+            } else {
+                "tracert.exe"
+            };
+            capture_result(
+                &root.join("System32").join(program),
+                args,
+                Duration::from_secs(16),
+            )
+        })
+        .await
+        .ok()
+        .flatten();
+        let (status, details) = match result {
+            Some((Some(true), output)) => (t(english, "命令完成", "Command completed"), output),
+            Some((Some(false), output)) => (t(english, "未成功", "Command failed"), output),
+            Some((None, output)) => (t(english, "已达检测时限", "Time limit reached"), output),
+            None => (
+                t(english, "超时或不可用", "Timed out or unavailable"),
+                "—".into(),
+            ),
+        };
+        vec![
+            target.into(),
+            label.into(),
+            status.into(),
+            format!("{} ms", start.elapsed().as_millis()),
+            details,
+        ]
+    });
+    futures_util::future::join_all(rows).await
 }
 
 #[cfg(windows)]
@@ -760,6 +887,8 @@ fn render(
         tcp: probes,
         controller,
         ipv6: ipv6_rows,
+        campus_icmp,
+        checked_at,
     }: ReportRows,
     ipv6: Ipv6Assessment,
     english: bool,
@@ -873,25 +1002,12 @@ fn render(
         findings.push(translate("未发现需要处理的问题。", "No issues were found.").into());
     }
 
-    let check_time = snapshot
-        .health
-        .checked_at
-        .map_or_else(|| "—".into(), |time| format!("{time} (Unix UTC)"));
-    let ipv6_time = snapshot
-        .health
-        .ipv6_checked_at
-        .map_or_else(|| "—".into(), |time| format!("{time} (Unix UTC)"));
     let mut checks = vec![
         vec![
             "Internet".into(),
             health_label(&snapshot.health.internet).into(),
-            check_time.clone(),
         ],
-        vec![
-            "DNS".into(),
-            health_label(&snapshot.health.dns).into(),
-            check_time.clone(),
-        ],
+        vec!["DNS".into(), health_label(&snapshot.health.dns).into()],
         vec![
             "IPv6".into(),
             format!(
@@ -906,7 +1022,6 @@ fn render(
                     .confirmed_ipv6()
                     .map_or_else(|| "—".into(), |ip| ip.to_string()),
             ),
-            ipv6_time.clone(),
         ],
     ];
     checks.extend(snapshot.health.health_probes.iter().map(|probe| {
@@ -920,7 +1035,6 @@ fn render(
                     .map_or_else(|| "—".into(), |value| value.to_string()),
                 probe.elapsed_ms
             ),
-            check_time.clone(),
         ]
     }));
     checks.extend(snapshot.health.ipv6_probes.iter().map(|probe| {
@@ -953,7 +1067,6 @@ fn render(
                 probe.attempted,
                 probe.elapsed_ms,
             ),
-            ipv6_time.clone(),
         ]
     }));
     if let Some(probe) = &snapshot.health.dns_probe {
@@ -963,7 +1076,6 @@ fn render(
                 "{:?} · {} answers · {} ms",
                 probe.result, probe.addresses, probe.elapsed_ms
             ),
-            check_time.clone(),
         ]);
     }
     let active = snapshot
@@ -1122,6 +1234,12 @@ fn render(
             rows: native.reachability,
         },
         Section {
+            id: "campus-icmp",
+            title: translate("校园网关 Ping 与路由跟踪", "Campus gateway ping and trace"),
+            columns: &["Target", "Probe", "Run status", "Elapsed", "Output"],
+            rows: campus_icmp,
+        },
+        Section {
             id: "tcp",
             title: translate(
                 "外网与校园服务连通性",
@@ -1146,7 +1264,7 @@ fn render(
         Section {
             id: "health",
             title: translate("BitNet 健康检测记录", "BitNet health checks"),
-            columns: &["Probe", "Result", "Checked"],
+            columns: &["Probe", "Result"],
             rows: checks,
         },
         Section {
@@ -1168,12 +1286,14 @@ fn render(
     ];
     let title = translate("BitNet 网络诊断", "BitNet network diagnostics");
     let timestamp = bitnet_core::now_secs();
+    let time_label = translate("检测时间", "Checked");
+    let generated_label = translate("报告生成时间", "Generated");
     let mut plain = format!(
-        "{title} · {} · {timestamp} (Unix UTC)\n",
+        "{title} · {}\n{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)\n",
         snapshot.app_version
     );
     let mut html = format!(
-        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>BitNet {} · {timestamp} (Unix UTC)</p><ul>",
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>BitNet {} · {time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)</p><ul>",
         if english { "en" } else { "zh-CN" },
         escaped(&snapshot.app_version),
     );
@@ -1271,6 +1391,7 @@ fn render(
     }
     html.push_str("</main></html>");
     Report {
+        checked_at,
         ipv6,
         findings,
         text: plain,

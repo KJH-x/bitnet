@@ -263,6 +263,7 @@ impl App {
                             self.settings_actions.ipv6_editor = None;
                             self.clear_notice();
                             self.mark_settings_dirty();
+                            return self.save_settings();
                         }
                         Err(error) => self.error(error),
                     }

@@ -5,6 +5,8 @@ use crate::graphics::layer;
 use crate::graphics::text::{Editor, Paragraph, Text};
 use crate::graphics::{self, Image};
 
+use super::text::TextSnapshot;
+
 #[cfg(feature = "geometry")]
 use super::geometry;
 
@@ -19,7 +21,55 @@ pub struct Layer {
     #[cfg(feature = "geometry")]
     pub primitives: Vec<Item<geometry::Primitive>>,
     pub images: Vec<Image>,
-    pub text: Vec<Item<Text>>,
+    pub text: Vec<Item<TextPrimitive>>,
+}
+
+/// A recorded text primitive.
+///
+/// Laid-out text (paragraphs, editors and raw buffers) also keeps the glyph
+/// layout it was recorded with: the compositor re-renders retained layers when
+/// a screenshot is requested, which can happen after a widget has replaced or
+/// dropped the `Arc` behind its weak reference.
+#[derive(Debug, Clone)]
+pub struct TextPrimitive {
+    pub text: Text,
+    pub glyphs: Option<Arc<TextSnapshot>>,
+}
+
+impl TextPrimitive {
+    fn new(text: Text) -> Self {
+        Self { text, glyphs: None }
+    }
+}
+
+impl PartialEq for TextPrimitive {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.text, &other.text) {
+            (
+                Text::Editor {
+                    position,
+                    color,
+                    clip_bounds,
+                    transformation,
+                    ..
+                },
+                Text::Editor {
+                    position: other_position,
+                    color: other_color,
+                    clip_bounds: other_clip_bounds,
+                    transformation: other_transformation,
+                    ..
+                },
+            ) => {
+                position == other_position
+                    && color == other_color
+                    && clip_bounds == other_clip_bounds
+                    && transformation == other_transformation
+                    && self.glyphs == other.glyphs
+            }
+            _ => self.text == other.text,
+        }
+    }
 }
 
 impl Layer {
@@ -41,7 +91,7 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        let paragraph = Text::Paragraph {
+        let text = Text::Paragraph {
             paragraph: paragraph.downgrade(),
             position,
             color,
@@ -49,7 +99,10 @@ impl Layer {
             transformation,
         };
 
-        self.text.push(Item::Live(paragraph));
+        self.text.push(Item::Live(TextPrimitive {
+            text,
+            glyphs: Some(Arc::new(TextSnapshot::new(paragraph.buffer()))),
+        }));
     }
 
     pub fn draw_editor(
@@ -60,7 +113,7 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
-        let editor = Text::Editor {
+        let text = Text::Editor {
             editor: editor.downgrade(),
             position,
             color,
@@ -68,7 +121,10 @@ impl Layer {
             transformation,
         };
 
-        self.text.push(Item::Live(editor));
+        self.text.push(Item::Live(TextPrimitive {
+            text,
+            glyphs: Some(Arc::new(TextSnapshot::new(editor.buffer()))),
+        }));
     }
 
     pub fn draw_text(
@@ -94,16 +150,22 @@ impl Layer {
             clip_bounds: clip_bounds * transformation,
         };
 
-        self.text.push(Item::Live(text));
+        self.text.push(Item::Live(TextPrimitive::new(text)));
     }
 
     pub fn draw_text_raw(&mut self, raw: graphics::text::Raw, transformation: Transformation) {
+        let glyphs = raw
+            .buffer
+            .upgrade()
+            .map(|buffer| Arc::new(TextSnapshot::new(&buffer)));
+
         let raw = Text::Raw {
             raw,
             transformation,
         };
 
-        self.text.push(Item::Live(raw));
+        self.text
+            .push(Item::Live(TextPrimitive { text: raw, glyphs }));
     }
 
     pub fn draw_text_group(
@@ -112,6 +174,8 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let text = text.into_iter().map(TextPrimitive::new).collect();
+
         self.text
             .push(Item::Group(text, clip_bounds, transformation));
     }
@@ -122,6 +186,8 @@ impl Layer {
         clip_bounds: Rectangle,
         transformation: Transformation,
     ) {
+        let text = text.iter().cloned().map(TextPrimitive::new).collect();
+
         self.text
             .push(Item::Cached(text, clip_bounds, transformation));
     }
@@ -242,7 +308,7 @@ impl Layer {
             |item| {
                 item.as_slice()
                     .iter()
-                    .filter_map(Text::visible_bounds)
+                    .filter_map(|primitive| primitive.text.visible_bounds())
                     .map(|bounds| bounds * item.transformation())
                     .collect()
             },
@@ -250,8 +316,10 @@ impl Layer {
                 damage::list(
                     text_a.as_slice(),
                     text_b.as_slice(),
-                    |text| {
-                        text.visible_bounds()
+                    |primitive| {
+                        primitive
+                            .text
+                            .visible_bounds()
                             .into_iter()
                             .map(|bounds| bounds * text_a.transformation())
                             .collect()

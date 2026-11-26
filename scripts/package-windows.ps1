@@ -13,7 +13,10 @@ $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $sourceVersion=(& python "$PSScriptRoot\package-version.py" --for-package)
 if($LASTEXITCODE) {throw 'No new package version is available'}
 if(-not $Version) {$Version=$sourceVersion}
-if($Version -notmatch '^\d+\.\d+\.\d+$' -or $sourceVersion -ne $Version) {throw 'Package version must match workspace.package.version; update source before building a release'}
+if($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $sourceVersion -ne $Version) {throw 'Package version must match workspace.package.version; update source before building a release'}
+# Windows Installer has no pre-release concept: author the numeric core and keep
+# the pre-release marker in the file names, output directory and build-info.
+$msiVersion=($Version -split '-')[0]
 $out=Join-Path $root "dist\BitNet-$Version-windows-$Arch"
 if(Test-Path -LiteralPath "$out\SHA256SUMS") {throw "Packages already exist for $Version; increment the version before packaging again"}
 $tools=Join-Path $root '.local\tools'
@@ -78,7 +81,7 @@ $parts=0..4 | ForEach-Object {[BitConverter]::ToUInt32($hash,$_ * 4)}
 $sid='S-1-5-80-'+($parts -join '-')
 $sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
 $programFiles=if($Arch -eq 'x86') {'ProgramFilesFolder'} else {'ProgramFiles64Folder'}
-$definitions=@('-d',"Version=$Version",'-d',"Stage=$stage")
+$definitions=@('-d',"Version=$msiVersion",'-d',"Stage=$stage")
 function ProductCode([string]$Kind) {
     $bytes=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("top.nsapi.bitnet/$Kind/$Version/$Arch"))
     $guidBytes=New-Object byte[] 16; [Array]::Copy($bytes,$guidBytes,16)

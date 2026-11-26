@@ -1,6 +1,7 @@
+use crate::management::{self, Management, Output};
 use bitnet_core::{
     AppError, AuthState, Command, EngineState, Environment, ErrorCode, Health, HistoryEvent,
-    Ipv6Status, ReplyData, Scope, Snapshot,
+    LocalIpv6Status, ReplyData, Scope, Snapshot,
 };
 use bitnet_runtime::client::Client;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
@@ -12,7 +13,8 @@ const FILTER_LIMIT: usize = 64;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Request {
     Status,
-    Start,
+    EnterStatus,
+    Menu,
     Check,
     Login,
     Pause,
@@ -22,13 +24,14 @@ pub(super) enum Request {
 }
 
 impl Request {
+    pub(super) fn is_status(self) -> bool {
+        matches!(self, Self::Status | Self::EnterStatus)
+    }
+
     pub(super) async fn send(self, client: &Client) -> Result<ReplyData, AppError> {
         let command = match self {
-            Self::Status => Command::Status,
-            Self::Start => {
-                client.ensure_running().await?;
-                Command::Status
-            }
+            Self::Status | Self::EnterStatus => Command::Status,
+            Self::Menu => return Err(AppError::new(ErrorCode::Internal, "Missing menu action")),
             Self::Check => Command::Check,
             Self::Login => Command::Login {
                 account_id: None,
@@ -62,8 +65,8 @@ impl Request {
 
     pub(super) fn label(self) -> &'static str {
         match self {
-            Self::Status => "读取状态",
-            Self::Start => "连接引擎",
+            Self::Status | Self::EnterStatus => "读取状态",
+            Self::Menu => "执行操作",
             Self::Check => "检测网络",
             Self::Login => "登录校园网",
             Self::Pause => "暂停自动认证",
@@ -77,7 +80,43 @@ impl Request {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Page {
     Status,
+    Accounts,
+    Networks,
+    Service,
+    Settings,
     History,
+}
+
+impl Page {
+    const ALL: [Self; 6] = [
+        Self::Status,
+        Self::Accounts,
+        Self::Networks,
+        Self::Service,
+        Self::Settings,
+        Self::History,
+    ];
+
+    pub fn title(self, english: bool) -> &'static str {
+        if english {
+            return match self {
+                Self::Status => "Connection",
+                Self::Accounts => "Accounts",
+                Self::Networks => "Network",
+                Self::Service => "Background service",
+                Self::Settings => "Settings",
+                Self::History => "Event log",
+            };
+        }
+        match self {
+            Self::Status => "连接状态",
+            Self::Accounts => "账户管理",
+            Self::Networks => "网络与规则",
+            Self::Service => "后台服务",
+            Self::Settings => "软件设置",
+            Self::History => "事件日志",
+        }
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -135,7 +174,11 @@ impl StatusView {
                     "互联网 {} · DNS {} · IPv6 {}",
                     health(&snapshot.health.internet),
                     health(&snapshot.health.dns),
-                    ipv6_health(snapshot.health.observed_ipv6_status())
+                    match snapshot.connection_ipv6.status {
+                        LocalIpv6Status::Normal => "正常",
+                        LocalIpv6Status::Pending => "待定",
+                        LocalIpv6Status::Disabled => "未启用",
+                    }
                 ),
             ),
         ];
@@ -143,6 +186,12 @@ impl StatusView {
             Some(account.id.as_str()) == snapshot.settings.selected_account.as_deref()
         }) {
             fields.push(("已选账户", account.username.clone()));
+        }
+        for info in &snapshot.connection_ipv6.addresses {
+            fields.push(("本机 IPv6", info.address.to_string()));
+        }
+        if let Some(address) = snapshot.health.confirmed_ipv6() {
+            fields.push(("站点所见 IPv6", address.to_string()));
         }
         if let Some(error) = &snapshot.last_error {
             fields.push(("最近错误", error.message.clone()));
@@ -162,6 +211,8 @@ impl StatusView {
 
 pub(super) struct App {
     pub requested_scope: Scope,
+    pub snapshot: Option<Snapshot>,
+    pub management: Management,
     pub status: Option<StatusView>,
     pub status_error: Option<String>,
     pub notice: Option<String>,
@@ -181,6 +232,8 @@ impl App {
     pub(super) fn new(requested_scope: Scope) -> Self {
         Self {
             requested_scope,
+            snapshot: None,
+            management: Management::default(),
             status: None,
             status_error: None,
             notice: None,
@@ -224,21 +277,23 @@ impl App {
         self.exit
     }
 
+    pub(super) fn english(&self) -> bool {
+        self.snapshot
+            .as_ref()
+            .is_some_and(|snapshot| snapshot.settings.language == "en")
+    }
+
     pub(super) fn pending_history(&self) -> Option<Request> {
         (self.page == Page::History && self.history.is_none() && self.history_error.is_none())
             .then_some(Request::History)
     }
 
     pub(super) fn poll_request(&self) -> Option<Request> {
-        match self.page {
-            Page::Status => Some(Request::Status),
-            Page::History => self.pending_history(),
-        }
+        self.pending_history().or(Some(Request::Status))
     }
 
     pub(super) fn can_repeat(&self, key: KeyEvent) -> bool {
-        self.page == Page::History
-            && !self.history_detail
+        !self.history_detail
             && !self.filter_editing
             && matches!(
                 key.code,
@@ -249,6 +304,18 @@ impl App {
     pub(super) fn key(&mut self, key: KeyEvent, busy: bool) -> Option<Request> {
         if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
             self.exit = true;
+            return None;
+        }
+        if !key
+            .modifiers
+            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+            && self.management.prompt().is_some()
+        {
+            match self.management.input_key(key.code, self.snapshot.as_ref()) {
+                Err(error) => self.notice = Some(error.message),
+                Ok(true) if self.management.has_job() => return Some(Request::Menu),
+                _ => {}
+            }
             return None;
         }
         if self.filter_editing {
@@ -290,14 +357,27 @@ impl App {
                 self.exit = true;
                 return None;
             }
-            KeyCode::Tab | KeyCode::Char('h') => {
-                self.page = match self.page {
-                    Page::Status => Page::History,
-                    Page::History => Page::Status,
+            KeyCode::Tab | KeyCode::BackTab | KeyCode::Char('h') => {
+                let index = Page::ALL
+                    .iter()
+                    .position(|page| *page == self.page)
+                    .unwrap_or(0);
+                self.page = match key.code {
+                    KeyCode::Char('h') if self.page == Page::History => Page::Status,
+                    KeyCode::Char('h') => Page::History,
+                    KeyCode::BackTab => Page::ALL[(index + Page::ALL.len() - 1) % Page::ALL.len()],
+                    _ => Page::ALL[(index + 1) % Page::ALL.len()],
                 };
+                self.management.cursor = 0;
                 self.notice = None;
                 self.history_detail = false;
-                return (!busy).then(|| self.poll_request()).flatten();
+                return if busy {
+                    None
+                } else if self.page == Page::Status {
+                    Some(Request::EnterStatus)
+                } else {
+                    self.poll_request()
+                };
             }
             _ => {}
         }
@@ -307,9 +387,39 @@ impl App {
         if busy {
             return None;
         }
+        if matches!(
+            key.code,
+            KeyCode::Up | KeyCode::Down | KeyCode::PageUp | KeyCode::PageDown | KeyCode::Enter
+        ) {
+            let entries = management::entries(self);
+            let last = entries.len().saturating_sub(1);
+            let cursor = self.management.cursor.min(last);
+            match key.code {
+                KeyCode::Up => self.management.cursor = cursor.saturating_sub(1),
+                KeyCode::Down => self.management.cursor = (cursor + 1).min(last),
+                KeyCode::PageUp => {
+                    self.management.cursor = cursor.saturating_sub(self.history_page_size())
+                }
+                KeyCode::PageDown => {
+                    self.management.cursor = (cursor + self.history_page_size()).min(last)
+                }
+                KeyCode::Enter => {
+                    if let (Some(entry), Some(snapshot)) =
+                        (entries.into_iter().nth(cursor), &self.snapshot)
+                    {
+                        self.management.select(entry, snapshot);
+                        return self.management.has_job().then_some(Request::Menu);
+                    }
+                }
+                _ => {}
+            }
+            return None;
+        }
+        if self.page != Page::Status {
+            return (key.code == KeyCode::Char('r')).then_some(Request::Status);
+        }
         match key.code {
             KeyCode::Char('r') => Some(Request::Status),
-            KeyCode::Char('s') => Some(Request::Start),
             KeyCode::Char('c') if self.status.is_some() => Some(Request::Check),
             KeyCode::Char('l') if self.status.is_some() => Some(Request::Login),
             KeyCode::Char('a') => match &self.status {
@@ -319,7 +429,7 @@ impl App {
                     Request::Pause
                 }),
                 Some(_) => {
-                    self.notice = Some("自动认证尚未开启，请在 GUI 或 bitctl 中配置。".to_owned());
+                    self.notice = Some("请在操作列表确认并启用自动认证。".to_owned());
                     None
                 }
                 None => None,
@@ -364,8 +474,45 @@ impl App {
     pub(super) fn complete(
         &mut self,
         request: Request,
-        response: Result<ReplyData, AppError>,
+        response: Result<Output, AppError>,
     ) -> bool {
+        let response = match response {
+            Ok(Output::Reply(reply)) => Ok(reply),
+            Ok(Output::Report(report)) => {
+                self.notice = Some("诊断已完成，可打开浏览器报告。".into());
+                self.management.report = Some(report);
+                return true;
+            }
+            Ok(Output::Update(update)) => {
+                self.notice = Some(update.as_ref().map_or_else(
+                    || "没有可安装的更新".to_owned(),
+                    |update| format!("可安装 {}", update.version),
+                ));
+                self.management.update = update;
+                return true;
+            }
+            Err(error) => Err(error),
+        };
+        let response = match (request, response) {
+            (Request::Menu, Ok(ReplyData::Statistics(statistics))) => {
+                self.management.statistics = Some(statistics);
+                return true;
+            }
+            (Request::Menu, Ok(ReplyData::LogSize { bytes, .. })) => {
+                self.management.log_size = Some(bytes);
+                return true;
+            }
+            (Request::Menu, Ok(ReplyData::LogsCleared { .. })) => {
+                self.management.log_size = Some(0);
+                self.notice = Some("诊断日志已清除".into());
+                return true;
+            }
+            (Request::Menu, Ok(ReplyData::Ok { message })) => {
+                self.notice = Some(message);
+                return true;
+            }
+            (_, response) => response,
+        };
         if request == Request::OpenWeb {
             self.notice = Some(match response {
                 Ok(ReplyData::Ok { message }) => message,
@@ -391,14 +538,41 @@ impl App {
         let result = response.and_then(ReplyData::snapshot);
         match result {
             Ok(snapshot) => {
+                if self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|previous| previous.scope != snapshot.scope)
+                {
+                    self.management = Management::default();
+                    self.history = None;
+                    self.history_cursor = 0;
+                    self.history_error = None;
+                }
                 let status = StatusView::from_snapshot(&snapshot);
-                let changed = self.status.as_ref() != Some(&status) || self.status_error.is_some();
+                let changed = self.status.as_ref() != Some(&status)
+                    || self.status_error.is_some()
+                    || self.snapshot.as_ref().is_none_or(|old| {
+                        old.settings != snapshot.settings
+                            || old.accounts != snapshot.accounts
+                            || old.interfaces != snapshot.interfaces
+                            || old.connection_ipv6 != snapshot.connection_ipv6
+                            || (
+                                old.service.running,
+                                old.service.installed,
+                                old.service.enabled,
+                            ) != (
+                                snapshot.service.running,
+                                snapshot.service.installed,
+                                snapshot.service.enabled,
+                            )
+                    });
+                self.snapshot = Some(snapshot);
                 self.status = Some(status);
                 self.status_error = None;
-                if request != Request::Status {
+                if !request.is_status() {
                     self.notice = Some(format!("{}完成", request.label()));
                 }
-                changed || request != Request::Status
+                changed || !request.is_status()
             }
             Err(error) => {
                 let message =
@@ -407,12 +581,13 @@ impl App {
                     } else {
                         error.message
                     };
-                if request == Request::Status || request == Request::Start {
+                if request.is_status() {
                     let changed =
                         self.status.is_some() || self.status_error.as_deref() != Some(&message);
                     self.status = None;
                     self.status_error = Some(message);
-                    changed || request == Request::Start
+                    self.snapshot = None;
+                    changed
                 } else {
                     self.notice = Some(format!("{}失败 · {message}", request.label()));
                     true
@@ -546,17 +721,6 @@ fn health(value: &Health) -> &'static str {
         Health::Healthy => "正常",
         Health::Degraded => "异常",
         Health::Unavailable => "不可用",
-    }
-}
-
-fn ipv6_health(value: Ipv6Status) -> &'static str {
-    match value {
-        Ipv6Status::Unknown => "待确认",
-        Ipv6Status::Disabled => "未启用",
-        Ipv6Status::LinkLocalOnly => "仅限本地",
-        Ipv6Status::GlobalUnreachable => "探测失败",
-        Ipv6Status::GlobalNotPreferred => "非首选",
-        Ipv6Status::Normal => "正常",
     }
 }
 

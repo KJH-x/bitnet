@@ -210,6 +210,18 @@ fn column_label<'a>(label: &'a str, width: f32) -> Element<'a, Message> {
     }
 }
 
+fn column_label_start<'a>(label: &'a str, width: f32) -> Element<'a, Message> {
+    let d = design::get();
+    container(
+        text(label)
+            .size(d.typography.meta)
+            .style(design::text_style(design::muted)),
+    )
+    .width(Length::Fixed(width))
+    .align_x(alignment::Horizontal::Left)
+    .into()
+}
+
 impl App {
     pub(super) fn networks_workspace(&self, size: Size) -> Element<'_, Message> {
         let d = design::get();
@@ -246,9 +258,52 @@ impl App {
             NetworkSection::RuleEditor => self.rule_editor(),
             NetworkSection::Ipv6 => self.ipv6_page(size),
         };
-        column![navigation.wrap(), body]
+        navigation = navigation.push(Space::new().width(Length::Fill));
+        if section == NetworkSection::Adapters {
+            if let Some(toggle) = self.alternate_adapter_toggle() {
+                navigation = navigation.push(toggle);
+            }
+            navigation = navigation.push(super::ips_eye_button(self.ips_revealed));
+        }
+        column![navigation.align_y(alignment::Vertical::Center), body]
             .spacing(d.content.gap)
             .into()
+    }
+
+    fn alternate_adapter_toggle(&self) -> Option<Element<'_, Message>> {
+        let snapshot = self.snapshot.as_ref()?;
+        let saved = snapshot.settings.interface_id.as_deref();
+        let active = snapshot
+            .active_binding
+            .as_ref()
+            .map(|binding| binding.interface_id.as_str());
+        let count = snapshot
+            .interfaces
+            .iter()
+            .filter(|adapter| {
+                is_alternate_adapter(adapter)
+                    && Some(adapter.id.as_str()) != saved
+                    && Some(adapter.id.as_str()) != active
+            })
+            .count();
+        let label = if self.alternate_adapters {
+            self.t("隐藏备选网卡", "Hide other adapters")
+        } else {
+            self.t("显示备选网卡", "Show other adapters")
+        };
+        (count > 0).then(|| {
+            button(
+                text(format!("{label} ({count})"))
+                    .size(design::get().typography.body)
+                    .height(Length::Fill)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .on_press(Message::ToggleAlternateAdapters)
+            .height(Length::Fixed(32.0))
+            .padding([0, 12])
+            .style(design::flat_button)
+            .into()
+        })
     }
 
     fn network_columns(&self, width: f32) -> (f32, f32, f32) {
@@ -280,14 +335,7 @@ impl App {
             .as_ref()
             .map(|binding| binding.interface_id.as_str());
         let mut interfaces: Vec<_> = snapshot.interfaces.iter().collect();
-        let alternate_count = interfaces
-            .iter()
-            .filter(|candidate| is_alternate_adapter(candidate))
-            .filter(|candidate| {
-                Some(candidate.id.as_str()) != saved && Some(candidate.id.as_str()) != active
-            })
-            .count();
-        if !self.show_advanced || !self.alternate_adapters {
+        if !self.alternate_adapters {
             interfaces.retain(|candidate| {
                 !is_alternate_adapter(candidate)
                     || Some(candidate.id.as_str()) == saved
@@ -296,13 +344,23 @@ impl App {
         }
         let widths = self.network_columns(size.width);
         let (use_width, type_width, state_width) = widths;
+        let name_width = (size.width
+            - 2.0 * (d.card.pad + d.space.md)
+            - 5.0 * d.space.sm
+            - use_width
+            - type_width
+            - state_width
+            - d.networks.dns_width
+            - self.trust_column_width())
+        .clamp(160.0, 380.0);
         let header = row![
             column_label(self.t("使用", "Use"), use_width),
             column_label(self.t("类型", "Type"), type_width),
             column_label(self.t("状态", "State"), state_width),
-            column_label(self.t("网卡 · 网络", "Adapter · network"), 0.0),
+            column_label_start(self.t("网卡 · 网络", "Adapter · network"), name_width),
             column_label("DNS", d.networks.dns_width),
             column_label(self.t("信任", "Trust"), self.trust_column_width()),
+            Space::new().width(Length::Fill),
         ]
         .spacing(d.space.sm)
         .align_y(alignment::Vertical::Center)
@@ -312,14 +370,6 @@ impl App {
         let total = networks.len();
         let grouped = d.networks.group_by_kind;
         let row_height = d.networks.row_pad_y * 2.0 + 22.0;
-        let name_width = size.width
-            - 2.0 * (d.card.pad + d.space.md)
-            - 5.0 * d.space.sm
-            - use_width
-            - type_width
-            - state_width
-            - d.networks.dns_width
-            - self.trust_column_width();
         let maximum_section_heads = 4.0;
         let section_head_height = d.space.md * 2.0 + d.typography.meta + 4.0;
         let reserved = 198.0
@@ -353,41 +403,16 @@ impl App {
             );
         }
 
-        let editable = self.snapshot_current && !self.busy && !self.draft.dirty;
-        let mut toolbar = row![
-            text(self.t("网卡列表", "Adapters"))
-                .font(design::family_medium())
-                .size(d.typography.section_title),
-            Space::new().width(Length::Fill),
-        ]
-        .spacing(d.space.sm)
-        .align_y(alignment::Vertical::Center);
-        toolbar = toolbar.push(super::ips_eye_button(self.ips_revealed));
-        if self.show_advanced && alternate_count > 0 {
-            let label = if self.alternate_adapters {
-                self.t("隐藏备选网卡", "Hide other adapters")
-            } else {
-                self.t("显示备选网卡", "Show other adapters")
-            };
-            toolbar = toolbar.push(
-                button(
-                    text(format!("{label} ({alternate_count})"))
-                        .size(d.typography.body)
-                        .height(Length::Fill)
-                        .align_y(alignment::Vertical::Center),
-                )
-                .on_press(Message::ToggleAlternateAdapters)
-                .height(Length::Fixed(32.0))
-                .padding([0, 12])
-                .style(design::flat_button),
-            );
-        }
+        let editable = self.snapshot_current && !self.busy;
+        let mut content = column![].spacing(d.card.gap);
         if self.enabling_automatic {
             let ready = editable
                 && selected_binding(snapshot).is_some()
                 && snapshot.environment != Environment::NonCampus
                 && !bitnet_runtime::engine::uses_system_authentication(snapshot);
-            toolbar = toolbar
+            let toolbar = row![Space::new().width(Length::Fill)]
+                .spacing(d.space.sm)
+                .align_y(alignment::Vertical::Center)
                 .push(
                     button(text(self.t("取消", "Cancel")).size(d.typography.meta))
                         .on_press(Message::NetworkBack)
@@ -397,9 +422,10 @@ impl App {
                     button(text(self.t("继续", "Continue")).size(d.typography.meta))
                         .on_press_maybe(ready.then_some(Message::BeginAutomatic)),
                 );
+            content = content.push(toolbar);
         }
 
-        let mut content = column![toolbar, header, Self::rule(false), rows].spacing(d.card.gap);
+        content = content.push(header).push(Self::rule(false)).push(rows);
         if total > capacity {
             content =
                 content.push(self.page_controls(total, range, capacity, Message::NetworkPage));
@@ -432,8 +458,7 @@ impl App {
             && initial_binding.is_some()
             && !network.pinned
             && self.snapshot_current
-            && !self.busy
-            && !self.draft.dirty;
+            && !self.busy;
         let label = match network.ssid {
             Some(ssid) => format!("{}({ssid})", item.name),
             None => item.name.clone(),
@@ -535,7 +560,7 @@ impl App {
             state,
             container(name)
                 .height(Length::Fixed(22.0))
-                .width(Length::Fill)
+                .width(Length::Fixed(name_width))
                 .align_y(alignment::Vertical::Center)
                 .clip(true),
             container(ip_chip(
@@ -545,6 +570,7 @@ impl App {
             .width(Length::Fixed(d.networks.dns_width))
             .align_x(alignment::Horizontal::Center),
             trust,
+            Space::new().width(Length::Fill),
         ]
         .spacing(d.space.sm)
         .align_y(alignment::Vertical::Center)
@@ -570,7 +596,7 @@ impl App {
         let profiles = &snapshot.settings.profiles;
         let capacity = page_capacity(size.height, 190.0, 66.0, 8);
         let range = page_window(profiles.len(), self.network_offset, capacity);
-        let enabled = self.snapshot_current && !self.busy && !self.draft.dirty;
+        let enabled = self.snapshot_current && !self.busy;
         let mut entries = column![].spacing(5);
         for profile in &profiles[range.clone()] {
             let active = snapshot.settings.active_profile.as_deref() == Some(profile.id.as_str());
@@ -636,7 +662,7 @@ impl App {
         if profiles.is_empty() {
             entries = entries.push(text(self.t("还没有认证环境", "No authentication profiles")));
         }
-        let fields = text_input(self.t("环境名称", "Profile name"), &self.profile_name)
+        let fields = super::input(self.t("环境名称", "Profile name"), &self.profile_name)
             .on_input(Message::ProfileNameChanged);
         let replacing = profiles
             .iter()
@@ -683,25 +709,47 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return card(text(self.t("尚未连接后台", "Engine disconnected"))).into();
         };
+        let editable = ipv6_maintenance_available(snapshot);
         let mut body = column![].spacing(d.card.gap);
-        if !ipv6_maintenance_available(snapshot) {
-            return card(text(self.t(
-                "仅可在 Windows 正常运行时更改网卡的 IPv6 设置。",
-                "Adapter IPv6 settings can only be changed in a regular Windows session.",
-            )))
-            .into();
-        }
-        body = body.push(
-            text(self.t(
+        let hint = if editable {
+            self.t(
                 "更改需要管理员确认，远程桌面可能会断开。",
                 "Changes need administrator approval and may disconnect Remote Desktop.",
-            ))
-            .size(d.typography.meta),
+            )
+        } else if preview_only()
+            || snapshot
+                .capabilities
+                .iter()
+                .any(|item| item == "simulation")
+        {
+            self.t(
+                "模拟模式下不能更改网卡 IPv6 设置，这里只显示当前状态；这类开关只在真实 Windows 会话里可用。",
+                "Adapter IPv6 settings cannot be changed in simulation mode; this page only shows the current state. These switches work in a real Windows session.",
+            )
+        } else {
+            self.t(
+                "仅可在 Windows 正常运行时更改网卡的 IPv6 设置。",
+                "Adapter IPv6 settings can only be changed in a regular Windows session.",
+            )
+        };
+        body = body.push(
+            text(hint)
+                .size(d.typography.meta)
+                .style(design::text_style(design::muted)),
         );
         let mut interfaces: Vec<_> = snapshot
             .interfaces
             .iter()
-            .filter(|adapter| ipv6_maintenance_target(adapter).is_some())
+            .filter(|adapter| {
+                if editable {
+                    ipv6_maintenance_target(adapter).is_some()
+                } else {
+                    // Read only: show every adapter that reports IPv6 state,
+                    // even when it cannot be maintained from here.
+                    adapter.binding().is_some() || adapter.ipv6_enabled.is_some() || adapter.up
+                }
+            })
+            .filter(|adapter| !is_alternate_adapter(adapter))
             .collect();
         let active = ipv6_adapter(snapshot);
         interfaces.sort_by_key(|adapter| {
@@ -730,6 +778,11 @@ impl App {
                 (_, Some(false)) => self.t("IPv6 已禁用", "IPv6 disabled"),
                 (_, None) => self.t("IPv6 状态未知", "IPv6 status unavailable"),
             };
+            let actions: Element<'_, Message> = if editable {
+                self.ipv6_actions(adapter, true)
+            } else {
+                Space::new().into()
+            };
             body = body.push(
                 row![
                     column![
@@ -739,7 +792,7 @@ impl App {
                             .style(design::text_style(design::muted))
                     ]
                     .width(Length::Fill),
-                    self.ipv6_actions(adapter, true),
+                    actions,
                 ]
                 .spacing(d.space.sm)
                 .align_y(alignment::Vertical::Center),
@@ -931,29 +984,29 @@ impl App {
                 })
                 .size(18),
                 row![
-                    text_input(self.t("规则名称", "Rule name"), &self.rule.name)
+                    super::input(self.t("规则名称", "Rule name"), &self.rule.name)
                         .on_input(Message::RuleNameChanged),
-                    text_input(self.t("优先级", "Priority"), &self.rule.priority)
+                    super::input(self.t("优先级", "Priority"), &self.rule.priority)
                         .on_input(Message::RulePriorityChanged)
                         .width(125),
                 ]
                 .spacing(8),
                 row![
-                    text_input(
+                    super::input(
                         self.t("网卡 ID（可空）", "Adapter ID (optional)"),
                         &self.rule.interface_id
                     )
                     .on_input(Message::RuleInterfaceChanged),
-                    text_input("SSID", &self.rule.ssid).on_input(Message::RuleSsidChanged),
+                    super::input("SSID", &self.rule.ssid).on_input(Message::RuleSsidChanged),
                 ]
                 .spacing(8),
                 row![
-                    text_input(
+                    super::input(
                         self.t("网关 IPv4（可空）", "Gateway IPv4 (optional)"),
                         &self.rule.gateway
                     )
                     .on_input(Message::RuleGatewayChanged),
-                    text_input(
+                    super::input(
                         self.t("账户 ID（可空）", "Account ID (optional)"),
                         &self.rule.account_id
                     )
@@ -973,7 +1026,8 @@ impl App {
                         account_label,
                     )
                     .placeholder(self.t("选择已保存账户", "Choose saved account"))
-                    .on_select(Message::RuleAccountChanged),
+                    .on_select(Message::RuleAccountChanged)
+                    .style(design::picker),
                 ]
                 .spacing(8)
                 .align_y(alignment::Vertical::Center)

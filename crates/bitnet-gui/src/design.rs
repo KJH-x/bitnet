@@ -446,6 +446,64 @@ pub fn hairline(theme: &Theme) -> container::Style {
     }
 }
 
+/// Flat text field: no radius, token colours (past decisions forbid rounded corners).
+pub fn input(
+    theme: &Theme,
+    status: iced::widget::text_input::Status,
+) -> iced::widget::text_input::Style {
+    use iced::widget::text_input;
+    let design = get();
+    let accent = accent(theme);
+    let mut style = text_input::Style {
+        background: Background::Color(color(&set(theme).surface)),
+        border: Border {
+            color: line(theme),
+            width: 1.0,
+            radius: design.card.radius.into(),
+        },
+        placeholder: muted(theme),
+        value: text(theme),
+        selection: Color { a: 0.35, ..accent },
+    };
+    match status {
+        text_input::Status::Focused { .. } => style.border.color = accent,
+        text_input::Status::Hovered => style.border.color = color(&set(theme).line),
+        text_input::Status::Disabled => {
+            style.value = muted(theme);
+            style.background = Background::Color(color(&set(theme).background));
+        }
+        text_input::Status::Active => {}
+    }
+    style
+}
+
+/// Flat pick list: no radius.
+pub fn picker(
+    theme: &Theme,
+    status: iced::widget::pick_list::Status,
+) -> iced::widget::pick_list::Style {
+    use iced::widget::pick_list;
+    let design = get();
+    let mut style = pick_list::Style {
+        text_color: text(theme),
+        background: Background::Color(color(&set(theme).surface)),
+        border: Border {
+            color: line(theme),
+            width: 1.0,
+            radius: design.card.radius.into(),
+        },
+        placeholder_color: muted(theme),
+        handle_color: muted(theme),
+    };
+    if matches!(
+        status,
+        pick_list::Status::Hovered | pick_list::Status::Opened { .. }
+    ) {
+        style.border.color = accent(theme);
+    }
+    style
+}
+
 pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
     let design = get();
     let mut style = button::Style {
@@ -459,8 +517,11 @@ pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
         ..button::Style::default()
     };
     match status {
-        button::Status::Hovered | button::Status::Pressed => {
-            style.background = Some(Background::Color(color(&set(theme).surface)));
+        button::Status::Hovered => {
+            style.background = Some(Background::Color(button_hover(theme)));
+        }
+        button::Status::Pressed => {
+            style.background = Some(Background::Color(line(theme)));
         }
         button::Status::Disabled => {
             style.text_color = muted(theme);
@@ -471,11 +532,19 @@ pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
+fn button_hover(theme: &Theme) -> Color {
+    color(if theme.palette().is_dark {
+        "#232830"
+    } else {
+        "#EEF1F5"
+    })
+}
+
 pub fn disabled_button(theme: &Theme, _status: button::Status) -> button::Style {
-    button::Style {
-        background: Some(Background::Color(muted(theme).scale_alpha(0.12))),
-        ..flat_button(theme, button::Status::Disabled)
-    }
+    // Disabled actions keep the flat outline instead of growing a filled pill:
+    // the interface distinguishes read-only state (green text), destructive
+    // actions (red outline) and primary actions (solid), never "a grey button".
+    flat_button(theme, button::Status::Disabled)
 }
 
 pub fn solid(theme: &Theme, status: button::Status) -> button::Style {
@@ -641,8 +710,8 @@ pub fn danger_outline(theme: &Theme, status: button::Status) -> button::Style {
         style.background = Some(Background::Color(tone.scale_alpha(0.12)));
     }
     if matches!(status, button::Status::Disabled) {
-        style.text_color = muted(theme);
-        style.border.color = line(theme);
+        style.text_color = tone.scale_alpha(0.55);
+        style.border.color = tone.scale_alpha(0.4);
     }
     style
 }
@@ -675,10 +744,10 @@ pub fn bare_button(theme: &Theme, status: button::Status) -> button::Style {
         border: Border::default(),
         ..button::Style::default()
     };
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(
-            color(&set(theme).danger).scale_alpha(0.14),
-        ));
+    match status {
+        button::Status::Hovered => style.background = Some(Background::Color(button_hover(theme))),
+        button::Status::Pressed => style.background = Some(Background::Color(line(theme))),
+        _ => {}
     }
     style
 }

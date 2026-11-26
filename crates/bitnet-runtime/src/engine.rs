@@ -11,7 +11,7 @@ use std::{
     fs::{File, OpenOptions},
     io::Write,
     net::Ipv4Addr,
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::{mpsc, watch};
 
@@ -44,6 +44,10 @@ pub struct Engine {
     simulation: bool,
     next_check: u64,
     next_health: u64,
+    last_health_finished: Option<Instant>,
+    health_job: Option<HealthJob>,
+    ipv6_observe_until: Option<Instant>,
+    ipv6_local_sampled_at: Option<Instant>,
     failed_credential: Option<String>,
     publish: watch::Sender<Snapshot>,
     simulation_session: GatewaySession,
@@ -78,7 +82,9 @@ impl Engine {
             GatewayClient::new(settings.gateway.clone()).map_err(|e| e.into_app_error())?;
         let mut snapshot = Snapshot::new(scope);
         snapshot.settings = settings;
-        snapshot.service = bitnet_platform::service::status();
+        if !simulation {
+            snapshot.service = bitnet_platform::service::status();
+        }
         snapshot.capabilities.push("enable_automatic".into());
         snapshot.capabilities.push("verify_account".into());
         snapshot.capabilities.push("switch_account".into());
@@ -86,6 +92,7 @@ impl Engine {
         snapshot.capabilities.push("network_permissions".into());
         snapshot.capabilities.push("clear_logs".into());
         snapshot.capabilities.push("probe_ipv6".into());
+        snapshot.capabilities.push("observe_ipv6".into());
         let (vault, accounts) = if simulation {
             snapshot.capabilities.push("simulation".into());
             (
@@ -131,6 +138,10 @@ impl Engine {
             simulation,
             next_check: 0,
             next_health: 0,
+            last_health_finished: None,
+            health_job: None,
+            ipv6_observe_until: None,
+            ipv6_local_sampled_at: None,
             failed_credential: None,
             publish,
             simulation_session: GatewaySession {
@@ -441,6 +452,7 @@ impl Engine {
                 &self.snapshot.settings.language,
             );
         }
+        self.snapshot.connection_ipv6 = connection_ipv6(interface);
         self.snapshot.interfaces = interfaces;
         self.snapshot.active_binding = binding;
         if network_changed {
@@ -497,7 +509,9 @@ impl Engine {
         allow_login: bool,
         explicit_login: bool,
     ) -> Result<(), AppError> {
-        self.snapshot.service = bitnet_platform::service::status();
+        if !self.simulation {
+            self.snapshot.service = bitnet_platform::service::status();
+        }
         self.next_check = now_secs() + self.snapshot.settings.status_interval_secs;
         self.refresh_network().await?;
         if self.snapshot.active_binding.is_none() {
@@ -1265,6 +1279,7 @@ impl Engine {
                 result?;
             }
             Command::ProbeIpv6 => {
+                self.cancel_health_check();
                 let mut health = self.snapshot.health.clone();
                 if self.simulation {
                     health.ipv6_checked_at = Some(now_secs());
@@ -1286,6 +1301,20 @@ impl Engine {
                     .await;
                 }
                 self.snapshot.health = health;
+                self.last_health_finished = Some(Instant::now());
+                self.next_health = now_secs() + self.snapshot.settings.health_interval_secs;
+            }
+            Command::ObserveIpv6 { check_external } => {
+                let now = Instant::now();
+                self.ipv6_observe_until = Some(now + Duration::from_secs(6));
+                self.sample_connection_ipv6(now);
+                if check_external
+                    && self
+                        .last_health_finished
+                        .is_none_or(|at| now.duration_since(at) >= Duration::from_secs(10))
+                {
+                    self.start_health_check();
+                }
             }
             Command::Pause => {
                 self.snapshot.settings.paused = true;
@@ -1910,44 +1939,62 @@ impl Engine {
     fn diagnostics(&self) -> serde_json::Value {
         serde_json::json!({"version":APP_VERSION,"api_version":API_VERSION,"platform":std::env::consts::OS,"architecture":std::env::consts::ARCH,"scope":self.snapshot.scope,"state":self.snapshot.state,"environment":self.snapshot.environment,"network_trusted":self.snapshot.network_trusted,"health":self.snapshot.health.redacted(),"interface_count":self.snapshot.interfaces.len(),"selected_interface":self.snapshot.active_binding.as_ref().map(|_|"[redacted]"),"network_generation":self.snapshot.network_generation,"retry_count":self.snapshot.retry_count,"next_retry_at":self.snapshot.next_retry_at,"last_error_code":self.snapshot.last_error.as_ref().map(|e|e.code),"credential_store_available":self.vault.is_some(),"history_available":self.history.is_some(),"service":{"installed":self.snapshot.service.installed,"running":self.snapshot.service.running,"enabled":self.snapshot.service.enabled},"update_feed_configured":crate::maintenance::updates::UpdateConfig::configured(),"simulation":self.simulation,"limitations":["报告不包含密码、协议认证材料、用户名或完整IP；网络诊断不会修改系统设置。"]})
     }
-    async fn health_check(&mut self) {
-        self.next_health = now_secs() + self.snapshot.settings.health_interval_secs;
-        if self.simulation {
-            if self.snapshot.environment == Environment::NonCampus {
-                return;
-            }
-            self.snapshot.health = HealthStatus {
-                internet: Health::Healthy,
-                dns: Health::Healthy,
-                ipv6: Health::Unknown,
-                checked_at: Some(now_secs()),
-                ..HealthStatus::default()
-            };
-            return;
-        }
-        let interface = self.snapshot.active_binding.as_ref().and_then(|binding| {
-            self.snapshot.interfaces.iter().find(|adapter| {
-                adapter.id == binding.interface_id && adapter.index == binding.interface_index
-            })
-        });
-        if self.snapshot.environment == Environment::NonCampus
-            || self.snapshot.session.auth != AuthState::Authenticated
+    fn sample_connection_ipv6(&mut self, now: Instant) {
+        if self
+            .ipv6_local_sampled_at
+            .is_some_and(|last| now.duration_since(last) < Duration::from_secs(5))
         {
-            crate::health_probe::run_ipv6(
-                &self.snapshot.settings,
-                interface,
-                &self.snapshot.interfaces,
-                &mut self.snapshot.health,
-            )
-            .await;
             return;
         }
-        self.snapshot.health = crate::health_probe::run(
-            &self.snapshot.settings,
-            interface,
-            &self.snapshot.interfaces,
-        )
-        .await;
+        self.ipv6_local_sampled_at = Some(now);
+        if self.simulation {
+            return;
+        }
+        let Ok(interfaces) = bitnet_platform::network::interfaces() else {
+            self.snapshot.connection_ipv6 = ConnectionIpv6::default();
+            return;
+        };
+        self.snapshot.connection_ipv6 = connection_ipv6(bound_interface(
+            &interfaces,
+            self.snapshot.active_binding.as_ref(),
+        ));
+    }
+
+    fn cancel_health_check(&mut self) {
+        if let Some(job) = self.health_job.take() {
+            job.task.abort();
+        }
+    }
+
+    fn start_health_check(&mut self) {
+        self.cancel_health_check();
+        let input = HealthInput::capture(&self.snapshot, self.simulation);
+        let context = input.context;
+        self.health_job = Some(HealthJob {
+            context,
+            task: tokio::spawn(input.run()),
+        });
+    }
+
+    async fn health_check(&mut self) {
+        self.cancel_health_check();
+        let input = HealthInput::capture(&self.snapshot, self.simulation);
+        self.apply_health_result(input.context, input.run().await);
+    }
+
+    fn apply_health_result(&mut self, context: HealthContext, health: Option<HealthStatus>) {
+        if context != HealthContext::from(&self.snapshot) {
+            return;
+        }
+        self.last_health_finished = Some(Instant::now());
+        self.next_health = now_secs() + self.snapshot.settings.health_interval_secs;
+        let Some(health) = health else {
+            return;
+        };
+        self.snapshot.health = health;
+        if self.simulation || !context.full {
+            return;
+        }
         if self.snapshot.settings.log_level == "debug" {
             let health = self.snapshot.health.redacted();
             for probe in &health.health_probes {
@@ -1981,6 +2028,127 @@ impl Engine {
         let mut details = serde_json::json!(observation);
         details["level"] = serde_json::json!("debug");
         self.write_event("debug", kind, message, None, Some(duration), &details);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct HealthContext {
+    generation: u64,
+    revision: u64,
+    full: bool,
+}
+
+impl From<&Snapshot> for HealthContext {
+    fn from(snapshot: &Snapshot) -> Self {
+        Self {
+            generation: snapshot.network_generation,
+            revision: snapshot.settings.revision,
+            full: snapshot.environment != Environment::NonCampus
+                && snapshot.session.auth == AuthState::Authenticated,
+        }
+    }
+}
+
+struct HealthJob {
+    context: HealthContext,
+    task: tokio::task::JoinHandle<Option<HealthStatus>>,
+}
+
+struct HealthInput {
+    context: HealthContext,
+    settings: Settings,
+    binding: Option<NetworkBinding>,
+    interfaces: Vec<NetworkInterface>,
+    previous: HealthStatus,
+    simulation: bool,
+    non_campus: bool,
+}
+
+impl HealthInput {
+    fn capture(snapshot: &Snapshot, simulation: bool) -> Self {
+        Self {
+            context: snapshot.into(),
+            settings: snapshot.settings.clone(),
+            binding: snapshot.active_binding.clone(),
+            interfaces: snapshot.interfaces.clone(),
+            previous: snapshot.health.clone(),
+            simulation,
+            non_campus: snapshot.environment == Environment::NonCampus,
+        }
+    }
+
+    async fn run(self) -> Option<HealthStatus> {
+        if self.simulation {
+            return (!self.non_campus).then(|| HealthStatus {
+                internet: Health::Healthy,
+                dns: Health::Healthy,
+                ipv6: Health::Unknown,
+                checked_at: Some(now_secs()),
+                ..HealthStatus::default()
+            });
+        }
+        let interface = bound_interface(&self.interfaces, self.binding.as_ref());
+        if self.context.full {
+            return Some(
+                crate::health_probe::run(&self.settings, interface, &self.interfaces).await,
+            );
+        }
+        let mut health = self.previous;
+        crate::health_probe::run_ipv6(&self.settings, interface, &self.interfaces, &mut health)
+            .await;
+        Some(health)
+    }
+}
+
+fn bound_interface<'a>(
+    interfaces: &'a [NetworkInterface],
+    binding: Option<&NetworkBinding>,
+) -> Option<&'a NetworkInterface> {
+    let binding = binding?;
+    interfaces.iter().find(|adapter| {
+        adapter.id == binding.interface_id && adapter.index == binding.interface_index
+    })
+}
+
+fn connection_ipv6(interface: Option<&NetworkInterface>) -> ConnectionIpv6 {
+    let Some(interface) = interface else {
+        return ConnectionIpv6::default();
+    };
+    if interface.ipv6_enabled == Some(false) {
+        return ConnectionIpv6 {
+            status: LocalIpv6Status::Disabled,
+            ..ConnectionIpv6::default()
+        };
+    }
+    let mut addresses: Vec<_> = interface
+        .ipv6_details
+        .iter()
+        .filter(|info| is_public_ipv6(info.address))
+        .cloned()
+        .collect();
+    // Some older inventories only carry address strings, without DAD state.
+    for address in interface
+        .ipv6
+        .iter()
+        .copied()
+        .filter(|ip| is_public_ipv6(*ip))
+    {
+        if !addresses.iter().any(|info| info.address == address) {
+            addresses.push(Ipv6AddressInfo::unknown(address));
+        }
+    }
+    let preferred = addresses
+        .iter()
+        .filter(|info| info.state == Ipv6AddressState::Preferred)
+        .count();
+    addresses.sort_by_key(|info| (info.state != Ipv6AddressState::Preferred, !info.temporary));
+    ConnectionIpv6 {
+        status: if preferred == 1 {
+            LocalIpv6Status::Normal
+        } else {
+            LocalIpv6Status::Pending
+        },
+        addresses,
     }
 }
 
@@ -2313,7 +2481,13 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 let _=envelope.answer.send(Reply{api_version:API_VERSION,request_id,result});
                 if engine.stopping{let _=tokio::time::timeout(Duration::from_secs(2),envelope.response_written).await;}
             },
-            changed=changes.receiver.changed(),if network_events_open=>{if changed.is_ok(){engine.next_check=now_secs()+2;engine.next_health=now_secs()+3;}else{network_events_open=false;}},
+            changed=changes.receiver.changed(),if network_events_open=>{
+                if changed.is_ok(){
+                    engine.cancel_health_check();
+                    engine.next_check=now_secs()+2;
+                    engine.next_health=now_secs()+3;
+                }else{network_events_open=false;}
+            },
             _=tick.tick()=>{
                 if bitnet_platform::service::is_stopping(){break;}
                 let current=now_secs();
@@ -2324,9 +2498,21 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                     let result=if network_events_open&&!simulation{tokio::select!{result=engine.check(true)=>result,_=event.changed()=>{engine.next_check=now_secs()+2;Ok(())}}}else{engine.check(true).await};
                     if let Err(e)=result{engine.set_error(e);engine.emit();}
                 }
-                if engine.next_health<=now_secs(){engine.health_check().await;engine.emit();}
+                let now = Instant::now();
+                if engine.ipv6_observe_until.is_some_and(|until| now < until) {
+                    engine.sample_connection_ipv6(now);
+                }
+                if engine.next_health <= now_secs() && engine.health_job.is_none() {
+                    engine.start_health_check();
+                }
                 let _=bitnet_platform::service::notify_watchdog();
                 if current>=next_prune{if let Some(h)=&engine.history{let _=h.prune(engine.snapshot.settings.history_retention_days);}prune_logs(&engine.paths.log_dir,engine.snapshot.settings.log_retention_days);next_prune=current+3600;}
+            },
+            result = async { (&mut engine.health_job.as_mut().expect("health job pending").task).await },
+                if engine.health_job.is_some() => {
+                let job = engine.health_job.take().expect("health job pending");
+                engine.apply_health_result(job.context, result.ok().flatten());
+                engine.emit();
             },
             _=&mut shutdown=>break,
         }
@@ -2340,6 +2526,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
         }
     }
     ipc.abort();
+    engine.cancel_health_check();
     engine.close_online_window();
     engine.event("engine_stop", "引擎停止，保持校园认证会话", None, None);
     Ok(())
@@ -2407,6 +2594,73 @@ mod tests {
             owner: true,
             administrator: false,
         }
+    }
+
+    #[test]
+    fn status_ipv6_counts_preferred_global_addresses_on_the_bound_adapter() {
+        let mut adapter = NetworkInterface {
+            name: "Selected".into(),
+            id: "selected".into(),
+            index: 3,
+            ipv4: vec![],
+            gateway: None,
+            up: true,
+            wireless: false,
+            ssid: None,
+            virtual_adapter: false,
+            alternate_adapter: false,
+            dns: vec![],
+            dns_config: None,
+            ipv6: vec![],
+            ipv6_details: vec![],
+            ipv4_mode: None,
+            ipv6_enabled: Some(true),
+        };
+        let address = |address: &str, state, temporary| Ipv6AddressInfo {
+            state,
+            temporary,
+            ..Ipv6AddressInfo::unknown(address.parse().unwrap())
+        };
+        adapter.ipv6_details = vec![
+            address("2001:da8::1", Ipv6AddressState::Preferred, false),
+            address("2001:da8::3", Ipv6AddressState::Deprecated, false),
+            address("fe80::1", Ipv6AddressState::Preferred, true),
+            address("fc00::1", Ipv6AddressState::Preferred, true),
+        ];
+        let info = connection_ipv6(Some(&adapter));
+        assert_eq!(info.status, LocalIpv6Status::Normal);
+        assert_eq!(info.addresses.len(), 2);
+        adapter
+            .ipv6_details
+            .push(address("2001:da8::2", Ipv6AddressState::Preferred, true));
+        let info = connection_ipv6(Some(&adapter));
+        assert_eq!(info.status, LocalIpv6Status::Pending);
+        assert_eq!(info.addresses[0].address.to_string(), "2001:da8::2");
+        adapter.ipv6_enabled = Some(false);
+        assert_eq!(
+            connection_ipv6(Some(&adapter)).status,
+            LocalIpv6Status::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn ipv6_view_checks_are_throttled_and_old_jobs_are_replaced() {
+        let (mut engine, _) = isolated("ipv6-view-throttle");
+        let begin = Command::ObserveIpv6 {
+            check_external: true,
+        };
+        engine.last_health_finished = Some(Instant::now());
+        engine.execute(begin.clone(), &owner()).await.unwrap();
+        assert!(engine.health_job.is_none());
+        engine.last_health_finished = Some(Instant::now() - Duration::from_secs(10));
+        engine.execute(begin.clone(), &owner()).await.unwrap();
+        let first = engine.health_job.as_ref().unwrap().task.id();
+        engine.execute(begin, &owner()).await.unwrap();
+        let second = engine.health_job.take().unwrap();
+        assert_ne!(first, second.task.id());
+        engine.apply_health_result(second.context, second.task.await.unwrap());
+        assert!(engine.next_health > now_secs());
+        assert!(engine.last_health_finished.unwrap().elapsed() < Duration::from_secs(10));
     }
 
     fn saved_switch(engine: &Engine, id: &str, confirmed: bool) -> Command {

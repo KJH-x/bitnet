@@ -1134,6 +1134,8 @@ pub struct Snapshot {
     pub verification_hold: bool,
     pub session: GatewaySession,
     pub health: HealthStatus,
+    #[serde(default)]
+    pub connection_ipv6: ConnectionIpv6,
     pub interfaces: Vec<NetworkInterface>,
     pub active_binding: Option<NetworkBinding>,
     pub settings: Settings,
@@ -1159,6 +1161,7 @@ impl Snapshot {
             verification_hold: false,
             session: GatewaySession::default(),
             health: HealthStatus::default(),
+            connection_ipv6: ConnectionIpv6::default(),
             interfaces: Vec::new(),
             active_binding: None,
             settings: Settings::default(),
@@ -1181,6 +1184,21 @@ impl Snapshot {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalIpv6Status {
+    Normal,
+    #[default]
+    Pending,
+    Disabled,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConnectionIpv6 {
+    pub status: LocalIpv6Status,
+    pub addresses: Vec<Ipv6AddressInfo>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ServiceStatus {
     pub installed: bool,
@@ -1198,6 +1216,9 @@ pub enum Command {
     Status,
     Check,
     ProbeIpv6,
+    ObserveIpv6 {
+        check_external: bool,
+    },
     Login {
         account_id: Option<String>,
         force: bool,
