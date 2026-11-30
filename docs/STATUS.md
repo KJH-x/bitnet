@@ -1,5 +1,7 @@
 # 实现与验收状态
 
+2026-11-30，**0.2.2** 的 Windows x64 开发包已构建于 `dist/BitNet-0.2.2-windows-x64/`：`BitNetSetup-0.2.2-windows-x64.exe`（11.97 MiB）、`BitNetPortable-0.2.2-windows-x64.exe`（6.88 MiB）、`BitNet-0.2.2-windows-x64.zip`（14.17 MiB）、`Client.msi`（11.80 MiB）、`BitNet-0.2.2-windows-x64-Service.msi`（2.17 MiB），含 5 个 `.minisig`、`SHA256SUMS`、`build-info.json`（`version=0.2.2`、`arch=x64`、`development=true`、`renderer=vello-cpu`、`mcp_bridge_included=true`、`installation_tested=false`、源码指纹 `a0514a3e…`）。自校验：`SHA256SUMS` 5 行逐个重算一致，Minisign 用开发公钥对 5 个产物全部通过。包内实测（解压 zip、隔离模拟数据目录）：侧栏版本 `v0.2.2`、状态卡掩码 15 个定点圆点、三个健康徽标同列 x=589、设置页无「保存/放弃」、网络页基础模式保留「选择网卡」页签且右侧眼睛在 x=1068。门禁：`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -D warnings`、`cargo test --locked --workspace`（217 项）全部通过。本轮同时把此前未签名的 `17d3ea1` 重签（`git commit --amend -S`），其余提交均带签名。未安装包、未注册服务、未执行真实校园网认证；未构建 Linux 与 macOS 包。
+
 2026-11-30，源码更新为 **0.2.2**：在 0.2.1 的基础上补齐未提交的界面修正（设置写入排队与「已确认修改」条幅、更新页仅在切入时检查、删除当前账户前 5 秒锁、维护完成后的自启与模式消息），并把此前未签名的 0.2.1 提交重签。版本号仅用于本轮的打包轮次，未改变功能范围。
 
 2026-11-27，0.2.1 界面追加修正。四条 IPv6 地址按内容撑开，单个首选静态 ULA 可满足本机 IPv6 正常条件，临时 ULA 不计数。设置条幅显示已确认的修改，连接检测页统一操作按钮与只读认证服务器的宽度。更新页只在切入时触发进入检查，删除当前账户的确认按钮等待 5 秒。Windows 工作区通过 217 项测试，Clippy 无警告。隔离模拟实测确认了设置写入及条幅、控件对齐，以及 5 秒前保留当前账户、5 秒后可以删除。四地址高度未在带四条地址的实机上复测。
