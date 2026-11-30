@@ -2137,13 +2137,23 @@ fn connection_ipv6(interface: Option<&NetworkInterface>) -> ConnectionIpv6 {
             addresses.push(Ipv6AddressInfo::unknown(address));
         }
     }
-    let preferred = addresses
+    let preferred_global = addresses
         .iter()
         .filter(|info| info.state == Ipv6AddressState::Preferred)
         .count();
+    let mut static_ulas = interface.ipv6_details.iter().filter(|info| {
+        info.address.is_unique_local()
+            && !info.temporary
+            && (info.prefix_origin == Ipv6Origin::Manual
+                || info.suffix_origin == Ipv6Origin::Manual)
+    });
+    let single_static_ula = static_ulas
+        .next()
+        .is_some_and(|info| info.state == Ipv6AddressState::Preferred)
+        && static_ulas.next().is_none();
     addresses.sort_by_key(|info| (info.state != Ipv6AddressState::Preferred, !info.temporary));
     ConnectionIpv6 {
-        status: if preferred == 1 {
+        status: if preferred_global == 1 || single_static_ula {
             LocalIpv6Status::Normal
         } else {
             LocalIpv6Status::Pending
@@ -2625,7 +2635,10 @@ mod tests {
             address("2001:da8::1", Ipv6AddressState::Preferred, false),
             address("2001:da8::3", Ipv6AddressState::Deprecated, false),
             address("fe80::1", Ipv6AddressState::Preferred, true),
-            address("fc00::1", Ipv6AddressState::Preferred, true),
+            Ipv6AddressInfo {
+                prefix_origin: Ipv6Origin::Manual,
+                ..address("fc00::1", Ipv6AddressState::Preferred, true)
+            },
         ];
         let info = connection_ipv6(Some(&adapter));
         assert_eq!(info.status, LocalIpv6Status::Normal);
@@ -2636,6 +2649,21 @@ mod tests {
         let info = connection_ipv6(Some(&adapter));
         assert_eq!(info.status, LocalIpv6Status::Pending);
         assert_eq!(info.addresses[0].address.to_string(), "2001:da8::2");
+        adapter.ipv6_details.push(Ipv6AddressInfo {
+            prefix_origin: Ipv6Origin::Manual,
+            ..address("fd00::1", Ipv6AddressState::Preferred, false)
+        });
+        let info = connection_ipv6(Some(&adapter));
+        assert_eq!(info.status, LocalIpv6Status::Normal);
+        assert_eq!(info.addresses.len(), 3, "ULA stays out of the address list");
+        adapter.ipv6_details.push(Ipv6AddressInfo {
+            prefix_origin: Ipv6Origin::Manual,
+            ..address("fd00::2", Ipv6AddressState::Preferred, false)
+        });
+        assert_eq!(
+            connection_ipv6(Some(&adapter)).status,
+            LocalIpv6Status::Pending
+        );
         adapter.ipv6_enabled = Some(false);
         assert_eq!(
             connection_ipv6(Some(&adapter)).status,

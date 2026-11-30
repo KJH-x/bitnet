@@ -338,6 +338,8 @@ impl NumericSetting {
     }
 }
 
+const CURRENT_ACCOUNT_DELETE_DELAY: Duration = Duration::from_secs(5);
+
 #[derive(Clone)]
 enum Confirmation {
     LoginOnce,
@@ -351,7 +353,10 @@ enum Confirmation {
     SwitchAccount(SavedAccountTarget),
     Logout,
     ForceLogin,
-    DeleteAccount(String),
+    DeleteAccount {
+        id: String,
+        unlock_at: Option<Instant>,
+    },
     DeleteRule(String),
     DeleteProfile(String),
     Maintenance(MaintenanceAction),
@@ -363,6 +368,11 @@ enum Confirmation {
 }
 
 impl Confirmation {
+    fn is_locked(&self) -> bool {
+        matches!(self, Self::DeleteAccount { unlock_at: Some(unlock_at), .. }
+            if Instant::now() < *unlock_at)
+    }
+
     fn is_advanced(&self) -> bool {
         match self {
             Self::Ipv6Repair(request) => request.requires_advanced(),
@@ -520,7 +530,8 @@ enum Message {
     Connected(Result<Snapshot, AppError>),
     Refreshed(u64, Result<Snapshot, AppError>),
     Completed(Result<ReplyData, AppError>),
-    MaintenanceCompleted(Result<MaintenanceResult, AppError>),
+    MaintenanceCompleted(Result<MaintenanceResult, AppError>, Option<bool>),
+    AccountDeleteReady,
     Navigate(Page),
     ModeChanged(Mode),
     ServiceObserved(bitnet_core::ServiceStatus),
@@ -627,6 +638,11 @@ impl fmt::Debug for Message {
             _ => "GuiMessage",
         })
     }
+}
+
+struct SettingsWrite {
+    before: Settings,
+    replaces_draft: bool,
 }
 
 struct SettingsDraft {
@@ -809,7 +825,7 @@ struct App {
     connecting: bool,
     polling: bool,
     busy: bool,
-    pending_settings: bool,
+    pending_settings: Option<SettingsWrite>,
     pending_account_settings: Option<Settings>,
     credential_request: Option<CredentialRequest>,
     number_edit: Option<NumericSetting>,
@@ -886,7 +902,7 @@ impl App {
             connecting: true,
             polling: false,
             busy: false,
-            pending_settings: false,
+            pending_settings: None,
             pending_account_settings: None,
             credential_request: None,
             number_edit: None,
@@ -1426,7 +1442,22 @@ impl App {
         }
         self.busy = true;
         self.request_epoch = self.request_epoch.wrapping_add(1);
-        self.pending_settings = matches!(command, Command::SettingsPut { .. });
+        let replaces_draft = matches!(command, Command::SettingsPut { .. });
+        self.pending_settings = matches!(
+            command,
+            Command::SettingsPut { .. }
+                | Command::EnableAutomatic { .. }
+                | Command::Resume
+                | Command::Pause
+                | Command::ForgetNetworkPermission { .. }
+        )
+        .then(|| SettingsWrite {
+            before: self.snapshot.as_ref().map_or_else(
+                || self.draft.settings.clone(),
+                |snapshot| snapshot.settings.clone(),
+            ),
+            replaces_draft,
+        });
         self.pending_check = matches!(command, Command::Check);
         self.credential_request = match &command {
             Command::VerifyAccount { .. } if self.quick_login.is_some() => {
@@ -1437,7 +1468,7 @@ impl App {
             Command::SwitchAccount { .. } => Some(CredentialRequest::SwitchAccount),
             _ => None,
         };
-        if self.pending_settings {
+        if replaces_draft {
             self.saved_epoch = self.settings_epoch;
         }
         if let (
@@ -1463,7 +1494,9 @@ impl App {
                 expected
             });
         }
-        self.clear_notice();
+        if self.pending_settings.is_none() {
+            self.clear_notice();
+        }
         Task::perform(
             {
                 let client = self.client.clone();
@@ -1567,10 +1600,13 @@ impl App {
             | MaintenanceAction::RenewIpv6 { .. } => Scope::System,
             _ => current_scope,
         };
-        Task::perform(
-            maintenance::execute(scope, action, true),
-            Message::MaintenanceCompleted,
-        )
+        let autostart = match action {
+            MaintenanceAction::SetAutostart { enabled } => Some(enabled),
+            _ => None,
+        };
+        Task::perform(maintenance::execute(scope, action, true), move |result| {
+            Message::MaintenanceCompleted(result, autostart)
+        })
     }
     fn ipv6_maintenance_adapter(
         &self,
@@ -1610,6 +1646,13 @@ impl App {
                 Task::none()
             }
         }
+    }
+
+    fn is_current_account(&self, id: &str) -> bool {
+        self.snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.settings.selected_account.as_deref())
+            == Some(id)
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
@@ -1776,10 +1819,14 @@ impl App {
                 self.busy = false;
                 let credential_request = self.credential_request.take();
                 let checked = std::mem::take(&mut self.pending_check);
+                let settings_write = self.pending_settings.take();
+                let replaces_draft = settings_write
+                    .as_ref()
+                    .is_some_and(|write| write.replaces_draft);
                 let expected_account_settings = self.pending_account_settings.take();
                 match result {
                     Ok(ReplyData::Snapshot(snapshot)) => {
-                        if self.pending_settings {
+                        if replaces_draft {
                             if self.saved_epoch == self.settings_epoch {
                                 self.draft.dirty = false;
                             } else {
@@ -1851,8 +1898,12 @@ impl App {
                                 self.t("已查询校园网状态", "Campus network status checked"),
                             )
                         };
+                        let message = settings_write.as_ref().map_or_else(
+                            || message.into(),
+                            |write| self.settings_saved_notice(&write.before, &snapshot.settings),
+                        );
                         self.apply_snapshot(*snapshot);
-                        self.show_notice(attention, message.into());
+                        self.show_notice(attention, message);
                     }
                     Ok(ReplyData::History(_)) => {}
                     Ok(ReplyData::LogSize { scope, bytes }) => {
@@ -1873,7 +1924,7 @@ impl App {
                     Ok(ReplyData::Diagnostics(_)) => {}
                     Ok(ReplyData::Settings(_)) => {}
                     Ok(ReplyData::Ok { message }) => {
-                        if self.pending_settings && self.saved_epoch == self.settings_epoch {
+                        if replaces_draft && self.saved_epoch == self.settings_epoch {
                             self.draft.dirty = false;
                         }
                         self.show_notice(false, message);
@@ -1882,7 +1933,7 @@ impl App {
                         self.show_notice(true, error.message)
                     }
                     Err(error) => {
-                        if self.pending_settings {
+                        if replaces_draft {
                             self.draft.dirty = false;
                             self.number_edit = None;
                             self.settings_due = false;
@@ -1893,7 +1944,6 @@ impl App {
                         self.error(error);
                     }
                 }
-                self.pending_settings = false;
                 if self.settings_due {
                     self.save_settings()
                 } else {
@@ -1928,6 +1978,9 @@ impl App {
                     Task::none()
                 }
                 Page::Settings => {
+                    if self.page == Page::Settings {
+                        return Task::none();
+                    }
                     self.enabling_automatic = false;
                     self.page = page;
                     Task::batch([self.settings_tab_entered(), Self::observe_service()])
@@ -1943,11 +1996,16 @@ impl App {
                     Task::none()
                 }
             },
-            Message::MaintenanceCompleted(result) => {
+            Message::MaintenanceCompleted(result, autostart) => {
                 self.busy = false;
                 match result {
                     Ok(result) => {
-                        let message = if result.details["ipv6_renewed"] == true {
+                        let message = if let Some(enabled) = autostart {
+                            self.setting_completed(&self.setting_toggle_text(
+                                enabled,
+                                self.t("系统后台开机时启动", "system service start at boot"),
+                            ))
+                        } else if result.details["ipv6_renewed"] == true {
                             self.t(
                                 "IPv6 续租已完成，请查看连接检测结果",
                                 "IPv6 renewal finished. Check connection status.",
@@ -2075,7 +2133,16 @@ impl App {
             Message::ShowAdvancedChanged(show) => {
                 if self.show_advanced != show {
                     match gui_preferences::set_show_advanced(show) {
-                        Ok(()) => self.apply_advanced_visibility(show),
+                        Ok(()) => {
+                            self.apply_advanced_visibility(show);
+                            self.show_notice(
+                                false,
+                                self.setting_completed(&self.setting_toggle_text(
+                                    show,
+                                    self.t("高级设置", "advanced settings"),
+                                )),
+                            );
+                        }
                         Err(_) => self.show_notice(
                             true,
                             self.t(
@@ -2098,12 +2165,32 @@ impl App {
                 Task::batch([task, self.open_window()])
             }
             Message::Run(command) => self.execute(command),
-            Message::Ask(confirmation) => {
+            Message::Ask(mut confirmation) => {
                 if confirmation.is_advanced() && !self.show_advanced {
                     return Task::none();
                 }
+                let mut ready = Task::none();
+                if let Confirmation::DeleteAccount { id, unlock_at } = &mut confirmation {
+                    if self.is_current_account(id) {
+                        let deadline = Instant::now() + CURRENT_ACCOUNT_DELETE_DELAY;
+                        *unlock_at = Some(deadline);
+                        ready = Task::perform(
+                            async move { tokio::time::sleep_until(deadline.into()).await },
+                            |_| Message::AccountDeleteReady,
+                        );
+                    }
+                }
                 self.confirmation = Some(confirmation);
-                self.open_window()
+                Task::batch([self.open_window(), ready])
+            }
+            Message::AccountDeleteReady => Task::none(),
+            Message::Confirm
+                if self
+                    .confirmation
+                    .as_ref()
+                    .is_some_and(Confirmation::is_locked) =>
+            {
+                Task::none()
             }
             Message::Confirm => match self.confirmation.take() {
                 Some(Confirmation::TemporaryLogin {
@@ -2141,7 +2228,16 @@ impl App {
                     force: true,
                     confirmed: true,
                 }),
-                Some(Confirmation::DeleteAccount(id)) => {
+                Some(Confirmation::DeleteAccount {
+                    id,
+                    unlock_at: None,
+                }) if self.is_current_account(&id) => {
+                    self.update(Message::Ask(Confirmation::DeleteAccount {
+                        id,
+                        unlock_at: None,
+                    }))
+                }
+                Some(Confirmation::DeleteAccount { id, .. }) => {
                     self.execute(Command::AccountDelete { id })
                 }
                 Some(Confirmation::DeleteRule(id)) => {
@@ -2481,7 +2577,10 @@ impl App {
                 Task::none()
             }
             Message::SettingsTabChanged(tab) => {
-                if tab.requires_advanced() && !self.show_advanced {
+                if self.page != Page::Settings
+                    || self.settings_tab == tab
+                    || (tab.requires_advanced() && !self.show_advanced)
+                {
                     return Task::none();
                 }
                 self.settings_tab = tab;
@@ -3139,7 +3238,7 @@ mod tests {
             connecting: false,
             polling: false,
             busy: false,
-            pending_settings: false,
+            pending_settings: None,
             pending_account_settings: None,
             credential_request: None,
             number_edit: None,
@@ -3288,7 +3387,7 @@ mod tests {
 
         let submitted = app.draft.validated(app.english()).unwrap();
         assert!(app.draft.dirty);
-        assert!(app.pending_settings);
+        assert!(app.pending_settings.is_some());
         assert!(!submitted.automatic);
         assert_eq!(submitted.revision, 8);
         assert_eq!(submitted.selected_account.as_deref(), Some("first"));
@@ -3482,19 +3581,76 @@ mod tests {
         assert_eq!(app.account.password, "draft-secret");
     }
     #[test]
-    fn a_save_reply_does_not_discard_edits_made_while_saving() {
+    fn queued_settings_report_each_acknowledged_change() {
         let mut app = fixture();
         app.apply_advanced_visibility(true);
-        app.pending_settings = true;
-        app.busy = true;
-        app.saved_epoch = 0;
+        let _ = app.update(Message::FlagChanged(SettingFlag::GuiAutostart, true));
         let _ = app.update(Message::FlagChanged(SettingFlag::StartHidden, true));
+        let mut saved = Snapshot::new(Scope::User);
+        saved.settings.gui_autostart = true;
+        saved.settings.revision = 1;
         let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(
-            Snapshot::new(Scope::User),
+            saved.clone(),
         )))));
         assert!(app.draft.dirty);
         assert!(app.draft.settings.start_hidden);
-        assert!(app.busy && app.pending_settings);
+        assert!(app.busy && app.pending_settings.is_some());
+        assert_eq!(
+            app.notice.as_ref().unwrap().1,
+            "操作已完成 [启用客户端登录时启动]"
+        );
+
+        saved.settings.start_hidden = true;
+        saved.settings.revision = 2;
+        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(saved)))));
+        assert!(!app.draft.dirty);
+        assert_eq!(
+            app.notice.as_ref().unwrap().1,
+            "操作已完成 [启用客户端启动时隐藏窗口]"
+        );
+    }
+
+    #[test]
+    fn only_current_account_is_locked_before_deletion() {
+        let mut app = fixture();
+        app.snapshot.as_mut().unwrap().settings.selected_account = Some("current".into());
+        let ask = |id: &str| {
+            Message::Ask(Confirmation::DeleteAccount {
+                id: id.into(),
+                unlock_at: None,
+            })
+        };
+        let _ = app.update(ask("other"));
+        assert!(!app.confirmation.as_ref().unwrap().is_locked());
+        let _ = app.update(Message::Cancel);
+
+        let _ = app.update(ask("current"));
+        assert!(app.confirmation.as_ref().unwrap().is_locked());
+        let _ = app.update(Message::Confirm);
+        assert!(!app.busy);
+        let Some(Confirmation::DeleteAccount { unlock_at, .. }) = &mut app.confirmation else {
+            panic!("confirmation closed before the five-second delay");
+        };
+        *unlock_at = Some(Instant::now());
+        let _ = app.update(Message::Confirm);
+        assert!(app.busy && app.confirmation.is_none());
+    }
+
+    #[test]
+    fn reselecting_the_open_updates_page_does_not_check_again() {
+        let mut app = fixture();
+        app.page = Page::Settings;
+        app.settings_tab = SettingsTab::Updates;
+        assert_eq!(
+            app.update(Message::SettingsTabChanged(SettingsTab::Updates))
+                .units(),
+            0
+        );
+        assert_eq!(app.update(Message::Navigate(Page::Settings)).units(), 0);
+        let _ = app.update(Message::SettingsTabChanged(SettingsTab::General));
+        assert_eq!(app.settings_tab, SettingsTab::General);
+        let _ = app.update(Message::SettingsTabChanged(SettingsTab::Updates));
+        assert_eq!(app.settings_tab, SettingsTab::Updates);
     }
 
     #[test]

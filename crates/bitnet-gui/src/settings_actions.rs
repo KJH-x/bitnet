@@ -1,5 +1,5 @@
 use crate::{App, Message, Page, SettingsTab};
-use bitnet_core::{AppError, ErrorCode, ReplyData, Scope};
+use bitnet_core::{AppError, ErrorCode, ReplyData, Scope, Settings};
 use bitnet_runtime::{
     client::Client,
     maintenance::{self, CheckedUpdate, MaintenanceAction},
@@ -109,6 +109,184 @@ impl App {
                 self.check_desktop_update(CheckTrigger::OnEntry)
             }
             _ => Task::none(),
+        }
+    }
+
+    pub(crate) fn setting_toggle_text(&self, enabled: bool, label: &str) -> String {
+        if self.english() {
+            let verb = if enabled { "Enabled" } else { "Disabled" };
+            format!("{verb} {label}")
+        } else {
+            let verb = if enabled { "启用" } else { "停用" };
+            format!("{verb}{label}")
+        }
+    }
+
+    pub(crate) fn setting_completed(&self, change: &str) -> String {
+        let completed = self.t("操作已完成", "Operation completed");
+        format!("{completed} [{change}]")
+    }
+
+    pub(crate) fn settings_saved_notice(&self, previous: &Settings, saved: &Settings) -> String {
+        let mut changes = Vec::new();
+        for (old, new, label) in [
+            (
+                previous.gui_autostart,
+                saved.gui_autostart,
+                self.t("客户端登录时启动", "desktop launch at sign-in"),
+            ),
+            (
+                previous.start_hidden,
+                saved.start_hidden,
+                self.t(
+                    "客户端启动时隐藏窗口",
+                    "hiding the desktop window at startup",
+                ),
+            ),
+            (
+                previous.automatic,
+                saved.automatic,
+                self.t("自动认证", "automatic authentication"),
+            ),
+            (
+                previous.notify_errors,
+                saved.notify_errors,
+                self.t("异常通知", "error notifications"),
+            ),
+            (
+                previous.check_updates,
+                saved.check_updates,
+                self.t("检查更新", "update checks"),
+            ),
+            (
+                previous.auto_update,
+                saved.auto_update,
+                self.t("自动安装个人更新", "automatic personal updates"),
+            ),
+        ] {
+            if old != new {
+                changes.push(self.setting_toggle_text(new, label));
+            }
+        }
+        if previous.paused && !saved.paused && saved.automatic {
+            changes.push(
+                self.t("恢复自动认证", "Resumed automatic authentication")
+                    .into(),
+            );
+        } else if !previous.paused && saved.paused {
+            changes.push(
+                self.t("暂停自动认证", "Paused automatic authentication")
+                    .into(),
+            );
+        }
+        for (old, new, label, unit) in [
+            (
+                previous.status_interval_secs,
+                saved.status_interval_secs,
+                self.t("认证状态间隔", "Authentication interval"),
+                self.t("秒", "s"),
+            ),
+            (
+                previous.health_interval_secs,
+                saved.health_interval_secs,
+                self.t("健康探测间隔", "Health interval"),
+                self.t("秒", "s"),
+            ),
+            (
+                previous.retry_max_secs,
+                saved.retry_max_secs,
+                self.t("最长重试等待", "Maximum retry delay"),
+                self.t("秒", "s"),
+            ),
+            (
+                previous.request_timeout_secs,
+                saved.request_timeout_secs,
+                self.t("单请求超时", "Request timeout"),
+                self.t("秒", "s"),
+            ),
+            (
+                previous.log_retention_days.into(),
+                saved.log_retention_days.into(),
+                self.t("日志保留期限", "Log retention"),
+                self.t("天", "days"),
+            ),
+            (
+                previous.history_retention_days.into(),
+                saved.history_retention_days.into(),
+                self.t("历史保留期限", "History retention"),
+                self.t("天", "days"),
+            ),
+        ] {
+            if old != new {
+                changes.push(format!("{label} {new} {unit}"));
+            }
+        }
+        if previous.language != saved.language {
+            let language = if saved.language == "en" {
+                "English"
+            } else {
+                "简体中文"
+            };
+            changes.push(format!(
+                "{} {language}",
+                self.t("界面语言", "Interface language")
+            ));
+        }
+        if previous.theme != saved.theme {
+            let theme = match saved.theme.as_str() {
+                "dark" => self.t("深色", "Dark"),
+                "light" => self.t("浅色", "Light"),
+                _ => self.t("跟随系统", "System"),
+            };
+            changes.push(format!("{} {theme}", self.t("主题", "Theme")));
+        }
+        if previous.log_level != saved.log_level {
+            changes.push(format!(
+                "{} {}",
+                self.t("日志级别", "Log level"),
+                saved.log_level
+            ));
+        }
+        for (changed, label) in [
+            (
+                previous.health_targets != saved.health_targets
+                    || previous.health_expectations != saved.health_expectations,
+                self.t("已更新健康探测地址", "Updated health check URLs"),
+            ),
+            (
+                previous.ipv6_targets != saved.ipv6_targets,
+                self.t("已更新公网 IPv6 检测地址", "Updated public IPv6 check URLs"),
+            ),
+            (
+                previous.education_probes != saved.education_probes,
+                self.t(
+                    "已更新教育网 IPv6 测点",
+                    "Updated education network IPv6 probes",
+                ),
+            ),
+            (
+                previous.interface_id != saved.interface_id
+                    || previous.interface_ssid != saved.interface_ssid,
+                self.t("已更新网卡选择", "Updated adapter selection"),
+            ),
+            (
+                previous.rules != saved.rules,
+                self.t("已更新网络规则", "Updated network rules"),
+            ),
+            (
+                previous.network_permissions != saved.network_permissions
+                    || previous.trusted_networks != saved.trusted_networks,
+                self.t("已更新网络信任设置", "Updated trusted networks"),
+            ),
+        ] {
+            if changed {
+                changes.push(label.into());
+            }
+        }
+        if changes.is_empty() {
+            self.t("设置已保存", "Settings saved").into()
+        } else {
+            self.setting_completed(&changes.join(" · "))
         }
     }
 

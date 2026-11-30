@@ -50,7 +50,7 @@ impl App {
             tabs = tabs.push(
                 button(text(tab.label(self)).size(d.typography.body))
                     .padding([d.space.xs, d.space.sm])
-                    .on_press(Message::SettingsTabChanged(tab))
+                    .on_press_maybe((!selected).then_some(Message::SettingsTabChanged(tab)))
                     .style(design::nav_button(selected)),
             );
         }
@@ -304,11 +304,9 @@ impl App {
         } else {
             format!("健康探测地址（{} 个）", targets.len())
         };
-        let endpoint = self
-            .snapshot
-            .as_ref()
-            .map(|snapshot| snapshot.settings.gateway.base_url.clone())
-            .unwrap_or_else(|| "—".into());
+        let endpoint = self.snapshot.as_ref().map_or("—", |snapshot| {
+            snapshot.settings.gateway.base_url.as_str()
+        });
 
         let mut body = column![
             setting_number(
@@ -321,14 +319,7 @@ impl App {
             ),
             setting_row(
                 target_label,
-                setting_control(
-                    button(text(self.t("修改…", "Edit…")).size(d.typography.body))
-                        .on_press(Message::OpenHealthEditor)
-                        .padding([d.space.xs + 2.0, d.space.md])
-                        .width(Length::Fill)
-                        .style(design::flat_button)
-                        .into(),
-                ),
+                check_setting_button(self.t("修改…", "Edit…"), Some(Message::OpenHealthEditor),),
             ),
         ]
         .spacing(d.card.gap);
@@ -342,35 +333,27 @@ impl App {
             } else {
                 format!("公网 IPv6 检测地址（{ipv6_target_count} 个）")
             },
-            setting_control(
-                button(text(self.t("修改…", "Edit…")).size(d.typography.body))
-                    .on_press(Message::SettingsAction(Action::OpenIpv6Editor))
-                    .padding([d.space.xs + 2.0, d.space.md])
-                    .width(Length::Fill)
-                    .style(design::flat_button)
-                    .into(),
+            check_setting_button(
+                self.t("修改…", "Edit…"),
+                Some(Message::SettingsAction(Action::OpenIpv6Editor)),
             ),
         ));
         body = body.push(setting_row(
             self.t("认证服务器", "Authentication endpoint").to_string(),
-            container(text(endpoint).size(d.typography.body))
-                .width(Length::Fill)
-                .padding([d.space.xs, d.space.sm])
-                .style(design::field)
-                .into(),
+            setting_control(
+                super::input("", endpoint)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(5)
+                    .width(Length::Fill)
+                    .into(),
+            ),
         ));
-        let defaults = row![
-            Space::new().width(Length::Fill),
-            button(text(self.t("恢复默认参数", "Restore defaults")).size(d.typography.body))
-                .on_press_maybe(
-                    (self.snapshot_current && !self.busy).then_some(Message::RestoreCheckDefaults),
-                )
-                .style(design::flat_button),
-        ]
-        .align_y(alignment::Vertical::Center);
         body = body
             .push(Self::rule(false))
-            .push(defaults)
+            .push(check_setting_button(
+                self.t("恢复默认参数", "Restore defaults"),
+                (self.snapshot_current && !self.busy).then_some(Message::RestoreCheckDefaults),
+            ))
             .push(setting_number(
                 NumericSetting::HealthInterval,
                 &self.draft.health_interval,
@@ -866,6 +849,17 @@ fn setting_control(control: Element<'_, Message>) -> Element<'_, Message> {
         .width(Length::Fill)
         .align_x(alignment::Horizontal::Right)
         .into()
+}
+
+fn check_setting_button(label: &str, action: Option<Message>) -> Element<'_, Message> {
+    setting_control(
+        button(super::button_label(label, design::get().typography.body))
+            .on_press_maybe(action)
+            .padding(5)
+            .width(Length::Fill)
+            .style(design::flat_button)
+            .into(),
+    )
 }
 
 /// Two-column settings grid: every row shares the same label / control columns

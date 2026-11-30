@@ -1371,9 +1371,12 @@ impl App {
                 .spacing(d.space.sm),
             );
         }
-        let ipv6: Element<'_, Message> = if local.addresses.len() > 3 {
+        let visible_rows = 4;
+        let ipv6: Element<'_, Message> = if local.addresses.len() > visible_rows {
+            let row_height = (d.typography.meta * d.typography.line_height).ceil() + 2.0;
+            let height = row_height * visible_rows as f32 + d.space.xs * (visible_rows - 1) as f32;
             iced::widget::scrollable(ipv6)
-                .height(Length::Shrink.max(86.0))
+                .height(Length::Shrink.max(height))
                 .into()
         } else {
             ipv6.into()
@@ -2001,7 +2004,10 @@ impl App {
                     state,
                     icon_button(
                         trash_icon(14.0),
-                        Message::Ask(Confirmation::DeleteAccount(item.id.clone())),
+                        Message::Ask(Confirmation::DeleteAccount {
+                            id: item.id.clone(),
+                            unlock_at: None,
+                        }),
                         30.0,
                     )
                     .style(design::bare_button),
@@ -2840,7 +2846,14 @@ impl App {
             ),
             Confirmation::Logout => (self.t("确认注销校园网？", "Disconnect the campus session?"), self.t("可能影响共享这个认证会话的设备。注销后自动认证保持暂停，直到你主动恢复。", "Devices sharing this session may lose connectivity. Automatic authentication stays paused until you resume it.")),
             Confirmation::ForceLogin => (self.t("强制重新认证？", "Force reauthentication?"), self.t("将执行完整的重新认证流程，可能影响共享连接。", "A full reauthentication may affect devices sharing this connection.")),
-            Confirmation::DeleteAccount(_) => (self.t("删除保存的账户？", "Delete the saved account?"), self.t("账户及保存的密码将被删除。不会自动注销当前网络会话。", "The account and saved password will be removed. The current network session is not disconnected automatically.")),
+            Confirmation::DeleteAccount { unlock_at: Some(_), .. } => (
+                self.t("删除当前使用的账户？", "Delete the current account?"),
+                self.t(
+                    "建议先登录新账户，或将另一个已保存的账户设为当前。删除此账户会一并移除已保存的密码，当前网络会话会继续保持。5 秒后可忽略此提示并继续删除。",
+                    "Sign in with a new account or set another saved account as current first. Deleting this account removes its saved password and leaves the current network session active. You can continue deleting after 5 seconds.",
+                ),
+            ),
+            Confirmation::DeleteAccount { .. } => (self.t("删除保存的账户？", "Delete the saved account?"), self.t("账户及保存的密码将被删除。不会自动注销当前网络会话。", "The account and saved password will be removed. The current network session is not disconnected automatically.")),
             Confirmation::DeleteRule(_) => (self.t("删除网络规则？", "Delete this network rule?"), self.t("更改将立即保存，之后的自动认证使用剩余规则。", "This change is saved immediately. Future authentication uses the remaining rules.")),
             Confirmation::ClearLogs { .. } => (self.t("清除诊断日志？", "Clear diagnostic logs?"), self.t("清除已写入本机的诊断日志。连接历史和运行统计仍可查看。", "Clear the diagnostic log files on this computer. Connection history and statistics stay available.")),
             Confirmation::Maintenance(action) => match action {
@@ -2971,12 +2984,16 @@ impl App {
                                 Confirmation::TemporaryLogin { .. } =>
                                     self.t("确认登录", "Sign in"),
                                 Confirmation::ClearLogs { .. } => self.t("清除日志", "Clear logs"),
+                                Confirmation::DeleteAccount {
+                                    unlock_at: Some(_), ..
+                                } => self.t("仍要删除", "Delete anyway"),
                                 Confirmation::SwitchAccount(_) =>
                                     self.t("切换并登录", "Switch and sign in"),
                                 _ => self.t("确认继续", "Confirm"),
                             })
                             .on_press_maybe(
                                 (!self.busy
+                                    && !confirmation.is_locked()
                                     && (!matches!(
                                         confirmation,
                                         Confirmation::TemporaryLogin { .. }
