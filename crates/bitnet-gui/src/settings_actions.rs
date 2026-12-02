@@ -321,6 +321,9 @@ impl App {
             trigger
         };
         let scheduled = matches!(trigger, CheckTrigger::Scheduled);
+        if scheduled && self.tray.is_some() {
+            return Task::none();
+        }
         let started = if scheduled {
             self.snapshot.as_ref().is_some_and(|snapshot| {
                 self.update_policy

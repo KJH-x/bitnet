@@ -49,7 +49,7 @@ mkdir -p "$stage/core/DEBIAN" "$stage/core/usr/bin" "$stage/core/usr/libexec/bit
 mkdir -p "$stage/gui/usr/share/icons/hicolor/scalable/apps"
 for name in bitengine bitctl bitmaint; do install -m 0755 "$bin/$name" "$stage/core/usr/bin/$name"; done
 install -m 0755 "$bin/bitmaint" "$stage/core/usr/libexec/bitnet/bitmaint"
-for name in bitnet-gui bitnet-tui bitnet-web; do install -m 0755 "$bin/$name" "$stage/gui/usr/bin/$name"; done
+for name in bitnet-gui bitnet-tray bitnet-tui bitnet-web; do install -m 0755 "$bin/$name" "$stage/gui/usr/bin/$name"; done
 install -m 0644 "$root/installers/linux/bitnet.service" "$stage/core/lib/systemd/system/bitnet.service"
 install -m 0644 "$root/installers/linux/bitnet.service" "$stage/core/usr/lib/bitnet/templates/bitnet.service"
 for script in postinst prerm postrm; do install -m 0755 "$root/installers/linux/$script" "$stage/core/DEBIAN/$script"; done
@@ -91,7 +91,7 @@ python3 "$root/scripts/build-deb.py" "$stage/core" "$out/bitnet-core_${version}_
 python3 "$root/scripts/build-deb.py" "$stage/gui" "$out/bitnet-gui_${version}_${arch}.deb"
 dpkg-deb --info "$out/bitnet-core_${version}_${arch}.deb" >/dev/null
 dpkg-deb --info "$out/bitnet-gui_${version}_${arch}.deb" >/dev/null
-for name in bitengine bitctl bitmaint bitnet-gui bitnet-tui bitnet-web; do install -m 0755 "$bin/$name" "$stage/portable/bitnet-$version/$name"; done
+for name in bitengine bitctl bitmaint bitnet-gui bitnet-tray bitnet-tui bitnet-web; do install -m 0755 "$bin/$name" "$stage/portable/bitnet-$version/$name"; done
 cp "$root/LICENSE" "$stage/portable/bitnet-$version/LICENSE"
 mkdir -p "$stage/portable/bitnet-$version/licenses"
 cp "$root/crates/bitnet-gateway/NOTICE" "$stage/portable/bitnet-$version/licenses/GATEWAY-NOTICE.txt"

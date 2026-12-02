@@ -1,0 +1,418 @@
+use super::{Action, Tray};
+use crate::{
+    acquire, launch_sibling, notifications, preview_only, request, Incoming, Intent, Launch, Role,
+};
+use bitnet_core::{Command, Scope, Snapshot};
+use bitnet_runtime::{
+    client::Client,
+    update_policy::{self, UpdateOutcome, UpdatePolicy},
+};
+use std::{
+    io, thread,
+    time::{Duration, Instant},
+};
+use tokio::sync::mpsc;
+
+const EVENT_INTERVAL: Duration = Duration::from_millis(120);
+const STATUS_INTERVAL: Duration = Duration::from_secs(2);
+
+pub fn run() {
+    if preview_only()
+        && !std::env::var_os("BITNET_DATA_DIR")
+            .is_some_and(|path| std::path::Path::new(&path).is_absolute())
+    {
+        return;
+    }
+    let Ok(Launch::Primary(_owner, inbox)) = acquire(Role::Tray, Intent::Probe, preview_only())
+    else {
+        return;
+    };
+
+    #[cfg(any(windows, target_os = "macos"))]
+    run_native(inbox);
+    #[cfg(target_os = "linux")]
+    if let Ok(tray) = Tray::new() {
+        let mut resident = Resident::new(tray, inbox);
+        loop {
+            if !resident.tick() {
+                break;
+            }
+            thread::sleep(EVENT_INTERVAL);
+        }
+    }
+}
+
+enum Work {
+    Action(Action),
+    Activate(Intent),
+}
+
+enum Update {
+    Snapshot(Box<Snapshot>),
+    Quit,
+}
+
+struct Resident {
+    tray: Tray,
+    inbox: mpsc::Receiver<Incoming>,
+    commands: mpsc::Sender<Work>,
+    updates: mpsc::Receiver<Update>,
+    #[cfg(windows)]
+    registration_at: Instant,
+}
+
+impl Resident {
+    fn new(tray: Tray, inbox: mpsc::Receiver<Incoming>) -> Self {
+        let (commands, actions) = mpsc::channel(16);
+        let (updates, replies) = mpsc::channel(4);
+        thread::spawn(move || {
+            if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                runtime.block_on(Worker::new(updates).run(actions));
+            }
+        });
+        Self {
+            tray,
+            inbox,
+            commands,
+            updates: replies,
+            #[cfg(windows)]
+            registration_at: Instant::now(),
+        }
+    }
+
+    fn tick(&mut self) -> bool {
+        #[cfg(windows)]
+        if crate::restart::tray_stopping() {
+            return false;
+        }
+        #[cfg(windows)]
+        if self.registration_at.elapsed() >= STATUS_INTERVAL {
+            self.tray.recheck_registration();
+            self.registration_at = Instant::now();
+        }
+        while let Ok(incoming) = self.inbox.try_recv() {
+            let intent = incoming.intent;
+            let accepted = match intent {
+                Intent::Probe => self.tray.is_available(),
+                Intent::Show | Intent::Toggle | Intent::Quit | Intent::EnableAutomatic => {
+                    self.commands.try_send(Work::Activate(intent)).is_ok()
+                }
+            };
+            incoming.reply(accepted);
+        }
+        while let Ok(update) = self.updates.try_recv() {
+            match update {
+                Update::Quit => return false,
+                Update::Snapshot(snapshot) => {
+                    let english = snapshot.settings.language == "en";
+                    self.tray.update(&snapshot, english);
+                }
+            }
+        }
+        while let Some(action) = self.tray.poll() {
+            let _ = self.commands.try_send(Work::Action(action));
+        }
+        !self.commands.is_closed()
+    }
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+fn run_native(inbox: mpsc::Receiver<Incoming>) {
+    use winit::{
+        application::ApplicationHandler,
+        event::{StartCause, WindowEvent},
+        event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
+        window::WindowId,
+    };
+
+    struct Native {
+        inbox: Option<mpsc::Receiver<Incoming>>,
+        resident: Option<Resident>,
+    }
+
+    impl ApplicationHandler for Native {
+        fn new_events(&mut self, events: &ActiveEventLoop, reason: StartCause) {
+            if reason == StartCause::Init {
+                let Some(inbox) = self.inbox.take() else {
+                    return;
+                };
+                let Ok(tray) = Tray::new() else {
+                    events.exit();
+                    return;
+                };
+                self.resident = Some(Resident::new(tray, inbox));
+            }
+        }
+
+        fn resumed(&mut self, _events: &ActiveEventLoop) {}
+
+        fn window_event(&mut self, _events: &ActiveEventLoop, _id: WindowId, _event: WindowEvent) {}
+
+        fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+            if self
+                .resident
+                .as_mut()
+                .is_some_and(|resident| !resident.tick())
+            {
+                events.exit();
+            } else {
+                events.set_control_flow(ControlFlow::WaitUntil(Instant::now() + EVENT_INTERVAL));
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    let event_loop = {
+        crate::restart::register("");
+        EventLoop::new()
+    };
+    #[cfg(target_os = "macos")]
+    let event_loop = {
+        use winit::platform::macos::{ActivationPolicy, EventLoopBuilderExtMacOS};
+        EventLoop::builder()
+            .with_activation_policy(ActivationPolicy::Accessory)
+            .with_default_menu(false)
+            .build()
+    };
+    if let Ok(event_loop) = event_loop {
+        let _ = event_loop.run_app(&mut Native {
+            inbox: Some(inbox),
+            resident: None,
+        });
+    }
+}
+
+struct Worker {
+    updates: mpsc::Sender<Update>,
+    snapshot: Option<Snapshot>,
+    notification_gate: notifications::Gate,
+    update_policy: UpdatePolicy,
+    update_check: Option<tokio::task::JoinHandle<Result<UpdateOutcome, bitnet_core::AppError>>>,
+    announced_release: Option<String>,
+}
+
+impl Worker {
+    fn new(updates: mpsc::Sender<Update>) -> Self {
+        Self {
+            updates,
+            snapshot: None,
+            notification_gate: notifications::Gate::default(),
+            update_policy: UpdatePolicy::new(),
+            update_check: None,
+            announced_release: None,
+        }
+    }
+
+    fn client() -> Client {
+        let scope = if preview_only() {
+            Scope::User
+        } else {
+            crate::preferred_scope()
+                .unwrap_or_else(|| Client::frontend_scope(&Client::service_status()))
+        };
+        Client::frontend(scope)
+    }
+
+    async fn run(mut self, mut commands: mpsc::Receiver<Work>) {
+        if !preview_only() {
+            let _ = Client::retire_legacy_personal_autostart().await;
+        }
+        let mut interval = tokio::time::interval(STATUS_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                _ = interval.tick() => {
+                    self.refresh().await;
+                    self.check_updates().await;
+                }
+                work = commands.recv() => {
+                    let Some(work) = work else { break };
+                    if !self.act(work).await { break; }
+                }
+            }
+        }
+    }
+
+    async fn refresh(&mut self) {
+        let client = Self::client();
+        let connecting = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|snapshot| snapshot.scope != client.scope);
+        let result = if connecting {
+            client.connect_frontend(false).await
+        } else {
+            client.status().await
+        };
+        if let Ok(snapshot) = result {
+            self.publish(snapshot);
+        } else if self.snapshot.take().is_some() {
+            self.publish(Snapshot::new(client.scope));
+            self.snapshot = None;
+        }
+    }
+
+    fn publish(&mut self, snapshot: Snapshot) {
+        if !preview_only() {
+            if let Some(kind) = self
+                .notification_gate
+                .observe(&snapshot, bitnet_core::now_secs())
+            {
+                notify(kind, snapshot.settings.language == "en");
+            }
+        }
+        let _ = self
+            .updates
+            .try_send(Update::Snapshot(Box::new(snapshot.clone())));
+        self.snapshot = Some(snapshot);
+    }
+
+    async fn check_updates(&mut self) {
+        if preview_only() {
+            return;
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        if self
+            .update_check
+            .as_ref()
+            .is_some_and(|task| task.is_finished())
+        {
+            if let Some(task) = self.update_check.take() {
+                let result = task.await;
+                self.update_policy.complete(
+                    result.as_ref().is_ok_and(Result::is_ok),
+                    bitnet_core::now_secs(),
+                );
+                if let Ok(Ok(UpdateOutcome::Available { version })) = result {
+                    if self.announced_release.as_ref() != Some(&version) {
+                        self.announced_release = Some(version);
+                        notify(
+                            notifications::Kind::Update,
+                            snapshot.settings.language == "en",
+                        );
+                    }
+                }
+            }
+        }
+        if self
+            .update_policy
+            .due(&snapshot.settings, bitnet_core::now_secs())
+        {
+            let scope = snapshot.scope;
+            let auto = snapshot.settings.auto_update;
+            self.update_check = Some(tokio::spawn(update_policy::check_desktop(scope, auto)));
+        }
+    }
+
+    async fn act(&mut self, work: Work) -> bool {
+        let intent = match work {
+            Work::Activate(intent) => intent,
+            Work::Action(Action::Open) => Intent::Show,
+            #[cfg(windows)]
+            Work::Action(Action::Toggle) => Intent::Toggle,
+            Work::Action(Action::Exit) => Intent::Quit,
+            Work::Action(action) => {
+                let client = Self::client();
+                let command = match action {
+                    Action::Check => Command::Check,
+                    Action::Pause => Command::Pause,
+                    Action::Resume => {
+                        // Enabling automatic sign-in can require an explicit
+                        // network trust decision in the desktop window.
+                        match client.status().await {
+                            Ok(snapshot) if snapshot.settings.automatic => Command::Resume,
+                            _ => {
+                                activate_gui(Intent::EnableAutomatic).await;
+                                return true;
+                            }
+                        }
+                    }
+                    _ => return true,
+                };
+                if let Ok(reply) = client.command(command).await {
+                    if let Ok(snapshot) = reply.snapshot() {
+                        self.publish(snapshot);
+                    }
+                }
+                return true;
+            }
+        };
+        if intent == Intent::Quit {
+            let accepted =
+                tokio::task::spawn_blocking(move || request(Role::Gui, intent, preview_only()))
+                    .await
+                    .ok()
+                    .and_then(|result| match result {
+                        Ok(accepted) => Some(accepted),
+                        Err(error) if no_endpoint(&error) => Some(true),
+                        _ => None,
+                    });
+            if accepted == Some(true) {
+                let _ = self.updates.send(Update::Quit).await;
+                return false;
+            }
+        } else {
+            activate_gui(intent).await;
+        }
+        true
+    }
+}
+
+fn notify(kind: notifications::Kind, english: bool) {
+    tokio::spawn(async move {
+        let _ = notifications::show(kind, english).await;
+    });
+}
+
+fn no_endpoint(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
+}
+
+async fn activate_gui(intent: Intent) {
+    let _ = tokio::task::spawn_blocking(move || {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        loop {
+            match request(Role::Gui, intent, preview_only()) {
+                Ok(true) => return,
+                Err(error) if no_endpoint(&error) => break,
+                Err(error)
+                    if error.kind() == io::ErrorKind::InvalidData && intent != Intent::Show =>
+                {
+                    let _ = request(Role::Gui, Intent::Show, preview_only());
+                    return;
+                }
+                // A Show requested during an exit should reach the next GUI.
+                Ok(false) if intent != Intent::Toggle && Instant::now() < deadline => {
+                    thread::sleep(Duration::from_millis(40));
+                }
+                _ => return,
+            }
+        }
+        let mut arguments = vec!["--show", "--tray-child"];
+        if intent == Intent::EnableAutomatic {
+            arguments.push("--enable-automatic");
+        }
+        if let Ok(mut child) = launch_sibling("bitnet-gui", &arguments) {
+            // Keep queued activations from racing the new process for its slot.
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while !request(Role::Gui, Intent::Probe, preview_only()).unwrap_or(false)
+                && Instant::now() < deadline
+                && child.try_wait().ok().flatten().is_none()
+            {
+                thread::sleep(Duration::from_millis(30));
+            }
+            thread::spawn(move || {
+                let _ = child.wait();
+            });
+        }
+    })
+    .await;
+}

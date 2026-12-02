@@ -18,6 +18,10 @@
           type = "app";
           program = "${self.packages.${system}.default}/bin/bitnet-gui";
         };
+        tray = {
+          type = "app";
+          program = "${self.packages.${system}.default}/bin/bitnet-tray";
+        };
         tui = {
           type = "app";
           program = "${self.packages.${system}.default}/bin/bitnet-tui";

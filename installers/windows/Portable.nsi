@@ -50,6 +50,7 @@ Section
   !insertmacro RequireRegularPath "$Stage"
   SetOutPath "$Stage"
   File "${STAGE}\bitnet-gui.exe"
+  File "${STAGE}\bitnet-tray.exe"
   File "${STAGE}\bitnet-tui.exe"
   File "${STAGE}\bitnet-web.exe"
   File "${STAGE}\bitengine.exe"
@@ -67,6 +68,7 @@ Section
 
 releaseStage:
   Delete "$Stage\bitnet-gui.exe"
+  Delete "$Stage\bitnet-tray.exe"
   Delete "$Stage\bitnet-tui.exe"
   Delete "$Stage\bitnet-web.exe"
   Delete "$Stage\bitengine.exe"
@@ -81,6 +83,7 @@ releaseStage:
 launch:
   !insertmacro RequireRegularPath "$Payload"
   !insertmacro RequireRegularPath "$Payload\bitnet-gui.exe"
+  !insertmacro RequireRegularPath "$Payload\bitnet-tray.exe"
   !insertmacro RequireRegularPath "$Payload\bitnet-tui.exe"
   !insertmacro RequireRegularPath "$Payload\bitnet-web.exe"
   !insertmacro RequireRegularPath "$Payload\bitengine.exe"

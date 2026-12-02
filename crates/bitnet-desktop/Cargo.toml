@@ -1,0 +1,34 @@
+[package]
+name = "bitnet-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version = "1.93"
+description = "BitNet desktop activation and resident tray"
+
+[dependencies]
+bitnet-core.workspace = true
+bitnet-runtime.workspace = true
+bitnet-platform.workspace = true
+sha2 = "0.10"
+tokio.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+fs2 = "0.4"
+libc = "0.2"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+tray-icon = "0.21"
+notify-rust = { version = "=4.17.0", default-features = false }
+winit = { git = "https://github.com/iced-rs/winit.git", rev = "05b8ff17a06562f0a10bb46e6eaacbe2a95cb5ed", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_Globalization", "Win32_Security_Authorization", "Win32_System_Pipes", "Win32_System_Recovery", "Win32_System_RemoteDesktop", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni = "0.3.7"
+notify-rust = { version = "=4.17.0", default-features = false, features = ["z-with-tokio"] }
+
+[[bin]]
+name = "bitnet-tray"
+path = "src/bin/bitnet-tray.rs"

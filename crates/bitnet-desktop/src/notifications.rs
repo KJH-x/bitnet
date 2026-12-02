@@ -106,7 +106,7 @@ pub async fn show(kind: Kind, english: bool) -> Result<(), String> {
 pub async fn show(kind: Kind, english: bool) -> Result<(), String> {
     // The OS bridge is synchronous. Keep it off the GUI executor; create this
     // short-lived worker only when a deduplicated notification is due.
-    let (sender, receiver) = iced::futures::channel::oneshot::channel();
+    let (sender, receiver) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("bitnet-notify".into())
         .spawn(move || {

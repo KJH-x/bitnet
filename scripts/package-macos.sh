@@ -40,7 +40,7 @@ for docs in "$app/Contents/Resources/licenses" "$helpers/BitNetLicenses"; do
     install -m 0644 "$licenses/THIRD-PARTY-NOTICES.json" "$docs/THIRD-PARTY-NOTICES.json"
 done
 install -m 0644 "$root/crates/bitnet-gui/assets/fonts/LICENSE.txt" "$app/Contents/Resources/licenses/FONT-OFL.txt"
-for name in bitnet-gui bitengine bitctl bitmaint bitnet-tui bitnet-web; do
+for name in bitnet-gui bitnet-tray bitengine bitctl bitmaint bitnet-tui bitnet-web; do
     install -m 0755 "$bin/$name" "$app/Contents/MacOS/$name"
 done
 install -m 0755 "$bin/bitengine" "$helpers/top.nsapi.bitnet.engine"

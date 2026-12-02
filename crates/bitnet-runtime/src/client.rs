@@ -41,6 +41,11 @@ impl Client {
         }
     }
 
+    pub fn desktop_start_hidden() -> bool {
+        let preferences = read_preferences();
+        preferences.gui && preferences.start_hidden.unwrap_or(false)
+    }
+
     pub async fn retire_legacy_personal_autostart() -> Result<(), AppError> {
         if simulation_only() {
             return Ok(());

@@ -1,0 +1,178 @@
+use std::{io, time::Duration};
+use tokio::{
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::mpsc,
+};
+
+#[cfg(unix)]
+mod unix;
+#[cfg(windows)]
+mod windows;
+#[cfg(unix)]
+use unix as native;
+#[cfg(windows)]
+use windows as native;
+
+const DEADLINE: Duration = Duration::from_millis(1500);
+const MAX_LINE: usize = 64;
+const MAX_PENDING: usize = 16;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Role {
+    Gui,
+    Tray,
+}
+
+impl Role {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Gui => "BitNetGui",
+            Self::Tray => "BitNetTray",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    Probe,
+    Show,
+    Toggle,
+    Quit,
+    EnableAutomatic,
+}
+
+impl Intent {
+    fn as_line(self) -> &'static [u8] {
+        match self {
+            Self::Probe => b"PING\n",
+            Self::Show => b"SHOW\n",
+            Self::Toggle => b"TOGGLE\n",
+            Self::Quit => b"QUIT\n",
+            Self::EnableAutomatic => b"AUTOMATIC\n",
+        }
+    }
+
+    fn decode(bytes: &[u8]) -> io::Result<Self> {
+        [
+            Self::Probe,
+            Self::Show,
+            Self::Toggle,
+            Self::Quit,
+            Self::EnableAutomatic,
+        ]
+        .into_iter()
+        .find(|intent| intent.as_line() == bytes)
+        .ok_or_else(|| io::ErrorKind::InvalidData.into())
+    }
+
+    #[cfg(windows)]
+    fn foreground(self) -> bool {
+        matches!(self, Self::Show | Self::Toggle | Self::EnableAutomatic)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Incoming {
+    pub intent: Intent,
+    acknowledgement: mpsc::Sender<bool>,
+}
+
+impl Incoming {
+    pub fn reply(self, accepted: bool) {
+        let _ = self.acknowledgement.try_send(accepted);
+    }
+}
+
+pub enum Launch {
+    Primary(native::Primary, mpsc::Receiver<Incoming>),
+    Existing,
+}
+
+pub fn acquire(role: Role, notify: Intent, preview: bool) -> io::Result<Launch> {
+    native::acquire(role, notify, preview)
+}
+
+pub fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
+    native::request(role, intent, preview)
+}
+
+pub fn show_startup_error(error: &io::Error) {
+    #[cfg(windows)]
+    native::show_startup_error(error);
+    #[cfg(unix)]
+    eprintln!("Could not open BitNet: {error}");
+}
+
+fn runtime() -> io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+async fn read_line(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::with_capacity(MAX_LINE);
+    for _ in 0..MAX_LINE {
+        let byte = reader.read_u8().await?;
+        bytes.push(byte);
+        if byte == b'\n' {
+            return Ok(bytes);
+        }
+    }
+    Err(io::ErrorKind::InvalidData.into())
+}
+
+fn reply_line(intent: Intent, pid: u32) -> Vec<u8> {
+    if intent == Intent::Probe {
+        b"PONG\n".to_vec()
+    } else {
+        format!("ACK {pid}\n").into_bytes()
+    }
+}
+
+async fn answer(
+    stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
+    role: Role,
+    inbox: &mpsc::Sender<Incoming>,
+) -> io::Result<()> {
+    let intent = Intent::decode(&read_line(stream).await?)?;
+    // The GUI's v1 PING has been answered even before Iced begins polling.
+    let accepted = if role == Role::Gui && intent == Intent::Probe {
+        true
+    } else {
+        let (acknowledgement, mut result) = mpsc::channel(1);
+        inbox
+            .send(Incoming {
+                intent,
+                acknowledgement,
+            })
+            .await
+            .map_err(|_| io::ErrorKind::BrokenPipe)?;
+        result.recv().await.ok_or(io::ErrorKind::BrokenPipe)?
+    };
+    let response = if accepted {
+        reply_line(intent, std::process::id())
+    } else {
+        b"BUSY\n".to_vec()
+    };
+    stream.write_all(&response).await?;
+    Ok(())
+}
+
+fn decode_reply(reply: &[u8], intent: Intent, pid: Option<u32>) -> io::Result<bool> {
+    if reply == b"BUSY\n" {
+        return Ok(false);
+    }
+    let valid = match (intent, pid) {
+        (Intent::Probe, _) | (_, Some(_)) => reply == reply_line(intent, pid.unwrap_or(0)),
+        (_, None) => reply
+            .strip_prefix(b"ACK ")
+            .and_then(|line| line.strip_suffix(b"\n"))
+            .and_then(|pid| std::str::from_utf8(pid).ok()?.parse::<u32>().ok())
+            .is_some_and(|pid| pid != 0),
+    };
+    if valid {
+        Ok(true)
+    } else {
+        Err(io::ErrorKind::InvalidData.into())
+    }
+}

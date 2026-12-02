@@ -1,5 +1,13 @@
 # 实现与验收状态
 
+## 0.2.3
+
+- Windows x64 和 Ubuntu 22.04 amd64 开发包已生成，应用源码指纹均为 `a87c54e6cbb97b89cde775b04787696628b778f180a0881d85987af340050b44`。Windows 产物包括 Setup、便携 EXE、ZIP 和两个 MSI。Linux 产物包括两个 DEB、RPM、AppImage 和便携归档。每个平台均附开发 Minisign 签名和 SHA-256 清单。
+- 连接页在 840×600 的中英文布局测试中最多显示四条 IPv6 地址，地址区没有滚动容器。诊断可读取完整地址列表。
+- Windows 便携发布包的隔离模拟完成十轮隐藏和唤出，GUI 每轮退出，托盘与模拟引擎持续运行。隐藏后的托盘私有内存平均约 2.34 MiB，GUI 单独平均约 12.87 MiB，唤出到窗口可见为 594–764 ms。WSLg 的 Wayland 和 X11 单独运行时分别通过十轮托盘激活与退出。并行运行两个图形会话时，WSLg 的 X11 客户端出现 `XOpenDisplayFailed`，Wayland 完成十轮。图形测试使用隔离的 StatusNotifier 测试宿主。
+- Windows 工作区测试 218 项通过，Ubuntu 22.04 工作区 209 项通过，各忽略 4 项 Iced 文档示例。Windows 和 macOS Intel Rust 交叉 Clippy 检查通过。macOS Intel 原生打包待重签推送。Windows 运行中升级和卸载、macOS 原生桌面行为待隔离环境验收。
+- IPv6 Guard 位于独立实验分支，提供 Windows 和 Linux x64 测试归档。服务注册、服务身份权限和实际 DHCPv6 续租待实验环境验收。
+
 2026-11-30，**0.2.2** 的 Windows x64 开发包已构建于 `dist/BitNet-0.2.2-windows-x64/`：`BitNetSetup-0.2.2-windows-x64.exe`（11.97 MiB）、`BitNetPortable-0.2.2-windows-x64.exe`（6.88 MiB）、`BitNet-0.2.2-windows-x64.zip`（14.17 MiB）、`Client.msi`（11.80 MiB）、`BitNet-0.2.2-windows-x64-Service.msi`（2.17 MiB），含 5 个 `.minisig`、`SHA256SUMS`、`build-info.json`（`version=0.2.2`、`arch=x64`、`development=true`、`renderer=vello-cpu`、`mcp_bridge_included=true`、`installation_tested=false`、源码指纹 `a0514a3e…`）。自校验：`SHA256SUMS` 5 行逐个重算一致，Minisign 用开发公钥对 5 个产物全部通过。包内实测（解压 zip、隔离模拟数据目录）：侧栏版本 `v0.2.2`、状态卡掩码 15 个定点圆点、三个健康徽标同列 x=589、设置页无「保存/放弃」、网络页基础模式保留「选择网卡」页签且右侧眼睛在 x=1068。门禁：`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -D warnings`、`cargo test --locked --workspace`（217 项）全部通过。本轮同时把此前未签名的 `17d3ea1` 重签（`git commit --amend -S`），其余提交均带签名。未安装包、未注册服务、未执行真实校园网认证；未构建 Linux 与 macOS 包。
 
 2026-11-30，源码更新为 **0.2.2**：在 0.2.1 的基础上补齐未提交的界面修正（设置写入排队与「已确认修改」条幅、更新页仅在切入时检查、删除当前账户前 5 秒锁、维护完成后的自启与模式消息），并把此前未签名的 0.2.1 提交重签。版本号仅用于本轮的打包轮次，未改变功能范围。

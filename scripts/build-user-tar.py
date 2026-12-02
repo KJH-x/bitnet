@@ -18,7 +18,7 @@ with output.open('wb') as stream, gzip.GzipFile(filename='', mode='wb', fileobj=
             info.uname = info.gname = 'root'
             info.mtime = epoch
             executable = path.parent == source and path.name in {
-                "bitengine", "bitctl", "bitmaint", "bitnet-gui", "bitnet-tui", "bitnet-web",
+                "bitengine", "bitctl", "bitmaint", "bitnet-gui", "bitnet-tray", "bitnet-tui", "bitnet-web",
             }
             info.mode = 0o755 if path.is_dir() or executable else 0o644
             if path.is_dir():

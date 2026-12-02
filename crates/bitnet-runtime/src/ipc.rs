@@ -480,6 +480,8 @@ mod native {
             .await
             .map_err(|_| unavailable())?;
         let (uid, pid) = peer(&stream)?;
+        #[cfg(target_os = "macos")]
+        let _ = pid;
         let trusted = match scope {
             Scope::User => uid == unsafe { libc::geteuid() },
             Scope::System => {

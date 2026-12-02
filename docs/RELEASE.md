@@ -1,8 +1,10 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。最近开发包为 0.2.1，当前源码版本为 0.2.2。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.3。
 
-输出目录形如 `dist/BitNet-0.2.2-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线只有 Vello CPU 一种绘制后端，产物目录与文件名不再带渲染后缀，也没有 `-Renderer`/`RENDERER` 变体参数。普通推送只触发构建与测试检查；开发包须手动启用工作流的 `package` 选项。打包脚本要求 pwsh 7（Windows PowerShell 5.1 缺少 `HashData`）。
+输出目录形如 `dist/BitNet-0.2.3-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
+
+`bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
 构建脚本只生成文件，不安装包、不注册服务、不发布到公网。CI 覆盖 Windows x86/x64/ARM64，Ubuntu amd64/arm64、Debian 12 i386，以及 macOS Intel/Apple Silicon。CI 定义已提供，首次远程执行及各系统安装验收仍待完成。
 

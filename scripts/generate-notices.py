@@ -313,7 +313,25 @@ def collect(
         for path in paths:
             relative = path.relative_to(package_root).as_posix() if inside(path, package_root) else "declared-license-file"
             try:
-                entry["license_files"].append(read_document(path, package_root, documents))
+                # The pinned Winit checkout publishes dpi with a link to its
+                # root license. Windows may check out that link as plain text.
+                if (
+                    package["name"] == "dpi"
+                    and source.startswith("git+https://github.com/iced-rs/winit.git?")
+                    and entry["vcs"]
+                    and entry["vcs"]["path_in_vcs"] == "dpi"
+                    and relative == "LICENSE"
+                ):
+                    checkout = package_root.parent
+                    item = read_document(checkout / "LICENSE", checkout, documents)
+                    item["path"] = "repository-root:LICENSE"
+                    item["provenance"] = {
+                        "kind": "same-repository-commit-root-license",
+                        "commit": entry["vcs"]["commit"],
+                    }
+                    entry["license_files"].append(item)
+                else:
+                    entry["license_files"].append(read_document(path, package_root, documents))
             except (OSError, ValueError) as error:
                 entry["warnings"].append(f"{relative}: {error}")
         try:

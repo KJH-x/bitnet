@@ -3,10 +3,7 @@
 mod design;
 mod gui_preferences;
 mod ipv6_repair;
-mod notifications;
 mod settings_actions;
-#[cfg(windows)]
-mod single_instance;
 mod tray;
 mod views;
 #[cfg(windows)]
@@ -17,6 +14,7 @@ use bitnet_core::{
     ReplyData, Scope, Secret, Settings, Snapshot, Statistics, APP_VERSION,
 };
 use bitnet_core::{HealthExpect, HealthTarget as ConfigHealthTarget, MAX_HEALTH_TARGETS};
+use bitnet_desktop::{notifications, Incoming, Intent, Role};
 use bitnet_launcher::{LaunchError, WebAction};
 use bitnet_runtime::client::Client;
 use bitnet_runtime::diagnostics;
@@ -53,22 +51,49 @@ fn main() -> iced::Result {
     } else {
         None
     };
+    let tray_ready = if launch.tray_child {
+        bitnet_desktop::request(Role::Tray, Intent::Probe, preview_only()).unwrap_or(false)
+    } else {
+        bitnet_desktop::ensure_tray()
+    };
+    if launch
+        .visibility
+        .hidden(tray_ready, Client::desktop_start_hidden())
+        && !launch.automation
+    {
+        return Ok(());
+    }
+    let intent = if launch.enable_automatic {
+        Intent::EnableAutomatic
+    } else {
+        Intent::Show
+    };
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let acquisition = loop {
+        match bitnet_desktop::acquire(Role::Gui, intent, preview_only()) {
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+            {
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            result => break result,
+        }
+    };
+    let (_instance, receiver) = match acquisition {
+        Ok(bitnet_desktop::Launch::Primary(instance, inbox)) => {
+            (instance, std::sync::Mutex::new(Some(inbox)))
+        }
+        Ok(bitnet_desktop::Launch::Existing) => return Ok(()),
+        Err(error) => {
+            bitnet_desktop::show_startup_error(&error);
+            std::process::exit(1);
+        }
+    };
     #[cfg(windows)]
-    let (_instance, receiver) =
-        match single_instance::acquire(launch.activate_existing(), preview_only()) {
-            Ok(single_instance::Launch::Primary(instance, inbox)) => {
-                (instance, std::sync::Mutex::new(Some(inbox)))
-            }
-            Ok(single_instance::Launch::Existing) => return Ok(()),
-            Err(error) => {
-                single_instance::show_startup_error(&error);
-                std::process::exit(1);
-            }
-        };
+    bitnet_desktop::restart::register("--show");
     let app = iced::daemon(
         move || {
-            let (state, task) = App::new(launch);
-            #[cfg(windows)]
+            let (state, task) = App::new(launch, tray_ready);
             let task = if let Some(inbox) = receiver.lock().unwrap().take() {
                 Task::batch([
                     task,
@@ -76,7 +101,7 @@ fn main() -> iced::Result {
                         inbox
                             .recv()
                             .await
-                            .map(|show| (Message::ShowExisting(show), inbox))
+                            .map(|request| (Message::DesktopActivation(request), inbox))
                     })),
                 ])
             } else {
@@ -109,7 +134,8 @@ fn preview_only() -> bool {
     std::env::var("BITNET_SIMULATE_ONLY").as_deref() == Ok("1")
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum Page {
     Status,
     Accounts,
@@ -259,24 +285,31 @@ struct Startup {
     mode: Mode,
     visibility: StartupVisibility,
     automation: bool,
+    tray_child: bool,
+    enable_automatic: bool,
 }
 
 impl Startup {
     fn from_args(args: impl IntoIterator<Item = std::ffi::OsString>) -> Self {
         let (mut system, mut autostart, mut show, mut hide, mut automation) =
             (false, false, false, false, false);
+        let (mut tray_child, mut enable_automatic) = (false, false);
         for arg in args {
             match arg.to_str() {
                 Some("--system") => system = true,
                 Some("--autostart") => autostart = true,
                 Some("--show") => show = true,
                 Some("--iced-mcp") => automation = true,
+                Some("--tray-child") => tray_child = true,
+                Some("--enable-automatic") => enable_automatic = true,
                 Some("--hidden" | "--silent") => hide = true,
                 _ => {}
             }
         }
         Self {
             automation,
+            tray_child,
+            enable_automatic,
             mode: if system { Mode::System } else { Mode::User },
             visibility: if show {
                 StartupVisibility::Show
@@ -289,19 +322,14 @@ impl Startup {
             },
         }
     }
-
-    #[cfg(windows)]
-    fn activate_existing(self) -> bool {
-        matches!(self.visibility, StartupVisibility::Show)
-    }
 }
 
 impl StartupVisibility {
-    fn hidden(self, tray_available: bool, settings: &Settings) -> bool {
+    fn hidden(self, tray_available: bool, start_hidden: bool) -> bool {
         tray_available
             && match self {
                 Self::Show => false,
-                Self::Automatic => settings.gui_autostart && settings.start_hidden,
+                Self::Automatic => start_hidden,
                 Self::Hide => true,
             }
     }
@@ -518,11 +546,11 @@ fn confirmation_target(snapshot: &Snapshot) -> Option<(String, String)> {
 #[derive(Clone)]
 enum Message {
     Tick,
-    TrayTick,
-    #[cfg(windows)]
+    TrayObserved(bool),
+    DesktopActivation(Incoming),
     TrayToggleWindow(window::Id, bool),
-    #[cfg(windows)]
-    ShowExisting(single_instance::Show),
+    SaveWindowGeometry(gui_preferences::Geometry),
+    ExitReady,
     NotificationSent(Result<(), String>),
     CheckUpdates,
     UpdateChecked(u64, Result<UpdateOutcome, AppError>, CheckTrigger),
@@ -638,6 +666,14 @@ impl fmt::Debug for Message {
             _ => "GuiMessage",
         })
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DesktopExit {
+    Visible,
+    Capturing,
+    Waiting,
+    Exiting,
 }
 
 struct SettingsWrite {
@@ -833,10 +869,11 @@ struct App {
     settings_epoch: u64,
     saved_epoch: u64,
     request_epoch: u64,
-    startup_visibility: StartupVisibility,
     window: Option<window::Id>,
-    #[cfg(windows)]
-    window_hidden: bool,
+    window_ready: bool,
+    desktop_exit: DesktopExit,
+    tray_probe_pending: bool,
+    startup_automatic: bool,
     tray: Option<tray::Tray>,
     notification_gate: notifications::Gate,
     pending_notification: Option<notifications::Kind>,
@@ -852,22 +889,31 @@ struct App {
 }
 
 impl App {
-    fn new(startup: Startup) -> (Self, Task<Message>) {
-        let preferred = Client::frontend_scope(&Client::service_status());
-        let mode = if preferred == Scope::System && !preview_only() {
-            Mode::System
-        } else {
+    fn new(startup: Startup, tray_ready: bool) -> (Self, Task<Message>) {
+        let mode = if preview_only() || startup.mode == Mode::System {
             startup.mode
+        } else {
+            match bitnet_desktop::preferred_scope()
+                .unwrap_or_else(|| Client::frontend_scope(&Client::service_status()))
+            {
+                Scope::User => Mode::User,
+                Scope::System => Mode::System,
+            }
         };
         let client = Client::frontend(mode.into());
-        let tray = tray::Tray::new().ok();
+        let tray = tray_ready.then_some(tray::Tray);
+        let show_advanced = gui_preferences::show_advanced();
+        let page = gui_preferences::read_geometry()
+            .and_then(|geometry| geometry.page)
+            .filter(|page| show_advanced || !page.requires_advanced())
+            .unwrap_or(Page::Status);
         let mut app = Self {
             client,
             mode,
             snapshot: None,
             snapshot_current: false,
             draft: SettingsDraft::new(Settings::default()),
-            page: Page::Status,
+            page,
             language: Language::Chinese,
             appearance: Appearance::System,
             account: AccountDraft::default(),
@@ -886,7 +932,7 @@ impl App {
             confirmation: None,
             network_return: Page::Status,
             settings_tab: SettingsTab::General,
-            show_advanced: gui_preferences::show_advanced(),
+            show_advanced,
             health_preview_offset: 0,
             health_editor: None,
             enabling_automatic: false,
@@ -910,10 +956,11 @@ impl App {
             settings_epoch: 0,
             saved_epoch: 0,
             request_epoch: 0,
-            startup_visibility: startup.visibility,
             window: None,
-            #[cfg(windows)]
-            window_hidden: false,
+            window_ready: false,
+            desktop_exit: DesktopExit::Visible,
+            tray_probe_pending: false,
+            startup_automatic: startup.enable_automatic,
             tray,
             notification_gate: notifications::Gate::default(),
             pending_notification: None,
@@ -926,7 +973,7 @@ impl App {
             trust_offset: 0,
         };
         let mut tasks = vec![Self::connect(app.client.clone()), Self::observe_service()];
-        if !preview_only() {
+        if !preview_only() && !tray_ready {
             tasks.push(Task::perform(
                 Client::retire_legacy_personal_autostart(),
                 Message::StartupMigration,
@@ -935,9 +982,7 @@ impl App {
         if cfg!(windows) && !preview_only() {
             tasks.push(Self::observe_ipv6_stack_reset());
         }
-        if app.tray.is_none() || startup.visibility == StartupVisibility::Show {
-            tasks.push(app.open_window());
-        }
+        tasks.push(app.open_window());
         (app, Task::batch(tasks))
     }
 
@@ -973,9 +1018,6 @@ impl App {
     }
     fn set_language(&mut self, language: Language) {
         self.language = language;
-        if let Some(tray) = &mut self.tray {
-            tray.set_language(language == Language::English);
-        }
     }
     fn login_message(snapshot: &Snapshot) -> Message {
         if snapshot.network_trusted {
@@ -1189,11 +1231,6 @@ impl App {
             } else {
                 Subscription::none()
             },
-            if self.tray.is_some() {
-                iced::time::every(Duration::from_millis(250)).map(|_| Message::TrayTick)
-            } else {
-                Subscription::none()
-            },
             window::close_requests().map(Message::WindowCloseRequested),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
@@ -1232,21 +1269,18 @@ impl App {
         if let Some(id) = self.window {
             return Self::focus_window(id);
         }
-        let (id, task) = window::open(window::Settings {
+        let mut settings = window::Settings {
             size: iced::Size::new(1120.0, 780.0),
             min_size: Some(iced::Size::new(840.0, 600.0)),
             exit_on_close_request: false,
             ..window::Settings::default()
-        });
+        };
+        if let Some(geometry) = gui_preferences::read_geometry() {
+            geometry.apply(&mut settings);
+        }
+        let (id, task) = window::open(settings);
         self.window = Some(id);
         task.map(Message::WindowOpened)
-    }
-    fn restore_window(&mut self) -> Task<Message> {
-        #[cfg(windows)]
-        {
-            self.window_hidden = false;
-        }
-        self.open_window()
     }
     #[cfg(windows)]
     fn focus_window(id: window::Id) -> Task<Message> {
@@ -1262,23 +1296,91 @@ impl App {
     fn focus_window(id: window::Id) -> Task<Message> {
         window::minimize(id, false).chain(window::gain_focus(id))
     }
-    fn hide_window(&mut self, id: window::Id) -> Task<Message> {
+    fn request_exit(&mut self) -> (bool, Task<Message>) {
+        if self.desktop_exit != DesktopExit::Visible {
+            return (false, Task::none());
+        }
+        self.desktop_exit = DesktopExit::Capturing;
         self.password_revealed_until = None;
-        #[cfg(windows)]
-        {
-            self.window_hidden = true;
-            window::set_mode(id, window::Mode::Hidden)
+        let page = self.page;
+        let task = if let Some(id) = self.window.filter(|_| self.window_ready) {
+            window::position(id).then(move |position| {
+                window::size(id).then(move |size| {
+                    window::is_maximized(id).map(move |maximized| {
+                        Message::SaveWindowGeometry(gui_preferences::Geometry::new(
+                            position, size, maximized, page,
+                        ))
+                    })
+                })
+            })
+        } else {
+            self.close_window_for_exit()
+        };
+        (true, task)
+    }
+
+    fn close_window_for_exit(&mut self) -> Task<Message> {
+        self.desktop_exit = DesktopExit::Waiting;
+        self.window_ready = false;
+        let close = self.window.take().map_or_else(Task::none, window::close);
+        Task::batch([close, self.advance_exit()])
+    }
+
+    fn advance_exit(&mut self) -> Task<Message> {
+        if self.desktop_exit != DesktopExit::Waiting || self.busy {
+            return Task::none();
         }
-        #[cfg(not(windows))]
-        {
-            self.window = None;
-            self.account = AccountDraft::default();
-            self.account_editing = false;
-            self.quick_login = None;
-            self.confirmation = None;
-            self.settings_actions.close_dialog();
-            window::close(id)
+        if self.draft.dirty {
+            if self.snapshot_current {
+                let save = self.save_settings();
+                if self.pending_settings.is_some() {
+                    return save;
+                }
+            } else {
+                self.show_notice(
+                    true,
+                    self.t(
+                        "设置尚未保存，请等待后台恢复连接",
+                        "Settings are unsaved. Wait for the backend to reconnect.",
+                    )
+                    .into(),
+                );
+            }
+            return self.cancel_exit();
         }
+        self.desktop_exit = DesktopExit::Exiting;
+        Self::exit_after_ack()
+    }
+
+    fn cancel_exit(&mut self) -> Task<Message> {
+        self.desktop_exit = DesktopExit::Visible;
+        self.open_window()
+    }
+
+    fn exit_after_ack() -> Task<Message> {
+        // Give an activation request time to consume its acceptance reply.
+        Task::perform(
+            async { tokio::time::sleep(Duration::from_millis(40)).await },
+            |_| Message::ExitReady,
+        )
+    }
+
+    fn observe_tray(&mut self) -> Task<Message> {
+        if self.tray_probe_pending || self.desktop_exit != DesktopExit::Visible {
+            return Task::none();
+        }
+        self.tray_probe_pending = true;
+        Task::perform(
+            async {
+                tokio::task::spawn_blocking(|| {
+                    bitnet_desktop::request(Role::Tray, Intent::Probe, preview_only())
+                        .unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false)
+            },
+            Message::TrayObserved,
+        )
     }
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
         let target = confirmation_target(&snapshot);
@@ -1308,11 +1410,13 @@ impl App {
                 && self.skipped_network.as_ref() != Some(&fingerprint))
             .then_some(NetworkPrompt { fingerprint, label })
         });
-        if let Some(kind) = self
-            .notification_gate
-            .observe(&snapshot, bitnet_core::now_secs())
-        {
-            self.pending_notification = Some(kind);
+        if self.tray.is_none() {
+            if let Some(kind) = self
+                .notification_gate
+                .observe(&snapshot, bitnet_core::now_secs())
+            {
+                self.pending_notification = Some(kind);
+            }
         }
         if !self.draft.dirty {
             self.draft = SettingsDraft::new(snapshot.settings.clone());
@@ -1326,10 +1430,6 @@ impl App {
                 "dark" => Appearance::Dark,
                 _ => Appearance::System,
             };
-        }
-        let english = self.english();
-        if let Some(tray) = &mut self.tray {
-            tray.update(&snapshot, english);
         }
         self.snapshot_current = true;
         self.connection_error = None;
@@ -1413,9 +1513,7 @@ impl App {
         }
         self.polling = true;
         let epoch = self.request_epoch;
-        let visible = self.window.is_some();
-        #[cfg(windows)]
-        let visible = visible && !self.window_hidden;
+        let visible = self.window_ready && self.desktop_exit == DesktopExit::Visible;
         let observe_ipv6 = self.page == Page::Status && visible && self.supports_ipv6_observation();
         Task::perform(
             {
@@ -1656,53 +1754,92 @@ impl App {
     }
 
     fn update(&mut self, message: Message) -> Task<Message> {
+        let failed = matches!(
+            &message,
+            Message::Completed(Err(_))
+                | Message::MaintenanceCompleted(Err(_), _)
+                | Message::GuidedRepairCompleted(Err(_))
+        );
+        let task = self.update_inner(message);
+        if failed
+            && matches!(
+                self.desktop_exit,
+                DesktopExit::Capturing | DesktopExit::Waiting
+            )
+        {
+            return Task::batch([task, self.cancel_exit()]);
+        }
+        Task::batch([task, self.advance_exit()])
+    }
+
+    fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
-            #[cfg(windows)]
-            Message::ShowExisting(ack) => {
-                let restore = self.restore_window();
-                let _ = ack.try_send(());
-                restore
+            Message::DesktopActivation(request) => {
+                let intent = request.intent;
+                let (accepted, task) = match intent {
+                    Intent::Probe => (true, Task::none()),
+                    Intent::Show if self.desktop_exit != DesktopExit::Exiting => {
+                        // A manual launch may arrive during an autosave.
+                        (true, self.cancel_exit())
+                    }
+                    Intent::EnableAutomatic if self.desktop_exit != DesktopExit::Exiting => {
+                        self.desktop_exit = DesktopExit::Visible;
+                        if self.snapshot_current && !self.busy {
+                            let activate = self.update(Message::AutomaticChanged(true));
+                            (true, Task::batch([self.open_window(), activate]))
+                        } else {
+                            self.startup_automatic = true;
+                            (true, self.open_window())
+                        }
+                    }
+                    Intent::Toggle
+                        if matches!(
+                            self.desktop_exit,
+                            DesktopExit::Capturing | DesktopExit::Waiting
+                        ) =>
+                    {
+                        (true, self.cancel_exit())
+                    }
+                    Intent::Toggle if self.desktop_exit == DesktopExit::Visible => {
+                        let task = self.window.filter(|_| self.window_ready).map_or_else(
+                            Task::none,
+                            |id| {
+                                window::is_minimized(id).map(move |minimized| {
+                                    Message::TrayToggleWindow(id, minimized.unwrap_or(false))
+                                })
+                            },
+                        );
+                        (true, task)
+                    }
+                    Intent::Quit => self.request_exit(),
+                    _ => (false, Task::none()),
+                };
+                request.reply(accepted);
+                task
             }
-            Message::TrayTick => {
-                if self
-                    .tray
-                    .as_ref()
-                    .is_some_and(|tray| !tray.is_starting() && !tray.is_available())
-                {
-                    self.tray = None;
-                    return self.restore_window();
-                }
-                if let Some(action) = self.tray.as_ref().and_then(tray::Tray::poll) {
-                    return match action {
-                        tray::Action::Open => self.restore_window(),
-                        #[cfg(windows)]
-                        tray::Action::Toggle => match self.window {
-                            Some(_) if self.window_hidden => self.restore_window(),
-                            Some(id) => window::is_minimized(id).map(move |minimized| {
-                                Message::TrayToggleWindow(id, minimized.unwrap_or(false))
-                            }),
-                            None => self.restore_window(),
-                        },
-                        tray::Action::Check => self.execute(Command::Check),
-                        tray::Action::Pause => self.execute(Command::Pause),
-                        tray::Action::Resume => self.update(Message::Run(Command::Resume)),
-                        tray::Action::Exit => iced::exit(),
-                    };
-                }
-                Task::none()
-            }
-            #[cfg(windows)]
             Message::TrayToggleWindow(id, minimized) => {
-                if self.window != Some(id) {
+                if self.window != Some(id) || self.desktop_exit != DesktopExit::Visible {
                     return Task::none();
                 }
                 if minimized {
-                    self.restore_window()
+                    Self::focus_window(id)
                 } else {
-                    self.hide_window(id)
+                    self.request_exit().1
                 }
             }
+            Message::TrayObserved(available) => {
+                self.tray_probe_pending = false;
+                self.tray = available.then_some(tray::Tray);
+                if available {
+                    self.pending_notification = None;
+                }
+                Task::none()
+            }
             Message::Tick => {
+                if self.desktop_exit != DesktopExit::Visible {
+                    return Task::none();
+                }
+                let tray = self.observe_tray();
                 if self
                     .notice_until
                     .is_some_and(|until| until <= Instant::now())
@@ -1742,6 +1879,7 @@ impl App {
                 };
                 Task::batch([
                     settings,
+                    tray,
                     status,
                     service,
                     notification,
@@ -1780,24 +1918,18 @@ impl App {
                         self.connection_error = Some(error);
                     }
                 }
-                let tray_available = self
-                    .tray
-                    .as_ref()
-                    .is_some_and(|tray| tray.is_starting() || tray.is_available());
-                let hidden = self
-                    .startup_visibility
-                    .hidden(tray_available, &self.draft.settings);
-                let window = if self.window.is_none() && !hidden {
-                    self.open_window()
-                } else {
-                    Task::none()
-                };
-                let ipv6 = if self.window.is_some() && !hidden && self.page == Page::Status {
+                let ipv6 = if self.window.is_some() && self.page == Page::Status {
                     self.refresh_view_ipv6()
                 } else {
                     Task::none()
                 };
-                Task::batch([window, ipv6])
+                let automatic = if self.snapshot_current && self.startup_automatic {
+                    self.startup_automatic = false;
+                    self.update(Message::AutomaticChanged(true))
+                } else {
+                    Task::none()
+                };
+                Task::batch([ipv6, automatic])
             }
             Message::Refreshed(epoch, result) => {
                 self.polling = false;
@@ -2063,6 +2195,12 @@ impl App {
             Message::ModeChanged(mode) => {
                 if self.busy || self.connecting {
                     return Task::none();
+                }
+                if !preview_only() {
+                    if let Err(error) = bitnet_desktop::save_scope(mode.into()) {
+                        self.error(error);
+                        return Task::none();
+                    }
                 }
                 if self.mode_switch_has_pending_changes() {
                     self.show_notice(
@@ -3045,21 +3183,15 @@ impl App {
                 Task::none()
             }
             Message::WindowOpened(id) => {
-                if self.window != Some(id) {
+                if self.window != Some(id) || self.desktop_exit != DesktopExit::Visible {
                     return window::close(id);
                 }
-                #[cfg(windows)]
-                if !self.window_hidden {
-                    return Self::focus_window(id);
-                }
-                Task::none()
+                self.window_ready = true;
+                Self::focus_window(id)
             }
             Message::HideWindow => {
-                if let Some(id) = self
-                    .window
-                    .filter(|_| self.tray.as_ref().is_some_and(tray::Tray::is_available))
-                {
-                    self.hide_window(id)
+                if self.tray.is_some() {
+                    self.request_exit().1
                 } else {
                     Task::none()
                 }
@@ -3068,12 +3200,16 @@ impl App {
                 if self.window != Some(id) {
                     return Task::none();
                 }
-                if self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-                    self.hide_window(id)
-                } else {
-                    iced::exit()
-                }
+                self.request_exit().1
             }
+            Message::SaveWindowGeometry(geometry) => {
+                if self.desktop_exit != DesktopExit::Capturing {
+                    return Task::none();
+                }
+                let _ = gui_preferences::save_geometry(geometry);
+                self.close_window_for_exit()
+            }
+            Message::ExitReady => iced::exit(),
         }
     }
 
@@ -3196,7 +3332,7 @@ fn format_duration(seconds: u64) -> String {
 mod tests {
     use super::*;
     // Construct state without App::new: no windows, tray, tasks, IPC or engine.
-    fn fixture() -> App {
+    pub(super) fn fixture() -> App {
         App {
             client: Client::new(Scope::User),
             mode: Mode::User,
@@ -3246,10 +3382,11 @@ mod tests {
             settings_epoch: 0,
             saved_epoch: 0,
             request_epoch: 0,
-            startup_visibility: StartupVisibility::Show,
             window: None,
-            #[cfg(windows)]
-            window_hidden: false,
+            window_ready: false,
+            desktop_exit: DesktopExit::Visible,
+            tray_probe_pending: false,
+            startup_automatic: false,
             tray: None,
             notification_gate: notifications::Gate::default(),
             pending_notification: None,
@@ -3266,43 +3403,25 @@ mod tests {
     fn startup_intent_keeps_manual_and_automatic_visibility_separate() {
         let parse =
             |args: &[&str]| Startup::from_args(args.iter().copied().map(std::ffi::OsString::from));
-        let enabled = Settings {
-            start_hidden: true,
-            gui_autostart: true,
-            ..Settings::default()
-        };
-        let disabled = Settings {
-            start_hidden: true,
-            ..Settings::default()
-        };
-        assert!(!parse(&[]).visibility.hidden(true, &enabled));
-        assert!(parse(&["--silent"]).visibility.hidden(true, &disabled));
-        assert!(parse(&["--autostart"]).visibility.hidden(true, &enabled));
-        assert!(!parse(&["--autostart"]).visibility.hidden(true, &disabled));
-        assert!(!parse(&["--autostart"])
-            .visibility
-            .hidden(true, &Settings::default()));
+        assert!(!parse(&[]).visibility.hidden(true, true));
+        assert!(parse(&["--silent"]).visibility.hidden(true, false));
+        assert!(parse(&["--autostart"]).visibility.hidden(true, true));
+        assert!(!parse(&["--autostart"]).visibility.hidden(true, false));
+        assert!(!parse(&["--autostart"]).visibility.hidden(true, false));
         assert!(!parse(&["--autostart", "--silent", "--show"])
             .visibility
-            .hidden(true, &enabled));
-        assert!(!parse(&["--hidden"]).visibility.hidden(false, &enabled));
+            .hidden(true, true));
+        assert!(!parse(&["--hidden"]).visibility.hidden(false, true));
     }
-    #[cfg(windows)]
     #[test]
-    fn closing_to_tray_preserves_page_dialog_and_window_identity() {
+    fn closing_the_gui_marks_exit_and_disables_password_reveal() {
         let mut app = fixture();
-        let id = window::Id::unique();
-        app.window = Some(id);
-        app.page = Page::Networks;
-        app.confirmation = Some(Confirmation::Logout);
-        let _ = app.hide_window(id);
-        assert!(app.window_hidden);
-        assert_eq!(app.window, Some(id));
-        let _ = app.restore_window();
-        assert!(!app.window_hidden);
-        assert_eq!(app.window, Some(id));
-        assert_eq!(app.page, Page::Networks);
-        assert!(matches!(app.confirmation, Some(Confirmation::Logout)));
+        app.window = Some(window::Id::unique());
+        app.password_revealed_until = Some(Instant::now());
+        assert!(app.request_exit().0);
+        assert_eq!(app.desktop_exit, DesktopExit::Exiting);
+        assert!(app.password_revealed_until.is_none());
+        assert!(!app.request_exit().0);
     }
     #[test]
     fn message_debug_never_exposes_password() {

@@ -42,14 +42,14 @@ $publicLines=@(Get-Content -LiteralPath $PublicKey | Where-Object {$_ -and -not 
 if($publicLines.Count -ne 1) {throw 'Expected a Minisign public-key file'}
 $env:BITNET_RELEASE_PUBLIC_KEY=$publicLines[0]
 $triple=@{x86='i686-pc-windows-msvc';x64='x86_64-pc-windows-msvc';arm64='aarch64-pc-windows-msvc'}[$Arch]
-$clientPrograms=@('bitengine','bitctl','bitmaint','bitnet-gui','bitnet-tui','bitnet-web')
+$clientPrograms=@('bitengine','bitctl','bitmaint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')
 $sourceRecord=Join-Path $root ".local\source-before-$Arch.json"
 $fingerprint=(& python "$PSScriptRoot\fingerprint-source.py" --write $sourceRecord) | ConvertFrom-Json
 if($LASTEXITCODE) {throw 'Cannot fingerprint application source'}
 if(-not $SkipBuild) {
     Push-Location $root
     try {
-        & cargo build --locked --release --target $triple -p bitnet-runtime -p bitnet-cli -p bitnet-gui -p bitnet-tui -p bitnet-web --bins
+        & cargo build --locked --release --target $triple -p bitnet-runtime -p bitnet-cli -p bitnet-gui -p bitnet-desktop -p bitnet-tui -p bitnet-web --bins
         if($LASTEXITCODE) {throw 'Release binary build failed'}
     } finally {Pop-Location}
     & python "$PSScriptRoot\fingerprint-source.py" --check $sourceRecord --write "$root\target\$triple\release\bitnet-build-source.json" | Out-Null
@@ -75,7 +75,7 @@ function WixBuild([string]$Source,[string]$Output,[string[]]$Definitions) {
     if($LASTEXITCODE) {throw "MSI build failed: $Source"}
 }
 $service=Join-Path $out "BitNet-$Version-windows-$Arch-Service.msi"
-$client=Join-Path $out 'Client.msi'
+$client=Join-Path $out "BitNet-$Version-windows-$Arch-Client.msi"
 $hash=[Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes('BITNET'))
 $parts=0..4 | ForEach-Object {[BitConverter]::ToUInt32($hash,$_ * 4)}
 $sid='S-1-5-80-'+($parts -join '-')

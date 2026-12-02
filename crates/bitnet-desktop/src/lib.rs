@@ -1,0 +1,103 @@
+//! User-session desktop activation. The authentication engine has its own IPC.
+
+mod activation;
+pub mod notifications;
+#[cfg(windows)]
+pub mod restart;
+pub mod tray;
+
+pub use activation::{acquire, request, show_startup_error, Incoming, Intent, Launch, Role};
+
+use std::{
+    io,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+pub fn preview_only() -> bool {
+    std::env::var("BITNET_SIMULATE_ONLY").as_deref() == Ok("1")
+}
+
+pub fn preferred_scope() -> Option<bitnet_core::Scope> {
+    use bitnet_core::Scope;
+    let paths = bitnet_platform::paths(Scope::User).ok()?;
+    let data = bitnet_platform::read_private_file(&paths.data_dir.join("desktop/scope")).ok()??;
+    match data.as_slice() {
+        b"user" => Some(Scope::User),
+        b"system" => Some(Scope::System),
+        _ => None,
+    }
+}
+
+pub fn save_scope(scope: bitnet_core::Scope) -> Result<(), bitnet_core::AppError> {
+    use bitnet_core::Scope;
+    let paths = bitnet_platform::paths(Scope::User)?;
+    let directory = paths.data_dir.join("desktop");
+    bitnet_platform::prepare_private_directory(&directory)?;
+    bitnet_platform::write_private_file(
+        &directory.join("scope"),
+        match scope {
+            Scope::User => b"user",
+            Scope::System => b"system",
+        },
+    )
+}
+
+pub fn launch_sibling(name: &str, arguments: &[&str]) -> io::Result<Child> {
+    let name = if cfg!(windows) {
+        format!("{name}.exe")
+    } else {
+        name.to_owned()
+    };
+    let path = std::env::current_exe()?.with_file_name(name);
+    let mut command = Command::new(path);
+    command
+        .args(arguments)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    command.spawn()
+}
+
+/// Probe the current graphical session, starting a helper when none owns it.
+/// Never treat a bound endpoint as an available tray icon.
+pub fn ensure_tray() -> bool {
+    let preview = preview_only();
+    match request(Role::Tray, Intent::Probe, preview) {
+        Ok(ready) => return ready,
+        Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return false,
+        Err(_) => {}
+    }
+    let Ok(mut child) = launch_sibling("bitnet-tray", &[]) else {
+        return false;
+    };
+    let start = Instant::now();
+    let ready = loop {
+        match request(Role::Tray, Intent::Probe, preview) {
+            Ok(true) => break true,
+            Ok(false) if start.elapsed() >= Duration::from_secs(2) => break false,
+            Err(_) if start.elapsed() >= Duration::from_secs(2) => break false,
+            _ => {}
+        }
+        if child.try_wait().ok().flatten().is_some() {
+            break request(Role::Tray, Intent::Probe, preview).unwrap_or(false);
+        }
+        thread::sleep(Duration::from_millis(40));
+    };
+    // On Unix the GUI can stay open after the tray exits. Reap the child then.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    ready
+}

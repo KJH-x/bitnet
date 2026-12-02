@@ -1,6 +1,9 @@
 mod networks;
 mod settings;
 
+#[cfg(test)]
+mod tests;
+
 use super::*;
 use bitnet_core::{
     education_network_ipv6, EducationNetworkV6, Health, Ipv6AddressInfo, Ipv6AddressPresentation,
@@ -1361,7 +1364,7 @@ impl App {
         .spacing(d.space.sm)
         .align_y(alignment::Vertical::Center);
         let mut ipv6 = column![ipv6_row].spacing(d.space.xs);
-        for info in local.addresses.iter().skip(1) {
+        for info in local.addresses.iter().take(4).skip(1) {
             ipv6 = ipv6.push(
                 row![
                     Space::new().width(Length::Fixed(label_width)),
@@ -1371,17 +1374,6 @@ impl App {
                 .spacing(d.space.sm),
             );
         }
-        let visible_rows = 4;
-        let ipv6: Element<'_, Message> = if local.addresses.len() > visible_rows {
-            let row_height = (d.typography.meta * d.typography.line_height).ceil() + 2.0;
-            let height = row_height * visible_rows as f32 + d.space.xs * (visible_rows - 1) as f32;
-            iced::widget::scrollable(ipv6)
-                .height(Length::Shrink.max(height))
-                .into()
-        } else {
-            ipv6.into()
-        };
-
         if system_auth {
             summary = summary.push(
                 text(self.t(

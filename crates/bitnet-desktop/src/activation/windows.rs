@@ -1,4 +1,4 @@
-//! Local Windows GUI activation. The pipe exposes no engine or settings commands.
+//! Same-user, same-session endpoint for each desktop role.
 use std::{
     io,
     os::windows::{
@@ -6,10 +6,9 @@ use std::{
         io::{AsRawHandle, FromRawHandle, OwnedHandle},
     },
     ptr, thread,
-    time::Duration,
 };
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncReadExt, AsyncWriteExt},
     net::windows::named_pipe::{ClientOptions, NamedPipeServer, ServerOptions},
     sync::{mpsc, oneshot},
     time::{sleep, timeout},
@@ -40,21 +39,14 @@ use windows_sys::Win32::{
     UI::WindowsAndMessaging::{AllowSetForegroundWindow, MessageBoxW, MB_ICONWARNING, MB_OK},
 };
 
-pub(crate) type Show = mpsc::Sender<()>;
-const DEADLINE: Duration = Duration::from_millis(1500);
-const RETRY: Duration = Duration::from_millis(25);
-const MAX_LINE: usize = 64;
-const MAX_PENDING: usize = 16;
-const SHOW: &[u8] = b"SHOW\n";
-const PING: &[u8] = b"PING\n";
-const PONG: &[u8] = b"PONG\n";
+use super::{
+    decode_reply, read_line, runtime, Incoming, Intent, Launch, Role, DEADLINE, MAX_LINE,
+    MAX_PENDING,
+};
 
-pub(crate) enum Launch {
-    Primary(Primary, mpsc::Receiver<Show>),
-    Existing,
-}
+const RETRY: std::time::Duration = std::time::Duration::from_millis(25);
 
-pub(crate) struct Primary {
+pub struct Primary {
     stop: Option<oneshot::Sender<()>>,
     worker: Option<thread::JoinHandle<()>>,
     _mutex: MutexOwner,
@@ -88,7 +80,7 @@ struct Names {
 }
 
 impl Names {
-    fn current(preview: bool) -> io::Result<Self> {
+    fn current(role: Role, preview: bool) -> io::Result<Self> {
         use sha2::{Digest, Sha256};
 
         let sid = current_sid()?;
@@ -105,9 +97,10 @@ impl Names {
         if preview {
             tag.push_str("-preview");
         }
+        let name = role.name();
         Ok(Self {
-            mutex: wide(&format!("Local\\BitNetGui-v1-{sid}{tag}")),
-            pipe: format!(r"\\.\pipe\BitNetGui-v1-{session}-{sid}{tag}"),
+            mutex: wide(&format!("Local\\{name}-v1-{sid}{tag}")),
+            pipe: format!(r"\\.\pipe\{name}-v1-{session}-{sid}{tag}"),
             sid,
             session,
         })
@@ -133,8 +126,8 @@ impl Names {
     }
 }
 
-pub(crate) fn acquire(show_existing: bool, preview: bool) -> io::Result<Launch> {
-    let names = Names::current(preview)?;
+pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<Launch> {
+    let names = Names::current(role, preview)?;
     let security = Descriptor::for_user(&names.sid)?;
     let raw = unsafe {
         CreateMutexExW(
@@ -149,23 +142,26 @@ pub(crate) fn acquire(show_existing: bool, preview: bool) -> io::Result<Launch> 
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => start_server(names, MutexOwner(handle)),
+        WAIT_OBJECT_0 | WAIT_ABANDONED => start_server(names, MutexOwner(handle), role),
         WAIT_TIMEOUT => {
-            runtime()?
-                .block_on(async { timeout(DEADLINE, notify(&names, show_existing)).await? })?;
-            Ok(Launch::Existing)
+            let accepted = runtime()?
+                .block_on(async { timeout(DEADLINE, notify(&names, intent, true)).await? })?;
+            if accepted {
+                Ok(Launch::Existing)
+            } else {
+                Err(io::ErrorKind::WouldBlock.into())
+            }
         }
         _ => Err(io::Error::last_os_error()),
     }
 }
 
-fn runtime() -> io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+pub(super) fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
+    let names = Names::current(role, preview)?;
+    runtime()?.block_on(async { timeout(DEADLINE, notify(&names, intent, false)).await? })
 }
 
-fn start_server(names: Names, mutex: MutexOwner) -> io::Result<Launch> {
+fn start_server(names: Names, mutex: MutexOwner, role: Role) -> io::Result<Launch> {
     let (ready, readiness) = std::sync::mpsc::sync_channel(1);
     let (stop, quit) = oneshot::channel();
     let (show, inbox) = mpsc::channel(MAX_PENDING);
@@ -190,7 +186,7 @@ fn start_server(names: Names, mutex: MutexOwner) -> io::Result<Launch> {
                 if ready.send(Ok(())).is_ok() {
                     tokio::select! {
                         _ = quit => {}
-                        _ = serve(pipe, &show, &names) => {}
+                        _ = serve(pipe, &show, &names, role) => {}
                     }
                 }
             });
@@ -215,8 +211,9 @@ fn start_server(names: Names, mutex: MutexOwner) -> io::Result<Launch> {
 
 async fn serve(
     mut listener: NamedPipeServer,
-    show: &mpsc::Sender<Show>,
+    show: &mpsc::Sender<Incoming>,
     names: &Names,
+    role: Role,
 ) -> io::Result<()> {
     let mut requests = tokio::task::JoinSet::new();
     loop {
@@ -228,17 +225,18 @@ async fn serve(
                 let show = show.clone();
                 let session = names.session;
                 requests.spawn(async move {
-                    let _ = timeout(DEADLINE, answer(&mut connected, &show, session)).await;
+                    let _ = timeout(DEADLINE, answer_pipe(&mut connected, &show, session, role)).await;
                 });
             }
         }
     }
 }
 
-async fn answer(
+async fn answer_pipe(
     pipe: &mut NamedPipeServer,
-    show: &mpsc::Sender<Show>,
+    inbox: &mpsc::Sender<Incoming>,
     session: u32,
+    role: Role,
 ) -> io::Result<()> {
     let mut peer_session = 0;
     if unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut peer_session) } == 0
@@ -246,37 +244,22 @@ async fn answer(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let response = match read_line(pipe).await?.as_slice() {
-        PING => PONG.to_vec(),
-        SHOW => {
-            let (ack, mut acknowledgement) = mpsc::channel(1);
-            show.send(ack)
-                .await
-                .map_err(|_| io::ErrorKind::BrokenPipe)?;
-            acknowledgement
-                .recv()
-                .await
-                .ok_or(io::ErrorKind::BrokenPipe)?;
-            ack_line(std::process::id()).into_bytes()
-        }
-        _ => return Err(io::ErrorKind::InvalidData.into()),
-    };
-    pipe.write_all(&response).await?;
-    // Keep the endpoint open until the requesting process consumes the ACK.
-    // The outer deadline also covers clients that never close their end.
+    super::answer(pipe, role, inbox).await?;
+    // Let the peer consume the queued response before dropping the pipe.
     let _ = pipe.read_u8().await;
     Ok(())
 }
 
-async fn notify(names: &Names, show: bool) -> io::Result<()> {
+async fn notify(names: &Names, intent: Intent, retry: bool) -> io::Result<bool> {
     let mut pipe = loop {
         match ClientOptions::new().open(&names.pipe) {
             Ok(pipe) => break pipe,
             Err(error)
-                if matches!(
-                    error.raw_os_error().map(|code| code as u32),
-                    Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
-                ) =>
+                if retry
+                    && matches!(
+                        error.raw_os_error().map(|code| code as u32),
+                        Some(ERROR_FILE_NOT_FOUND | ERROR_PIPE_BUSY)
+                    ) =>
             {
                 sleep(RETRY).await;
             }
@@ -292,39 +275,12 @@ async fn notify(names: &Names, show: bool) -> io::Result<()> {
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    if show {
-        // A launcher with foreground permission can give it to the original
-        // process. Windows may decline; the original then flashes its taskbar button.
+    if intent.foreground() {
+        // Best effort: the shell may restrict foreground activation.
         unsafe { AllowSetForegroundWindow(pid) };
     }
-    pipe.write_all(if show { SHOW } else { PING }).await?;
-    let reply = read_line(&mut pipe).await?;
-    let valid = if show {
-        reply == ack_line(pid).as_bytes()
-    } else {
-        reply == PONG
-    };
-    if valid {
-        Ok(())
-    } else {
-        Err(io::ErrorKind::InvalidData.into())
-    }
-}
-
-async fn read_line(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>> {
-    let mut bytes = Vec::with_capacity(MAX_LINE);
-    for _ in 0..MAX_LINE {
-        let byte = reader.read_u8().await?;
-        bytes.push(byte);
-        if byte == b'\n' {
-            return Ok(bytes);
-        }
-    }
-    Err(io::ErrorKind::InvalidData.into())
-}
-
-fn ack_line(pid: u32) -> String {
-    format!("ACK {pid}\n")
+    pipe.write_all(intent.as_line()).await?;
+    decode_reply(&read_line(&mut pipe).await?, intent, Some(pid))
 }
 
 struct Descriptor(PSECURITY_DESCRIPTOR);
@@ -412,7 +368,7 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub(crate) fn show_startup_error(error: &io::Error) {
+pub(super) fn show_startup_error(error: &io::Error) {
     let chinese = unsafe { GetUserDefaultUILanguage() } & 0x03ff == 4;
     let label = if error.kind() == io::ErrorKind::TimedOut {
         if chinese {

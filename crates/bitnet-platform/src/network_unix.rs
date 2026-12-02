@@ -449,7 +449,7 @@ mod tests {
     fn prefix_length_comes_only_from_a_contiguous_netmask() {
         let netmask = |bytes: [u8; 16]| {
             let mut address: libc::sockaddr_in6 = unsafe { std::mem::zeroed() };
-            address.sin6_family = libc::AF_INET6 as u16;
+            address.sin6_family = libc::AF_INET6 as libc::sa_family_t;
             address.sin6_addr.s6_addr = bytes;
             address
         };
