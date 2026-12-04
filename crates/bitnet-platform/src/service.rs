@@ -92,49 +92,133 @@ fn unix_status() -> ServiceStatus {
                 "--no-pager",
             ],
         );
-        match result {
-            Ok((true, s)) => ServiceStatus {
-                installed: !s.lines().any(|l| l == "LoadState=not-found"),
-                running: s.lines().any(|l| l == "ActiveState=active"),
-                enabled: s.lines().any(|l| {
-                    matches!(l, "UnitFileState=enabled" | "UnitFileState=enabled-runtime")
-                }),
-                detail: None,
-            },
-            _ => ServiceStatus {
-                installed: std::path::Path::new("/etc/systemd/system/bitnet.service").exists()
-                    || std::path::Path::new("/usr/lib/systemd/system/bitnet.service").exists()
-                    || std::path::Path::new("/lib/systemd/system/bitnet.service").exists(),
-                running: false,
-                enabled: false,
-                detail: Some("System service state could not be queried".into()),
-            },
-        }
+        let unit = result
+            .ok()
+            .and_then(|(code, output)| linux_service_status(code, &output));
+        unit.unwrap_or_else(|| ServiceStatus {
+            installed: std::path::Path::new("/etc/systemd/system/bitnet.service").exists()
+                || std::path::Path::new("/usr/lib/systemd/system/bitnet.service").exists()
+                || std::path::Path::new("/lib/systemd/system/bitnet.service").exists(),
+            running: false,
+            enabled: false,
+            detail: Some("System service state could not be queried".into()),
+        })
     }
     #[cfg(target_os = "macos")]
     {
-        match bounded_output(
+        let plist = std::path::Path::new("/Library/LaunchDaemons/top.nsapi.bitnet.plist");
+        let job = bounded_output(
             "/bin/launchctl",
             &["print", &format!("system/{}", crate::MACOS_SERVICE_LABEL)],
-        ) {
-            Ok((true, s)) => ServiceStatus {
-                installed: true,
-                running: s.lines().any(|l| l.trim() == "state = running"),
-                enabled: true,
-                detail: None,
-            },
-            _ => ServiceStatus {
-                installed: std::path::Path::new("/Library/LaunchDaemons/top.nsapi.bitnet.plist")
-                    .exists(),
-                running: false,
-                enabled: false,
-                detail: Some("launchd job is not running or could not be queried".into()),
-            },
-        }
+        );
+        let job = job.as_ref().ok().map(|(code, text)| (*code, text.as_str()));
+        let installed = plist.exists();
+        let startup = if installed || job.is_some_and(|(code, _)| code == Some(0)) {
+            bounded_output("/bin/launchctl", &["print-disabled", "system"])
+                .ok()
+                .and_then(|(code, output)| {
+                    if code == Some(0) {
+                        macos_startup_enabled(&output)
+                    } else {
+                        None
+                    }
+                })
+        } else {
+            None
+        };
+        macos_service_status(installed, job, startup)
     }
 }
+
+#[cfg(any(target_os = "linux", test))]
+fn linux_service_status(code: Option<i32>, output: &str) -> Option<ServiceStatus> {
+    let property = |name| output.lines().find_map(|line| line.strip_prefix(name));
+    let load = property("LoadState=")?;
+    if load == "not-found" {
+        let running = matches!(
+            property("ActiveState="),
+            Some("active" | "reloading" | "refreshing")
+        );
+        return Some(ServiceStatus {
+            installed: running,
+            running,
+            ..ServiceStatus::default()
+        });
+    }
+    if code != Some(0) || load.is_empty() {
+        return None;
+    }
+    let active = property("ActiveState=")?;
+    let unit_file = property("UnitFileState=")?;
+    Some(ServiceStatus {
+        installed: true,
+        running: matches!(active, "active" | "reloading" | "refreshing"),
+        // enabled-runtime is stored under /run and disappears at reboot.
+        enabled: unit_file == "enabled",
+        detail: matches!(active, "activating" | "deactivating")
+            .then(|| "System service is changing state".into()),
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_startup_enabled(output: &str) -> Option<bool> {
+    // A missing override leaves BitNet's installed LaunchDaemon enabled.
+    let (overrides, _) = output
+        .trim_start()
+        .strip_prefix("disabled services =")?
+        .trim_start()
+        .strip_prefix('{')?
+        .split_once('}')?;
+    for line in overrides.lines() {
+        if let Some((label, value)) = line.split_once("=>") {
+            if label.trim().trim_matches('"') == crate::MACOS_SERVICE_LABEL {
+                return match value.trim().trim_end_matches(';') {
+                    "false" | "enabled" => Some(true),
+                    "true" | "disabled" => Some(false),
+                    _ => None,
+                };
+            }
+        }
+    }
+    Some(true)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_service_status(
+    installed: bool,
+    job: Option<(Option<i32>, &str)>,
+    startup: Option<bool>,
+) -> ServiceStatus {
+    let (installed, running, detail) = match job {
+        Some((Some(0), output)) => {
+            let running = output.lines().any(|line| line.trim() == "state = running");
+            (
+                true,
+                running,
+                (!running).then(|| "The launchd job is loaded but not running".into()),
+            )
+        }
+        // launchctl reports an absent/unloaded service as ESRCH or 113.
+        Some((Some(3 | 113), _)) => (installed, false, None),
+        _ => (
+            installed,
+            false,
+            Some("Could not query the launchd job state".into()),
+        ),
+    };
+    ServiceStatus {
+        installed,
+        running,
+        enabled: installed && startup == Some(true),
+        detail: detail.or_else(|| {
+            (installed && startup.is_none())
+                .then(|| "Could not query the launchd startup setting".into())
+        }),
+    }
+}
+
 #[cfg(unix)]
-fn bounded_output(program: &str, args: &[&str]) -> Result<(bool, String), AppError> {
+fn bounded_output(program: &str, args: &[&str]) -> Result<(Option<i32>, String), AppError> {
     use std::{
         process::{Command, Stdio},
         time::{Duration, Instant},
@@ -182,10 +266,7 @@ fn bounded_output(program: &str, args: &[&str]) -> Result<(bool, String), AppErr
                     )
                 })?
                 .map_err(crate::io_error)?;
-            return Ok((
-                status.success(),
-                String::from_utf8_lossy(&bytes).into_owned(),
-            ));
+            return Ok((status.code(), String::from_utf8_lossy(&bytes).into_owned()));
         }
         if start.elapsed() > Duration::from_secs(3) {
             let _ = child.kill();
@@ -197,5 +278,70 @@ fn bounded_output(program: &str, args: &[&str]) -> Result<(bool, String), AppErr
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn systemd_status_uses_separate_load_active_and_persistent_enable_states() {
+        let state = |active, unit_file| {
+            linux_service_status(
+                Some(0),
+                &format!("LoadState=loaded\nActiveState={active}\nUnitFileState={unit_file}\n"),
+            )
+            .unwrap()
+        };
+        let running = state("active", "disabled");
+        assert!(running.installed && running.running && !running.enabled);
+        let stopped = state("inactive", "enabled");
+        assert!(stopped.installed && !stopped.running && stopped.enabled);
+        assert!(!state("active", "enabled-runtime").enabled);
+        assert!(
+            !linux_service_status(Some(1), "LoadState=not-found")
+                .unwrap()
+                .installed
+        );
+        assert!(linux_service_status(Some(0), "LoadState=loaded").is_none());
+    }
+
+    #[test]
+    fn launchd_bootout_preserves_installation_and_boot_preference() {
+        let stopped = macos_service_status(true, Some((Some(113), "")), Some(true));
+        assert!(stopped.installed && stopped.enabled && !stopped.running);
+        assert!(stopped.detail.is_none());
+
+        let running = macos_service_status(
+            true,
+            Some((Some(0), "system/top.nsapi.bitnet = {\n\tstate = running\n}")),
+            Some(false),
+        );
+        assert!(running.installed && running.running && !running.enabled);
+        assert!(running.detail.is_none());
+
+        let unknown = macos_service_status(true, Some((Some(1), "")), Some(true));
+        assert!(unknown.detail.is_some());
+    }
+
+    #[test]
+    fn launchd_startup_parser_accepts_both_override_formats() {
+        let setting =
+            |entry| macos_startup_enabled(&format!("disabled services = {{\n{entry}\n}}"));
+        assert_eq!(setting("\"top.nsapi.bitnet\" => true"), Some(false));
+        assert_eq!(setting("\"top.nsapi.bitnet\" => disabled"), Some(false));
+        assert_eq!(setting("\"top.nsapi.bitnet\" => enabled"), Some(true));
+        assert_eq!(setting("\"top.nsapi.bitnet\" => false"), Some(true));
+        assert_eq!(
+            setting("\"top.nsapi.bitnet.keychain\" => disabled"),
+            Some(true)
+        );
+        assert_eq!(setting("\"top.nsapi.bitnet\" => unknown"), None);
+        assert_eq!(
+            macos_startup_enabled("disabled services = {}\nlogin item associations = {}"),
+            Some(true)
+        );
+        assert_eq!(macos_startup_enabled("system = {}"), None);
     }
 }

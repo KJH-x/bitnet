@@ -72,7 +72,7 @@ fn main() -> iced::Result {
     let acquisition = loop {
         match bitnet_desktop::acquire(Role::Gui, intent, preview_only()) {
             Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock && Instant::now() < deadline =>
+                if bitnet_desktop::activation_retryable(&error) && Instant::now() < deadline =>
             {
                 std::thread::sleep(Duration::from_millis(40));
             }
@@ -548,7 +548,7 @@ enum Message {
     Tick,
     TrayObserved(bool),
     DesktopActivation(Incoming),
-    TrayToggleWindow(window::Id, bool),
+    TrayToggleWindow(window::Id, bool, Incoming),
     SaveWindowGeometry(gui_preferences::Geometry),
     ExitReady,
     NotificationSent(Result<(), String>),
@@ -1777,7 +1777,10 @@ impl App {
             Message::DesktopActivation(request) => {
                 let intent = request.intent;
                 let (accepted, task) = match intent {
-                    Intent::Probe => (true, Task::none()),
+                    Intent::Probe => (
+                        self.window_ready && self.desktop_exit == DesktopExit::Visible,
+                        Task::none(),
+                    ),
                     Intent::Show if self.desktop_exit != DesktopExit::Exiting => {
                         // A manual launch may arrive during an autosave.
                         (true, self.cancel_exit())
@@ -1800,16 +1803,19 @@ impl App {
                     {
                         (true, self.cancel_exit())
                     }
-                    Intent::Toggle if self.desktop_exit == DesktopExit::Visible => {
-                        let task = self.window.filter(|_| self.window_ready).map_or_else(
-                            Task::none,
-                            |id| {
-                                window::is_minimized(id).map(move |minimized| {
-                                    Message::TrayToggleWindow(id, minimized.unwrap_or(false))
-                                })
-                            },
-                        );
-                        (true, task)
+                    Intent::Toggle
+                        if self.window_ready && self.desktop_exit == DesktopExit::Visible =>
+                    {
+                        if let Some(id) = self.window {
+                            return window::is_minimized(id).map(move |minimized| {
+                                Message::TrayToggleWindow(
+                                    id,
+                                    minimized.unwrap_or(false),
+                                    request.clone(),
+                                )
+                            });
+                        }
+                        (false, Task::none())
                     }
                     Intent::Quit => self.request_exit(),
                     _ => (false, Task::none()),
@@ -1817,15 +1823,22 @@ impl App {
                 request.reply(accepted);
                 task
             }
-            Message::TrayToggleWindow(id, minimized) => {
-                if self.window != Some(id) || self.desktop_exit != DesktopExit::Visible {
-                    return Task::none();
-                }
-                if minimized {
-                    Self::focus_window(id)
-                } else {
-                    self.request_exit().1
-                }
+            Message::TrayToggleWindow(id, minimized, request) => {
+                // WM_CLOSE may run while Iced is querying the window. Acknowledge
+                // after deciding what the toggle does in the resulting state.
+                let (accepted, task) = match self.desktop_exit {
+                    DesktopExit::Capturing | DesktopExit::Waiting => (true, self.cancel_exit()),
+                    DesktopExit::Visible if self.window == Some(id) && self.window_ready => {
+                        if minimized {
+                            (true, Self::focus_window(id))
+                        } else {
+                            self.request_exit()
+                        }
+                    }
+                    _ => (false, Task::none()),
+                };
+                request.reply(accepted);
+                task
             }
             Message::TrayObserved(available) => {
                 self.tray_probe_pending = false;
@@ -3822,6 +3835,9 @@ mod tests {
 
         let _ = app.update(Message::Navigate(Page::Diagnostics));
         assert_eq!(app.page, Page::Diagnostics);
+        app.snapshot = None;
+        app.snapshot_current = false;
+        assert!(app.can_run_diagnostics());
     }
 
     #[test]

@@ -2137,10 +2137,9 @@ fn connection_ipv6(interface: Option<&NetworkInterface>) -> ConnectionIpv6 {
             addresses.push(Ipv6AddressInfo::unknown(address));
         }
     }
-    let preferred_global = addresses
+    let has_preferred_global = addresses
         .iter()
-        .filter(|info| info.state == Ipv6AddressState::Preferred)
-        .count();
+        .any(|info| info.state == Ipv6AddressState::Preferred);
     let mut static_ulas = interface.ipv6_details.iter().filter(|info| {
         info.address.is_unique_local()
             && !info.temporary
@@ -2153,7 +2152,7 @@ fn connection_ipv6(interface: Option<&NetworkInterface>) -> ConnectionIpv6 {
         && static_ulas.next().is_none();
     addresses.sort_by_key(|info| (info.state != Ipv6AddressState::Preferred, !info.temporary));
     ConnectionIpv6 {
-        status: if preferred_global == 1 || single_static_ula {
+        status: if has_preferred_global || single_static_ula {
             LocalIpv6Status::Normal
         } else {
             LocalIpv6Status::Pending
@@ -2647,8 +2646,17 @@ mod tests {
             .ipv6_details
             .push(address("2001:da8::2", Ipv6AddressState::Preferred, true));
         let info = connection_ipv6(Some(&adapter));
-        assert_eq!(info.status, LocalIpv6Status::Pending);
+        assert_eq!(info.status, LocalIpv6Status::Normal);
         assert_eq!(info.addresses[0].address.to_string(), "2001:da8::2");
+        for info in &mut adapter.ipv6_details {
+            if is_public_ipv6(info.address) {
+                info.state = Ipv6AddressState::Deprecated;
+            }
+        }
+        assert_eq!(
+            connection_ipv6(Some(&adapter)).status,
+            LocalIpv6Status::Pending
+        );
         adapter.ipv6_details.push(Ipv6AddressInfo {
             prefix_origin: Ipv6Origin::Manual,
             ..address("fd00::1", Ipv6AddressState::Preferred, false)

@@ -7,6 +7,7 @@ use crate::{
 };
 use bitnet_core::{Command, APP_VERSION};
 use bitnet_launcher::WebAction;
+use bitnet_runtime::update_policy::{self, DesktopUpdatePath};
 use iced::{
     advanced::text as paragraph,
     alignment,
@@ -555,6 +556,12 @@ impl App {
     fn update_settings(&self) -> Element<'_, Message> {
         let engine = self.snapshot.as_ref();
         let available = self.settings_actions.update_release.as_deref();
+        let update_path = update_policy::desktop_update_path();
+        let can_auto_install = update_policy::automatic_personal_update_available(
+            self.update_scope(),
+            self.observed_service()
+                .is_none_or(|service| service.installed),
+        );
         let mut details =
             column![pair(self.t("桌面客户端", "Desktop client"), APP_VERSION)].spacing(7);
         if self.show_advanced {
@@ -571,8 +578,9 @@ impl App {
                     checkbox(self.draft.settings.check_updates)
                         .label(self.t("允许检查新版本", "Allow update checks"))
                         .on_toggle(|value| Message::FlagChanged(SettingFlag::CheckUpdates, value)),
-                )
-                .push(
+                );
+            if can_auto_install {
+                details = details.push(
                     checkbox(self.draft.settings.auto_update)
                         .label(self.t(
                             "自动安装无需提权的个人版更新",
@@ -580,14 +588,45 @@ impl App {
                         ))
                         .on_toggle(|value| Message::FlagChanged(SettingFlag::AutoUpdate, value)),
                 );
+            }
+        }
+        let guidance = match update_path {
+            DesktopUpdatePath::SignedInstaller if can_auto_install => None,
+            DesktopUpdatePath::SignedInstaller => Some(self.t(
+                "安装已验证更新时需要系统授权。",
+                "Installing a verified update requires system authorization.",
+            )),
+            DesktopUpdatePath::Rpm => Some(self.t(
+                "使用软件包管理器更新已安装的 RPM。",
+                "Update the installed RPM with your package manager.",
+            )),
+            DesktopUpdatePath::AppImage => Some(self.t(
+                "下载新版 AppImage 后替换当前文件。",
+                "Download the new AppImage and replace the current file.",
+            )),
+            DesktopUpdatePath::Nix => Some(self.t(
+                "通过当前的 Nix 配置或 flake 更新。",
+                "Update through your current Nix configuration or flake.",
+            )),
+            DesktopUpdatePath::ReleaseDownloads => Some(self.t(
+                "从发行页下载对应平台的安装包或便携版。",
+                "Download the installer or portable build for your platform.",
+            )),
+        };
+        if let Some(guidance) = guidance {
+            details = details.push(text(guidance).size(12));
         }
         if let Some(version) = available {
             details = details.push(pair(self.t("可用版本", "Available version"), version));
         }
         let (label, action) = match available {
-            Some(_) => (
+            Some(_) if update_path == DesktopUpdatePath::SignedInstaller => (
                 self.t("安装更新", "Install update"),
                 Message::SettingsAction(Action::OpenInstaller),
+            ),
+            Some(_) => (
+                self.t("查看发行包", "View release downloads"),
+                Message::SettingsAction(Action::OpenReleaseDownloads),
             ),
             None => (
                 self.t("检查更新", "Check for updates"),

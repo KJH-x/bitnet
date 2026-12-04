@@ -1,6 +1,6 @@
 use super::*;
 use crate::io_error;
-use bitnet_core::Ipv6AddressInfo;
+use bitnet_core::{Ipv6AddressInfo, Ipv6Scope};
 use std::{
     collections::BTreeMap,
     ffi::CStr,
@@ -11,11 +11,20 @@ use std::{
         Arc,
     },
 };
+#[cfg(target_os = "linux")]
+#[path = "network_linux.rs"]
+mod linux;
 #[cfg(target_os = "macos")]
 #[path = "network_macos.rs"]
 mod macos;
 
 pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
+    #[cfg(target_os = "linux")]
+    let ipv6_evidence = linux::ipv6_addresses().unwrap_or_default();
+    #[cfg(target_os = "linux")]
+    let software_links = linux::virtual_links().unwrap_or_default();
+    #[cfg(target_os = "macos")]
+    let ipv6_socket = macos::ipv6_socket();
     unsafe {
         let mut head = ptr::null_mut();
         if libc::getifaddrs(&mut head) != 0 {
@@ -72,13 +81,26 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
                         let ip = Ipv6Addr::from(address.sin6_addr.s6_addr);
                         if !item.ipv6.contains(&ip) {
                             item.ipv6.push(ip);
+                            let mut info = Ipv6AddressInfo {
+                                prefix_length: ipv6_prefix_length(a.ifa_netmask),
+                                scope: Ipv6Scope::of(ip),
+                                ..Ipv6AddressInfo::unknown(ip)
+                            };
+                            #[cfg(target_os = "linux")]
+                            if let Some(evidence) = ipv6_evidence.get(&(index, ip)) {
+                                info = evidence.clone();
+                            }
+                            #[cfg(target_os = "macos")]
+                            if let Some(socket) = &ipv6_socket {
+                                macos::observe_ipv6(
+                                    socket,
+                                    CStr::from_ptr(a.ifa_name),
+                                    address,
+                                    &mut info,
+                                );
+                            }
+                            item.ipv6_details.push(info);
                         }
-                        // getifaddrs reports no DAD state, origins or lifetimes,
-                        // so those stay unknown instead of being guessed.
-                        item.ipv6_details.push(Ipv6AddressInfo {
-                            prefix_length: ipv6_prefix_length(a.ifa_netmask),
-                            ..Ipv6AddressInfo::unknown(ip)
-                        });
                         item.ipv6_enabled = Some(true);
                     }
                     _ => {}
@@ -92,8 +114,11 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
             item.ipv6_details.sort_unstable_by_key(|info| info.address);
             item.ipv6_details.dedup_by_key(|info| info.address);
             #[cfg(target_os = "linux")]
-            if let Some(enabled) = linux_ipv6_enabled(&item.name) {
-                item.ipv6_enabled = Some(enabled);
+            {
+                item.virtual_adapter |= software_links.contains(&item.index);
+                if let Some(enabled) = linux_ipv6_enabled(&item.name) {
+                    item.ipv6_enabled = Some(enabled);
+                }
             }
         }
         #[cfg(target_os = "linux")]
@@ -111,8 +136,23 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
             }
         }
         #[cfg(target_os = "linux")]
-        for item in out.values_mut().filter(|i| i.wireless) {
-            item.ssid = linux_ssid(&item.name);
+        {
+            let wifi = linux::wifi_interfaces().unwrap_or_default();
+            for item in out.values_mut() {
+                if let Some(ssid) = wifi.get(&item.index) {
+                    item.wireless = true;
+                    let carrier = std::path::Path::new("/sys/class/net")
+                        .join(&item.name)
+                        .join("carrier");
+                    if item.up
+                        && std::fs::read_to_string(carrier).is_ok_and(|value| value.trim() == "1")
+                    {
+                        item.ssid.clone_from(ssid);
+                    }
+                } else if item.wireless && item.up {
+                    item.ssid = linux_ssid(&item.name);
+                }
+            }
         }
         #[cfg(target_os = "macos")]
         for (index, gateway) in macos::gateways() {
@@ -121,6 +161,11 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
                     item.gateway = Some(gateway);
                 }
             }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            macos::set_interface_dns(&mut out);
+            macos::set_wifi_interfaces(&mut out);
         }
         Ok(out.into_values().collect())
     }
@@ -171,6 +216,7 @@ fn linux_ssid(name: &str) -> Option<String> {
     #[repr(C)]
     union WirelessData {
         point: WirelessPoint,
+        mode: u32,
         padding: [u8; 16],
     }
     #[repr(C)]
@@ -189,17 +235,22 @@ fn linux_ssid(name: &str) -> Option<String> {
     let mut ssid = [0u8; 33];
     let mut request = WirelessRequest {
         name: [0; libc::IFNAMSIZ],
-        data: WirelessData {
-            point: WirelessPoint {
-                pointer: ssid.as_mut_ptr().cast(),
-                length: 32,
-                flags: 0,
-            },
-        },
+        data: WirelessData { padding: [0; 16] },
     };
     for (dst, src) in request.name.iter_mut().zip(name.bytes()) {
         *dst = src as libc::c_char;
     }
+    // SIOCGIWMODE, IW_MODE_INFRA (managed station).
+    if unsafe { libc::ioctl(fd.as_raw_fd(), 0x8B07 as libc::c_ulong, &mut request) } < 0
+        || unsafe { request.data.mode } != 2
+    {
+        return None;
+    }
+    request.data.point = WirelessPoint {
+        pointer: ssid.as_mut_ptr().cast(),
+        length: 32,
+        flags: 0,
+    };
     // Wireless Extensions SIOCGIWESSID is read-only; unsupported/permission-denied drivers return None.
     if unsafe { libc::ioctl(fd.as_raw_fd(), 0x8B1B as libc::c_ulong, &mut request) } < 0 {
         return None;
@@ -230,7 +281,6 @@ fn wireless(name: &str) -> bool {
 #[cfg(target_os = "linux")]
 struct Route {
     name: String,
-    dest: u32,
     gateway: u32,
     mask: u32,
     metric: u32,
@@ -245,13 +295,12 @@ fn routes() -> Result<Vec<Route>, AppError> {
             continue;
         }
         let parse = |i| u32::from_str_radix(p[i], 16).ok();
-        if let (Some(dest), Some(gateway), Some(flags), Some(mask), Ok(metric)) =
-            (parse(1), parse(2), parse(3), parse(7), p[6].parse::<u32>())
+        if let (Some(gateway), Some(flags), Some(mask), Ok(metric)) =
+            (parse(2), parse(3), parse(7), p[6].parse::<u32>())
         {
             if flags & 1 != 0 && flags & 0x200 == 0 {
                 rows.push(Route {
                     name: p[0].into(),
-                    dest,
                     gateway,
                     mask,
                     metric,
@@ -264,20 +313,14 @@ fn routes() -> Result<Vec<Route>, AppError> {
 pub(super) fn preferred_binding(target: Ipv4Addr) -> Result<Option<NetworkBinding>, AppError> {
     #[cfg(target_os = "linux")]
     {
-        // UDP connect selects a source without sending traffic. Compare with the kernel route table.
-        // Policy routing/tunnel ambiguity is rejected rather than choosing an arbitrary NIC.
-        let destination = u32::from_le_bytes(target.octets());
-        let mut candidates = routes()?
-            .into_iter()
-            .filter(|r| destination & r.mask == r.dest & r.mask)
-            .collect::<Vec<_>>();
-        candidates.sort_by_key(|r| (std::cmp::Reverse(r.mask.count_ones()), r.metric));
-        let Some(route) = candidates.first() else {
+        // Check the kernel's destination lookup against source selection. UDP
+        // connect chooses a source without transmitting a packet.
+        let Some((index, preferred_source)) = linux::route_to(target).ok().flatten() else {
             return Ok(None);
         };
         let Some(iface) = interfaces()?
             .into_iter()
-            .find(|i| i.name == route.name && i.up && !i.virtual_adapter)
+            .find(|i| i.index == index && i.up && !i.virtual_adapter)
         else {
             return Ok(None);
         };
@@ -289,6 +332,7 @@ pub(super) fn preferred_binding(target: Ipv4Addr) -> Result<Option<NetworkBindin
             return Ok(None);
         };
         if !iface.ipv4.contains(&source_ip)
+            || preferred_source.is_some_and(|preferred| preferred != source_ip)
             || source_ip.is_link_local()
             || source_ip.is_loopback()
             || source_ip.is_unspecified()

@@ -339,6 +339,10 @@ mod linux {
         time::Duration,
     };
     use tokio::sync::watch;
+    use tokio::time::{self, timeout};
+
+    const WATCHER: &str = "org.kde.StatusNotifierWatcher";
+    const HOST_CHECK_INTERVAL: Duration = Duration::from_secs(1);
 
     #[derive(Clone, Copy, PartialEq, Eq)]
     enum Availability {
@@ -356,7 +360,7 @@ mod linux {
     struct StatusItem {
         actions: SyncSender<Action>,
         appearance: Appearance,
-        availability: watch::Sender<Availability>,
+        watcher_online: watch::Sender<bool>,
     }
 
     impl ksni::Tray for StatusItem {
@@ -409,11 +413,11 @@ mod linux {
         }
 
         fn watcher_online(&self) {
-            self.availability.send_replace(Availability::Available);
+            self.watcher_online.send_replace(true);
         }
 
         fn watcher_offline(&self, _: ksni::OfflineReason) -> bool {
-            self.availability.send_replace(Availability::Unavailable);
+            self.watcher_online.send_replace(false);
             true
         }
     }
@@ -430,7 +434,16 @@ mod linux {
                         .enable_all()
                         .build()
                     {
-                        runtime.block_on(run(action_tx, &mut changes, &availability_tx));
+                        runtime.block_on(async {
+                            loop {
+                                run(&action_tx, &mut changes, &availability_tx).await;
+                                availability_tx.send_replace(Availability::Unavailable);
+                                if changes.has_changed().is_err() {
+                                    break;
+                                }
+                                time::sleep(HOST_CHECK_INTERVAL).await;
+                            }
+                        });
                     }
                     availability_tx.send_replace(Availability::Unavailable);
                 })
@@ -477,16 +490,20 @@ mod linux {
     }
 
     async fn run(
-        actions: SyncSender<Action>,
+        actions: &SyncSender<Action>,
         changes: &mut watch::Receiver<Appearance>,
         availability: &watch::Sender<Availability>,
     ) {
-        let item = StatusItem {
-            actions,
-            appearance: *changes.borrow_and_update(),
-            availability: availability.clone(),
+        let Ok(Ok(proxy)) = timeout(Duration::from_secs(2), watcher_proxy()).await else {
+            return;
         };
-        let Ok(Ok(handle)) = tokio::time::timeout(
+        let (watcher_online, mut online) = watch::channel(true);
+        let item = StatusItem {
+            actions: actions.clone(),
+            appearance: *changes.borrow_and_update(),
+            watcher_online,
+        };
+        let Ok(Ok(handle)) = timeout(
             Duration::from_secs(3),
             item.assume_sni_available(true).spawn(),
         )
@@ -494,28 +511,75 @@ mod linux {
         else {
             return;
         };
-        availability.send_if_modified(|state| {
-            if *state == Availability::Starting {
-                *state = Availability::Available;
-                true
-            } else {
-                false
-            }
-        });
-
-        while changes.changed().await.is_ok() {
-            let appearance = *changes.borrow_and_update();
-            let update = handle.update(|item| item.appearance = appearance);
-            if !matches!(
-                tokio::time::timeout(Duration::from_secs(2), update).await,
-                Ok(Some(()))
-            ) {
-                availability.send_replace(Availability::Unavailable);
-                break;
+        let mut host_checks = time::interval(HOST_CHECK_INTERVAL);
+        host_checks.set_missed_tick_behavior(time::MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                changed = online.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let watcher_returned = *online.borrow_and_update();
+                    if watcher_returned {
+                        // ksni reports watcher_online before attempting to register
+                        // again. Its service acknowledges updates after that attempt.
+                        if !matches!(timeout(HOST_CHECK_INTERVAL, handle.update(|_| ())).await,
+                            Ok(Some(()))) {
+                            break;
+                        }
+                    } else {
+                        availability.send_replace(Availability::Unavailable);
+                    }
+                    host_checks.reset_immediately();
+                }
+                changed = changes.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let appearance = *changes.borrow_and_update();
+                    if !matches!(timeout(Duration::from_secs(2), handle.update(|item| {
+                        item.appearance = appearance;
+                    })).await, Ok(Some(()))) {
+                        break;
+                    }
+                }
+                _ = host_checks.tick() => {
+                    if handle.is_closed() {
+                        break;
+                    }
+                    // ksni keeps the item registered through watcher restarts, but
+                    // registration alone does not guarantee a visible host.
+                    let host = timeout(HOST_CHECK_INTERVAL, proxy.get_property::<bool>(
+                        "IsStatusNotifierHostRegistered",
+                    )).await;
+                    if matches!(host, Ok(Err(zbus::Error::InputOutput(_)))) {
+                        break;
+                    }
+                    let ready = matches!(host, Ok(Ok(true))) && *online.borrow();
+                    availability.send_replace(if ready {
+                        Availability::Available
+                    } else {
+                        Availability::Unavailable
+                    });
+                }
             }
         }
 
-        let _ = tokio::time::timeout(Duration::from_secs(1), handle.shutdown()).await;
+        availability.send_replace(Availability::Unavailable);
+        let _ = timeout(Duration::from_secs(1), handle.shutdown()).await;
+    }
+
+    async fn watcher_proxy() -> zbus::Result<zbus::Proxy<'static>> {
+        let connection = zbus::Connection::session().await?;
+        zbus::proxy::Builder::new(&connection)
+            .destination(WATCHER)?
+            .path("/StatusNotifierWatcher")?
+            .interface(WATCHER)?
+            // Some hosts do not emit PropertiesChanged when their presence changes.
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
     }
 }
 

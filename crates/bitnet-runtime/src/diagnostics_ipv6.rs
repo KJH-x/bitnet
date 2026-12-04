@@ -67,6 +67,79 @@ pub(super) struct NativeIpv6 {
     pub disabled_components: Option<u32>,
 }
 
+#[cfg(unix)]
+impl NativeIpv6 {
+    pub(super) fn from_interfaces(interfaces: &[bitnet_core::NetworkInterface]) -> Self {
+        fn lifetime(value: bitnet_core::Ipv6Lifetime) -> String {
+            use bitnet_core::Ipv6Lifetime;
+            match value {
+                Ipv6Lifetime::Unknown => "—".into(),
+                Ipv6Lifetime::Infinite => "infinite".into(),
+                Ipv6Lifetime::Seconds(seconds) => format!("{seconds} s"),
+            }
+        }
+
+        Self {
+            adapters: interfaces
+                .iter()
+                .map(|adapter| NativeAdapter {
+                    index: adapter.index,
+                    name: adapter.name.clone(),
+                    link_up: adapter.up,
+                    repair_eligible: !adapter.virtual_adapter,
+                    binding: adapter.ipv6_enabled,
+                    dhcp: "—".into(),
+                    managed_address: "—".into(),
+                    router_discovery: "—".into(),
+                    read_only: true,
+                    ..NativeAdapter::default()
+                })
+                .collect(),
+            addresses: interfaces
+                .iter()
+                .flat_map(|adapter| {
+                    adapter.ipv6_details.iter().map(|info| NativeAddress {
+                        index: adapter.index,
+                        address: Some(info.address),
+                        state: format!("{:?}", info.state),
+                        prefix_origin: format!("{:?}", info.prefix_origin),
+                        suffix_origin: format!("{:?}", info.suffix_origin),
+                        skip_as_source: None,
+                        preferred_lifetime: lifetime(info.preferred_lifetime),
+                        valid_lifetime: lifetime(info.valid_lifetime),
+                    })
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub(super) fn record_route(&mut self, row: &[String]) {
+        let [destination, prefix, _, name, source, next_hop] = row else {
+            return;
+        };
+        let Ok(IpAddr::V6(destination)) = destination.parse::<IpAddr>() else {
+            return;
+        };
+        let index = self
+            .adapters
+            .iter()
+            .find(|adapter| &adapter.name == name)
+            .map(|adapter| adapter.index);
+        self.routes.push(NativeRoute {
+            destination: Some(IpAddr::V6(destination)),
+            index,
+            prefix: prefix.clone(),
+            source: source.parse().ok(),
+            next_hop: next_hop
+                .split('%')
+                .next()
+                .and_then(|value| value.parse().ok()),
+            neighbor: "—".into(),
+        });
+    }
+}
+
 #[derive(Default, Deserialize)]
 #[serde(default)]
 pub(super) struct NativeAdapter {
@@ -79,6 +152,8 @@ pub(super) struct NativeAdapter {
     dhcp: String,
     managed_address: String,
     router_discovery: String,
+    #[serde(skip)]
+    read_only: bool,
 }
 
 impl NativeAdapter {
@@ -98,7 +173,7 @@ pub(super) struct NativeAddress {
     state: String,
     prefix_origin: String,
     suffix_origin: String,
-    skip_as_source: bool,
+    skip_as_source: Option<bool>,
     preferred_lifetime: String,
     valid_lifetime: String,
 }
@@ -106,7 +181,7 @@ pub(super) struct NativeAddress {
 impl NativeAddress {
     fn can_be_source(&self) -> bool {
         self.state.eq_ignore_ascii_case("Preferred")
-            && !self.skip_as_source
+            && self.skip_as_source != Some(true)
             && self.address.is_some_and(is_public_ipv6)
     }
 
@@ -281,10 +356,11 @@ fn selected_adapter<'a>(
     if routes.any(|other| other != index) {
         return None;
     }
-    native
-        .adapters
-        .iter()
-        .find(|adapter| adapter.index == index && adapter.target().is_some())
+    native.adapters.iter().find(|adapter| {
+        adapter.index == index
+            && (adapter.target().is_some()
+                || (adapter.read_only && adapter.link_up && adapter.repair_eligible))
+    })
 }
 
 pub(super) fn pending_address_check(
@@ -415,6 +491,7 @@ pub(super) fn assess(
             let still_pending = resampled.is_some_and(|next| {
                 next.adapters.iter().any(|current| {
                     current.index == adapter.index
+                        && current.name == adapter.name
                         && current.target().as_ref() == result.target.as_ref()
                 }) && !next
                     .addresses
@@ -596,7 +673,9 @@ pub(super) fn evidence_rows(
                 address.state,
                 address.prefix_origin,
                 address.suffix_origin,
-                address.skip_as_source,
+                address
+                    .skip_as_source
+                    .map_or("—", |skip| if skip { "true" } else { "false" }),
                 address.preferred_lifetime,
                 address.valid_lifetime
             ),

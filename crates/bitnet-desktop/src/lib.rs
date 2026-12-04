@@ -6,7 +6,9 @@ pub mod notifications;
 pub mod restart;
 pub mod tray;
 
-pub use activation::{acquire, request, show_startup_error, Incoming, Intent, Launch, Role};
+pub use activation::{
+    acquire, activation_retryable, request, show_startup_error, Incoming, Intent, Launch, Role,
+};
 
 use std::{
     io,

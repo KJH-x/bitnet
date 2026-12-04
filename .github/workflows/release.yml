@@ -51,6 +51,7 @@ jobs:
         run: |
           python3 - <<'PY'
           import hashlib
+          import json
           import os
           import re
           import shutil
@@ -62,12 +63,45 @@ jobs:
           packages = Path("packages")
           expected = {"windows-x64", "windows-x86", "windows-arm64",
                       "linux-amd64", "linux-arm64", "macos-x86_64", "macos-arm64"}
+          def files_for(target):
+              system, arch = target.split("-", 1)
+              stem = f"BitNet-{version}-{target}"
+              if system == "windows":
+                  return {f"{stem}-Client.msi", f"{stem}-Service.msi", f"{stem}.zip",
+                          f"BitNetSetup-{version}-{target}.exe",
+                          f"BitNetPortable-{version}-{target}.exe"}
+              if system == "linux":
+                  rpm_arch = {"amd64": "x86_64", "arm64": "aarch64"}[arch]
+                  return {f"bitnet-core_{version}_{arch}.deb", f"bitnet-gui_{version}_{arch}.deb",
+                          f"bitnet-user-{version}-{target}.tar.gz", f"{stem}.AppImage",
+                          f"bitnet-{version}-1.{rpm_arch}.rpm"}
+              return {f"{stem}-Client.pkg", f"{stem}-Service.pkg", f"{stem}.pkg",
+                      f"{stem}.dmg", f"{stem}.app.tar.gz"}
+
           if {path.name for path in packages.iterdir()} != {name + "-production" for name in expected}:
               raise SystemExit("Incomplete production build matrix")
+          fingerprints = set()
           for directory in sorted(packages.iterdir()):
               if not directory.is_dir() or not re.fullmatch(r"(windows|linux|macos)-[a-z0-9_]+-production", directory.name):
                   raise SystemExit("Unexpected build artifact")
               platform = directory.name.removesuffix("-production")
+              expected_files = files_for(platform)
+              actual_files = {path.name for path in directory.iterdir()
+                              if path.is_file() and path.name.endswith(kinds)}
+              if actual_files != expected_files:
+                  raise SystemExit(f"{platform}: missing {expected_files - actual_files}, unexpected {actual_files - expected_files}")
+              info_file = directory / "build-info.json"
+              source_file = directory / "build-source.json"
+              info = json.loads(info_file.read_text(encoding="utf-8-sig"))
+              source = json.loads(source_file.read_text(encoding="utf-8-sig"))
+              fingerprint = info.get("source_sha256", "")
+              if (info.get("version") != version or info.get("arch") != platform.split("-", 1)[1]
+                      or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
+                      or source.get("source_sha256") != fingerprint):
+                  raise SystemExit(f"{platform}: invalid build metadata")
+              fingerprints.add(fingerprint)
+              for file in (info_file, source_file):
+                  shutil.copyfile(file, target / f"BitNet-{version}-{platform}-{file.name}")
               for package in sorted(directory.iterdir()):
                   if not package.is_file() or not package.name.endswith(kinds):
                       continue
@@ -75,13 +109,13 @@ jobs:
                   if not signed.is_file():
                       raise SystemExit(f"Signature missing for {package}")
                   name = package.name
-                  if name in {"Client.msi", "Service.msi", "Client.pkg", "Service.pkg"}:
-                      name = f"BitNet-{version}-{platform}-{name}"
                   for source, filename in ((package, name), (signed, name + ".minisig")):
                       dest = target / filename
                       if dest.exists():
                           raise SystemExit(f"Artifact name collision: {filename}")
                       shutil.copyfile(source, dest)
+          if len(fingerprints) != 1:
+              raise SystemExit("Production packages disagree on the application source")
           lines = [line.strip() for line in os.environ["BITNET_SIGNING_PUBLIC"].splitlines()
                    if line.strip() and not line.startswith("untrusted comment:")]
           if len(lines) != 1 or not re.fullmatch(r"[A-Za-z0-9+/=]{56}", lines[0]):

@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-cli"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
  "bitnet-launcher",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-core"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "serde",
  "serde_json",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-desktop"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
  "bitnet-platform",
@@ -482,11 +482,12 @@ dependencies = [
  "tray-icon",
  "windows-sys 0.61.2",
  "winit",
+ "zbus",
 ]
 
 [[package]]
 name = "bitnet-gateway"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "bitnet-core",
@@ -509,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-gui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
  "bitnet-desktop",
@@ -529,14 +530,14 @@ dependencies = [
 
 [[package]]
 name = "bitnet-launcher"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
 ]
 
 [[package]]
 name = "bitnet-platform"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -552,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-runtime"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "base64 0.22.1",
  "bitnet-core",
@@ -582,7 +583,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-tui"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
  "bitnet-launcher",
@@ -597,7 +598,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-web"
-version = "0.2.3"
+version = "0.2.4"
 dependencies = [
  "bitnet-core",
  "bitnet-platform",

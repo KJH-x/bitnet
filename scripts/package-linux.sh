@@ -31,6 +31,7 @@ fi
 out=$root/dist/BitNet-$version-linux-$arch
 test ! -f "$out/SHA256SUMS" || { echo "Packages already exist for $version; increment the version before packaging again" >&2; exit 2; }
 target=$(case "$arch" in amd64) printf x86_64-unknown-linux-gnu;; arm64) printf aarch64-unknown-linux-gnu;; i386) printf i686-unknown-linux-gnu;; esac)
+native=$(python3 "$root/scripts/check-unix-payload.py" linux "$arch" "$glibc_min" "$bin")
 licenses=$root/build/licenses/linux-$arch
 mkdir -p "$licenses/native"
 set --
@@ -81,7 +82,7 @@ Version: $version
 Architecture: $arch
 Maintainer: BitNet contributors <maintainers@example.invalid>
 Depends: bitnet-core (= $version), libx11-6, libxkbcommon0, libwayland-client0, libfontconfig1
-Recommends: libsecret-tools, gnome-keyring | keepassxc
+Recommends: libsecret-tools, gnome-keyring | keepassxc, pkexec | policykit-1, iproute2, xdg-utils
 Section: net
 Priority: optional
 Description: BitNet graphical and terminal clients with an on-demand log viewer
@@ -111,11 +112,15 @@ done
 for asset do (cd "$out" && sha256sum "${asset##*/}"); done > "$out/SHA256SUMS"
 printf 'Built packages in %s; nothing was installed.\n' "$out"
 if [ -f "$bin/bitnet-build-source.json" ]; then cp "$bin/bitnet-build-source.json" "$out/build-source.json"; fi
-python3 - "$out" "$version" "$arch" "$bin/bitnet-build-source.json" <<'PY'
+python3 - "$out" "$version" "$arch" "$target" "$bin/bitnet-build-source.json" "$native" <<'PY'
 import json, sys
+import subprocess
 from pathlib import Path
-out, version, arch, record = sys.argv[1:5]
+out, version, arch, target, record, native = sys.argv[1:]
 source_sha256 = json.loads(Path(record).read_text(encoding='utf-8'))['source_sha256']
-info = dict(version=version, arch=arch, renderer='vello-cpu', source_sha256=source_sha256)
+info = dict(version=version, arch=arch, target=target, renderer='vello-cpu',
+            mcp_bridge_included=True, source_sha256=source_sha256,
+            rustc=subprocess.check_output(['rustc', '--version', '--verbose'], text=True).strip(),
+            native=json.loads(native))
 Path(out, 'build-info.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
 PY

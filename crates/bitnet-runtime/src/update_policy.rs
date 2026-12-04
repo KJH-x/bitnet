@@ -23,6 +23,95 @@ pub enum UpdateOutcome {
     },
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopUpdatePath {
+    SignedInstaller,
+    ReleaseDownloads,
+    Rpm,
+    AppImage,
+    Nix,
+}
+
+/// What this copy can do after discovering a release.
+pub fn desktop_update_path() -> DesktopUpdatePath {
+    use DesktopUpdatePath::{ReleaseDownloads, SignedInstaller};
+    #[cfg(target_os = "linux")]
+    {
+        use std::path::Path;
+        if std::env::var_os("APPIMAGE").is_some() {
+            return DesktopUpdatePath::AppImage;
+        }
+        let executable = std::env::current_exe().ok();
+        if executable
+            .as_ref()
+            .is_some_and(|exe| exe.starts_with("/nix/store"))
+        {
+            return DesktopUpdatePath::Nix;
+        }
+        if executable
+            .as_ref()
+            .is_some_and(|exe| exe.parent() == Some(Path::new("/usr/bin")))
+        {
+            if Path::new("/usr/share/doc/bitnet-core").is_dir()
+                && Path::new("/usr/libexec/bitnet/bitmaint").is_file()
+                && Path::new("/usr/bin/pkexec").is_file()
+                && Path::new("/usr/bin/dpkg").is_file()
+                && UpdateConfig::configured()
+            {
+                return SignedInstaller;
+            }
+            if Path::new("/usr/share/doc/bitnet").is_dir()
+                || Path::new("/usr/share/licenses/bitnet").is_dir()
+            {
+                return DesktopUpdatePath::Rpm;
+            }
+        }
+        ReleaseDownloads
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if UpdateConfig::configured()
+            && std::path::Path::new("/Library/PrivilegedHelperTools/top.nsapi.bitnet.maint")
+                .is_file()
+        {
+            SignedInstaller
+        } else {
+            ReleaseDownloads
+        }
+    }
+    #[cfg(windows)]
+    {
+        if UpdateConfig::configured() {
+            SignedInstaller
+        } else {
+            ReleaseDownloads
+        }
+    }
+}
+
+pub fn automatic_personal_update_available(scope: Scope, service: bool) -> bool {
+    desktop_update_path() == DesktopUpdatePath::SignedInstaller
+        && auto_install_allowed(scope, true, service, std::env::consts::OS)
+}
+
+pub async fn open_release_downloads() -> Result<(), AppError> {
+    const DOWNLOADS: &str = "https://github.com/KJH-x/bitnet/releases";
+    let fail = || {
+        AppError::new(
+            ErrorCode::Unavailable,
+            "Could not open BitNet release downloads",
+        )
+    };
+    let opened = tokio::task::spawn_blocking(|| crate::diagnostics::launch_browser(DOWNLOADS))
+        .await
+        .map_err(|_| fail())?;
+    if opened {
+        Ok(())
+    } else {
+        Err(fail())
+    }
+}
+
 #[derive(Debug)]
 pub struct UpdatePolicy {
     next_check: u64,
@@ -111,7 +200,15 @@ pub async fn check_desktop(scope: Scope, auto_update: bool) -> Result<UpdateOutc
     const LATEST: &str = "https://api.github.com/repos/KJH-x/bitnet/releases/latest";
     const MAX_BYTES: usize = 256 * 1024;
     if UpdateConfig::configured() {
-        return check(scope, auto_update).await;
+        if desktop_update_path() == DesktopUpdatePath::SignedInstaller {
+            return check(scope, auto_update).await;
+        }
+        return Ok(match UpdateConfig::embedded()?.check_available().await? {
+            Some(manifest) => UpdateOutcome::PublicRelease {
+                version: manifest.version,
+            },
+            None => UpdateOutcome::NoUpdate,
+        });
     }
     let fail = || AppError::new(ErrorCode::Unavailable, "无法查询 BitNet 发布版本");
     let mut response = reqwest::Client::builder()

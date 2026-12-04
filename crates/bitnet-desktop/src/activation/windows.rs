@@ -142,7 +142,7 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
     }
     let handle = unsafe { OwnedHandle::from_raw_handle(raw) };
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
-        WAIT_OBJECT_0 | WAIT_ABANDONED => start_server(names, MutexOwner(handle), role),
+        WAIT_OBJECT_0 | WAIT_ABANDONED => start_server(names, MutexOwner(handle)),
         WAIT_TIMEOUT => {
             let accepted = runtime()?
                 .block_on(async { timeout(DEADLINE, notify(&names, intent, true)).await? })?;
@@ -161,7 +161,7 @@ pub(super) fn request(role: Role, intent: Intent, preview: bool) -> io::Result<b
     runtime()?.block_on(async { timeout(DEADLINE, notify(&names, intent, false)).await? })
 }
 
-fn start_server(names: Names, mutex: MutexOwner, role: Role) -> io::Result<Launch> {
+fn start_server(names: Names, mutex: MutexOwner) -> io::Result<Launch> {
     let (ready, readiness) = std::sync::mpsc::sync_channel(1);
     let (stop, quit) = oneshot::channel();
     let (show, inbox) = mpsc::channel(MAX_PENDING);
@@ -184,10 +184,7 @@ fn start_server(names: Names, mutex: MutexOwner, role: Role) -> io::Result<Launc
                     }
                 };
                 if ready.send(Ok(())).is_ok() {
-                    tokio::select! {
-                        _ = quit => {}
-                        _ = serve(pipe, &show, &names, role) => {}
-                    }
+                    let _ = serve(pipe, &show, &names, quit).await;
                 }
             });
         })?;
@@ -213,11 +210,12 @@ async fn serve(
     mut listener: NamedPipeServer,
     show: &mpsc::Sender<Incoming>,
     names: &Names,
-    role: Role,
+    mut quit: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let mut requests = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            _ = &mut quit => break,
             _ = requests.join_next(), if !requests.is_empty() => {}
             result = listener.connect(), if requests.len() < MAX_PENDING => {
                 result?;
@@ -225,18 +223,22 @@ async fn serve(
                 let show = show.clone();
                 let session = names.session;
                 requests.spawn(async move {
-                    let _ = timeout(DEADLINE, answer_pipe(&mut connected, &show, session, role)).await;
+                    let _ = timeout(DEADLINE, answer_pipe(&mut connected, &show, session)).await;
                 });
             }
         }
     }
+    drop(listener);
+    // Each connected instance stays alive until its peer consumes the reply
+    // or its existing request deadline expires.
+    while requests.join_next().await.is_some() {}
+    Ok(())
 }
 
 async fn answer_pipe(
     pipe: &mut NamedPipeServer,
     inbox: &mpsc::Sender<Incoming>,
     session: u32,
-    role: Role,
 ) -> io::Result<()> {
     let mut peer_session = 0;
     if unsafe { GetNamedPipeClientSessionId(pipe.as_raw_handle(), &mut peer_session) } == 0
@@ -244,7 +246,7 @@ async fn answer_pipe(
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    super::answer(pipe, role, inbox).await?;
+    super::answer(pipe, inbox).await?;
     // Let the peer consume the queued response before dropping the pipe.
     let _ = pipe.read_u8().await;
     Ok(())

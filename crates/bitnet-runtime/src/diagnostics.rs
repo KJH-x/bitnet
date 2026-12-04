@@ -228,7 +228,7 @@ pub async fn open_in_browser(
 }
 
 #[cfg(windows)]
-fn launch_browser(uri: &str) -> bool {
+pub(super) fn launch_browser(uri: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
     let target: Vec<u16> = uri.encode_utf16().chain([0]).collect();
     let operation: Vec<u16> = "open".encode_utf16().chain([0]).collect();
@@ -246,7 +246,7 @@ fn launch_browser(uri: &str) -> bool {
 }
 
 #[cfg(not(windows))]
-fn launch_browser(uri: &str) -> bool {
+pub(super) fn launch_browser(uri: &str) -> bool {
     #[cfg(target_os = "macos")]
     let program = "/usr/bin/open";
     #[cfg(not(target_os = "macos"))]
@@ -460,10 +460,91 @@ fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> Nativ
         })
 }
 
-#[cfg(not(windows))]
-fn native_evidence(_: &[IpAddr], _: Option<u32>) -> NativeEvidence {
+#[cfg(unix)]
+fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> NativeEvidence {
     let seconds = Duration::from_secs(2);
     let mut evidence = NativeEvidence::default();
+    if let Ok(mut interfaces) = bitnet_platform::network::interfaces() {
+        if let Some(index) = adapter_index {
+            interfaces.retain(|adapter| adapter.index == index);
+        }
+        evidence.adapters = interfaces
+            .iter()
+            .map(|adapter| {
+                let join = |values: &[IpAddr]| {
+                    values
+                        .iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let kind = if adapter.virtual_adapter {
+                    "Virtual"
+                } else if adapter.wireless {
+                    "Wi-Fi"
+                } else {
+                    "—"
+                };
+                vec![
+                    adapter.index.to_string(),
+                    adapter.name.clone(),
+                    if adapter.up { "Up" } else { "Down" }.into(),
+                    kind.into(),
+                    "—".into(),
+                    adapter.ssid.clone().unwrap_or_else(|| "—".into()),
+                    join(
+                        &adapter
+                            .ipv4
+                            .iter()
+                            .copied()
+                            .map(IpAddr::V4)
+                            .collect::<Vec<_>>(),
+                    ),
+                    join(
+                        &adapter
+                            .ipv6
+                            .iter()
+                            .copied()
+                            .map(IpAddr::V6)
+                            .collect::<Vec<_>>(),
+                    ),
+                    adapter
+                        .gateway
+                        .map_or_else(|| "—".into(), |gateway| gateway.to_string()),
+                    adapter.dns_config.as_ref().map_or_else(
+                        || {
+                            join(
+                                &adapter
+                                    .dns
+                                    .iter()
+                                    .copied()
+                                    .map(IpAddr::V4)
+                                    .collect::<Vec<_>>(),
+                            )
+                        },
+                        |config| join(&config.servers),
+                    ),
+                ]
+            })
+            .collect();
+        evidence.ipv6 = ipv6::NativeIpv6::from_interfaces(&interfaces);
+    } else {
+        evidence
+            .unavailable
+            .push("interface and address inventory".into());
+    }
+    if adapter_index.is_some() {
+        return evidence;
+    }
+    let mut targets = ROUTE_TARGETS
+        .iter()
+        .filter_map(|value| value.parse::<IpAddr>().ok())
+        .collect::<Vec<_>>();
+    for address in destinations.iter().take(8) {
+        if !targets.contains(address) {
+            targets.push(*address);
+        }
+    }
     #[cfg(target_os = "linux")]
     {
         for family in ["-4", "-6"] {
@@ -489,14 +570,15 @@ fn native_evidence(_: &[IpAddr], _: Option<u32>) -> NativeEvidence {
         } else {
             evidence.unavailable.push("sockets".into());
         }
-        for target in ROUTE_TARGETS {
+        for address in &targets {
+            let target = address.to_string();
             if let Some(output) = capture(
                 Path::new("/usr/sbin/ip"),
-                &["route", "get", target],
+                &["route", "get", &target],
                 seconds,
             ) {
                 let mut row = vec![
-                    target.into(),
+                    target,
                     "—".into(),
                     "—".into(),
                     "—".into(),
@@ -550,7 +632,8 @@ fn native_evidence(_: &[IpAddr], _: Option<u32>) -> NativeEvidence {
         } else {
             evidence.unavailable.push("sockets".into());
         }
-        for target in ROUTE_TARGETS {
+        for address in &targets {
+            let target = address.to_string();
             let family = if target.contains(':') {
                 "-inet6"
             } else {
@@ -558,11 +641,11 @@ fn native_evidence(_: &[IpAddr], _: Option<u32>) -> NativeEvidence {
             };
             if let Some(output) = capture(
                 Path::new("/sbin/route"),
-                &["-n", "get", family, target],
+                &["-n", "get", family, &target],
                 seconds,
             ) {
                 let mut row = vec![
-                    target.into(),
+                    target,
                     "—".into(),
                     "—".into(),
                     "—".into(),
@@ -584,6 +667,16 @@ fn native_evidence(_: &[IpAddr], _: Option<u32>) -> NativeEvidence {
                 evidence.egress.push(row);
             }
         }
+    }
+    for row in &mut evidence.egress {
+        if let Some(adapter) = evidence
+            .adapters
+            .iter()
+            .find(|adapter| adapter[1] == row[3])
+        {
+            row[2] = adapter[0].clone();
+        }
+        evidence.ipv6.record_route(row);
     }
     for key in [
         "HTTP_PROXY",

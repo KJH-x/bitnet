@@ -153,10 +153,7 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
                     let Ok(listener) = UnixListener::from_std(listener) else {
                         return;
                     };
-                    tokio::select! {
-                        _ = quit => {}
-                        _ = serve(listener, role, sender) => {}
-                    }
+                    let _ = serve(listener, sender, quit).await;
                 });
             }
         })?;
@@ -192,12 +189,13 @@ async fn send(path: &Path, intent: Intent) -> io::Result<bool> {
 
 async fn serve(
     listener: UnixListener,
-    role: Role,
     sender: mpsc::Sender<Incoming>,
+    mut quit: oneshot::Receiver<()>,
 ) -> io::Result<()> {
     let mut jobs = tokio::task::JoinSet::new();
     loop {
         tokio::select! {
+            _ = &mut quit => break,
             _ = jobs.join_next(), if !jobs.is_empty() => {}
             incoming = listener.accept(), if jobs.len() < super::MAX_PENDING => {
                 let (mut stream, _) = incoming?;
@@ -205,8 +203,13 @@ async fn serve(
                     continue;
                 }
                 let sender = sender.clone();
-                jobs.spawn(async move { let _ = timeout(DEADLINE, answer(&mut stream, role, &sender)).await; });
+                jobs.spawn(async move { let _ = timeout(DEADLINE, answer(&mut stream, &sender)).await; });
             }
         }
     }
+    drop(listener);
+    // Already accepted requests own bounded tasks. Let them deliver their
+    // acknowledgements before the activation runtime is torn down.
+    while jobs.join_next().await.is_some() {}
+    Ok(())
 }

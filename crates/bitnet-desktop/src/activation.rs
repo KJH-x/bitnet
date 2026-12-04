@@ -96,6 +96,33 @@ pub fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
     native::request(role, intent, preview)
 }
 
+pub fn activation_retryable(error: &io::Error) -> bool {
+    if matches!(
+        error.kind(),
+        io::ErrorKind::WouldBlock
+            | io::ErrorKind::BrokenPipe
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::Interrupted
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::UnexpectedEof
+    ) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{
+            ERROR_NO_DATA, ERROR_PIPE_BUSY, ERROR_PIPE_NOT_CONNECTED,
+        };
+        matches!(
+            error.raw_os_error().map(|code| code as u32),
+            Some(ERROR_NO_DATA | ERROR_PIPE_BUSY | ERROR_PIPE_NOT_CONNECTED)
+        )
+    }
+    #[cfg(not(windows))]
+    false
+}
+
 pub fn show_startup_error(error: &io::Error) {
     #[cfg(windows)]
     native::show_startup_error(error);
@@ -131,24 +158,18 @@ fn reply_line(intent: Intent, pid: u32) -> Vec<u8> {
 
 async fn answer(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
-    role: Role,
     inbox: &mpsc::Sender<Incoming>,
 ) -> io::Result<()> {
     let intent = Intent::decode(&read_line(stream).await?)?;
-    // The GUI's v1 PING has been answered even before Iced begins polling.
-    let accepted = if role == Role::Gui && intent == Intent::Probe {
-        true
-    } else {
-        let (acknowledgement, mut result) = mpsc::channel(1);
-        inbox
-            .send(Incoming {
-                intent,
-                acknowledgement,
-            })
-            .await
-            .map_err(|_| io::ErrorKind::BrokenPipe)?;
-        result.recv().await.ok_or(io::ErrorKind::BrokenPipe)?
-    };
+    let (acknowledgement, mut result) = mpsc::channel(1);
+    inbox
+        .send(Incoming {
+            intent,
+            acknowledgement,
+        })
+        .await
+        .map_err(|_| io::ErrorKind::BrokenPipe)?;
+    let accepted = result.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
     let response = if accepted {
         reply_line(intent, std::process::id())
     } else {

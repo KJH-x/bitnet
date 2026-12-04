@@ -319,7 +319,7 @@ impl App {
     }
 
     pub(crate) fn can_run_diagnostics(&self) -> bool {
-        !self.busy && !self.diagnostics_running && (cfg!(windows) || self.snapshot_current)
+        !self.busy && !self.diagnostics_running
     }
 
     pub(crate) fn ipv6_health_for_view<'a>(&'a self, snapshot: &'a Snapshot) -> &'a HealthStatus {
@@ -379,7 +379,7 @@ impl App {
     }
 
     fn repair_action(&self, stack_reset: bool) -> Option<MaintenanceAction> {
-        if !cfg!(windows) || preview_only() || !self.can_run_diagnostics() {
+        if preview_only() || !self.can_run_diagnostics() {
             return None;
         }
         let report = &self.diagnostics.as_ref()?.ipv6;
@@ -388,7 +388,8 @@ impl App {
         }
         if stack_reset {
             let prior = self.ipv6_repair.attempted.as_ref()?.ipv6_target()?;
-            return (self.show_advanced
+            return (cfg!(windows)
+                && self.show_advanced
                 && report.local_stack_suspected
                 && report.target.as_ref() == Some(prior)
                 && matches!(
@@ -399,7 +400,10 @@ impl App {
         }
         let kind = report.recommendation?;
         if kind == Ipv6RepairKind::FlushDns {
-            return Some(MaintenanceAction::FlushDnsCache);
+            return maintenance::can_flush_dns_cache().then_some(MaintenanceAction::FlushDnsCache);
+        }
+        if !cfg!(windows) {
+            return None;
         }
         let interface = report.target.clone()?;
         Some(match kind {
@@ -449,8 +453,8 @@ impl App {
                 "Restarting this adapter interrupts its IPv4 and IPv6 connections. Remote Desktop may disconnect. Windows will ask for administrator approval.",
             ),
             MaintenanceAction::FlushDnsCache => self.t(
-                "Windows 会清除本机保存的域名查询结果。需要管理员确认。",
-                "Windows will clear cached DNS answers on this computer and ask for administrator approval.",
+                "将清除本机保存的域名查询结果。系统可能要求管理员确认。",
+                "This clears cached DNS answers on this computer. The system may ask for administrator approval.",
             ),
             _ => self.t(
                 "此操作只针对所选网卡。正在使用的连接可能短暂中断，Windows 会请求管理员确认。",

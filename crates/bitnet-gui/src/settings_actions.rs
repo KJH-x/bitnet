@@ -3,7 +3,7 @@ use bitnet_core::{AppError, ErrorCode, ReplyData, Scope, Settings};
 use bitnet_runtime::{
     client::Client,
     maintenance::{self, CheckedUpdate, MaintenanceAction},
-    update_policy::{self, UpdateOutcome},
+    update_policy::{self, DesktopUpdatePath, UpdateOutcome},
 };
 use iced::Task;
 use std::{
@@ -50,6 +50,8 @@ pub(crate) enum Action {
     SaveIpv6Targets,
     CloseIpv6Editor,
     OpenInstaller,
+    OpenReleaseDownloads,
+    ReleaseDownloadsOpened(Result<(), AppError>),
     VerifiedUpdate(u64, Result<Option<CheckedUpdate>, AppError>),
     InstallVerifiedUpdate,
     CloseInstaller,
@@ -90,7 +92,7 @@ impl SettingsActions {
 }
 
 impl App {
-    fn update_scope(&self) -> Scope {
+    pub(crate) fn update_scope(&self) -> Scope {
         self.snapshot
             .as_ref()
             .filter(|_| self.snapshot_current)
@@ -451,6 +453,15 @@ impl App {
                 }
             }
             Action::CloseIpv6Editor => self.settings_actions.ipv6_editor = None,
+            Action::OpenReleaseDownloads => {
+                if !crate::preview_only() {
+                    return Task::perform(update_policy::open_release_downloads(), |result| {
+                        Message::SettingsAction(Action::ReleaseDownloadsOpened(result))
+                    });
+                }
+            }
+            Action::ReleaseDownloadsOpened(Err(error)) => self.error(error),
+            Action::ReleaseDownloadsOpened(Ok(())) => {}
             Action::OpenInstaller => {
                 if self.busy
                     || self.connecting
@@ -458,6 +469,9 @@ impl App {
                     || self.settings_actions.update_install.is_some()
                 {
                     return Task::none();
+                }
+                if update_policy::desktop_update_path() != DesktopUpdatePath::SignedInstaller {
+                    return self.settings_action(Action::OpenReleaseDownloads);
                 }
                 let request = self.settings_actions.next_request();
                 self.settings_actions.update_install = Some(UpdateInstall {
@@ -480,7 +494,11 @@ impl App {
                 }
             }
             Action::InstallVerifiedUpdate => {
-                if self.busy || self.connecting || crate::preview_only() {
+                if self.busy
+                    || self.connecting
+                    || crate::preview_only()
+                    || update_policy::desktop_update_path() != DesktopUpdatePath::SignedInstaller
+                {
                     return Task::none();
                 }
                 let Some(update) = self

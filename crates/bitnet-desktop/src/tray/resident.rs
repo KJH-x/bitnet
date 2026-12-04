@@ -1,6 +1,7 @@
 use super::{Action, Tray};
 use crate::{
-    acquire, launch_sibling, notifications, preview_only, request, Incoming, Intent, Launch, Role,
+    acquire, activation_retryable, launch_sibling, notifications, preview_only, request, Incoming,
+    Intent, Launch, Role,
 };
 use bitnet_core::{Command, Scope, Snapshot};
 use bitnet_runtime::{
@@ -45,6 +46,8 @@ pub fn run() {
 enum Work {
     Action(Action),
     Activate(Intent),
+    #[cfg(target_os = "linux")]
+    RecoverWindow,
 }
 
 enum Update {
@@ -59,6 +62,8 @@ struct Resident {
     updates: mpsc::Receiver<Update>,
     #[cfg(windows)]
     registration_at: Instant,
+    #[cfg(target_os = "linux")]
+    tray_was_available: bool,
 }
 
 impl Resident {
@@ -80,6 +85,8 @@ impl Resident {
             updates: replies,
             #[cfg(windows)]
             registration_at: Instant::now(),
+            #[cfg(target_os = "linux")]
+            tray_was_available: false,
         }
     }
 
@@ -114,6 +121,12 @@ impl Resident {
         }
         while let Some(action) = self.tray.poll() {
             let _ = self.commands.try_send(Work::Action(action));
+        }
+        #[cfg(target_os = "linux")]
+        if self.tray.is_available() {
+            self.tray_was_available = true;
+        } else if self.tray_was_available && self.commands.try_send(Work::RecoverWindow).is_ok() {
+            self.tray_was_available = false;
         }
         !self.commands.is_closed()
     }
@@ -311,6 +324,20 @@ impl Worker {
 
     async fn act(&mut self, work: Work) -> bool {
         let intent = match work {
+            #[cfg(target_os = "linux")]
+            Work::RecoverWindow => {
+                let needs_window = tokio::task::spawn_blocking(|| {
+                    let preview = preview_only();
+                    !request(Role::Tray, Intent::Probe, preview).unwrap_or(false)
+                        && !request(Role::Gui, Intent::Probe, preview).unwrap_or(false)
+                })
+                .await
+                .unwrap_or(false);
+                if needs_window {
+                    activate_gui(Intent::Show).await;
+                }
+                return true;
+            }
             Work::Activate(intent) => intent,
             Work::Action(Action::Open) => Intent::Show,
             #[cfg(windows)]
@@ -379,39 +406,57 @@ fn no_endpoint(error: &io::Error) -> bool {
 async fn activate_gui(intent: Intent) {
     let _ = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
+        let mut intent = intent;
         loop {
             match request(Role::Gui, intent, preview_only()) {
                 Ok(true) => return,
                 Err(error) if no_endpoint(&error) => break,
+                Ok(false) => {}
+                Err(error) if activation_retryable(&error) => {}
                 Err(error)
-                    if error.kind() == io::ErrorKind::InvalidData && intent != Intent::Show =>
-                {
-                    let _ = request(Role::Gui, Intent::Show, preview_only());
-                    return;
-                }
-                // A Show requested during an exit should reach the next GUI.
-                Ok(false) if intent != Intent::Toggle && Instant::now() < deadline => {
-                    thread::sleep(Duration::from_millis(40));
-                }
+                    if error.kind() == io::ErrorKind::InvalidData && intent == Intent::Toggle => {}
                 _ => return,
             }
+            // When the old window is closing or its acknowledgement was lost,
+            // the outstanding action is to open a window. Replaying Toggle
+            // could close the window of a replacement that just started.
+            if intent == Intent::Toggle {
+                intent = Intent::Show;
+            }
+            if Instant::now() >= deadline {
+                return;
+            }
+            thread::sleep(Duration::from_millis(40));
         }
         let mut arguments = vec!["--show", "--tray-child"];
         if intent == Intent::EnableAutomatic {
             arguments.push("--enable-automatic");
         }
-        if let Ok(mut child) = launch_sibling("bitnet-gui", &arguments) {
-            // Keep queued activations from racing the new process for its slot.
-            let deadline = Instant::now() + Duration::from_secs(2);
-            while !request(Role::Gui, Intent::Probe, preview_only()).unwrap_or(false)
-                && Instant::now() < deadline
-                && child.try_wait().ok().flatten().is_none()
-            {
+        for _ in 0..2 {
+            let Ok(mut child) = launch_sibling("bitnet-gui", &arguments) else {
+                return;
+            };
+            // Wait for WindowOpened before processing another tray action.
+            let deadline = Instant::now() + Duration::from_secs(4);
+            loop {
+                if request(Role::Gui, Intent::Probe, preview_only()).unwrap_or(false)
+                    || Instant::now() >= deadline
+                {
+                    // Leave a live instance in ownership of the window.
+                    thread::spawn(move || {
+                        let _ = child.wait();
+                    });
+                    return;
+                }
+                match child.try_wait() {
+                    // A concurrent launch can briefly win the single-instance
+                    // slot and exit before it has a window. Retry once.
+                    Ok(Some(status)) if status.success() => break,
+                    Ok(Some(_)) | Err(_) => return,
+                    Ok(None) => {}
+                }
                 thread::sleep(Duration::from_millis(30));
             }
-            thread::spawn(move || {
-                let _ = child.wait();
-            });
         }
     })
     .await;

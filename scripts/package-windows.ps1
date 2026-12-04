@@ -60,7 +60,7 @@ if(-not $SkipBuild) {
 }
 $stage=Join-Path $root "target\$triple\release"
 foreach($name in $clientPrograms) {if(-not (Test-Path "$stage\$name.exe")) {throw "Missing release binary: $name"}}
-& "$PSScriptRoot\check-windows-dependencies.ps1" -Directory $stage
+& "$PSScriptRoot\check-windows-dependencies.ps1" -Directory $stage -Arch $Arch
 if(-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$stage\bitmaint.exe")).Contains($publicLines[0])) {
     throw 'bitmaint was not compiled with this release public key; rebuild without -SkipBuild'
 }
@@ -127,5 +127,6 @@ foreach($asset in @($client,$setup,$zip,$portableExe)) {
     if($LASTEXITCODE) {throw 'Release artifact signature self-check failed'}
 }
 @($service,$client,$setup,$zip,$portableExe) | ForEach-Object {$item=Get-Item $_; "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(),$item.Name} | Set-Content -Encoding ascii "$out\SHA256SUMS"
-@{version=$Version;arch=$Arch;development=[bool]$Development;renderer='vello-cpu';mcp_bridge_included=$true;public_key=$publicLines[0];source_sha256=$fingerprint.source_sha256;wix_source='7.0.0/b8977d6f88e7b68e000bac226a2814f236770570';static_crt_imports_checked=$true;installation_tested=$false} | ConvertTo-Json | Set-Content -Encoding utf8 "$out\build-info.json"
+Copy-Item -LiteralPath "$stage\bitnet-build-source.json" -Destination "$out\build-source.json"
+@{version=$Version;arch=$Arch;target=$triple;rustc=(& rustc --version --verbose) -join "`n";development=[bool]$Development;renderer='vello-cpu';mcp_bridge_included=$true;public_key=$publicLines[0];source_sha256=$fingerprint.source_sha256;wix_source='7.0.0/b8977d6f88e7b68e000bac226a2814f236770570';static_crt_imports_checked=$true;installation_tested=$false} | ConvertTo-Json | Set-Content -Encoding utf8 "$out\build-info.json"
 Write-Output "Built and signature-checked Windows packages: $out. Nothing was installed."

@@ -5,6 +5,7 @@ test "$(uname -s)" = Darwin || { echo 'macOS packaging requires a macOS build ho
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 source_version=$(python3 "$root/scripts/package-version.py" --for-package)
 version=${VERSION:-$source_version}; arch=${ARCH:-$(uname -m)}
+minimum_macos=11.0
 case "$arch" in x86_64|aarch64|arm64) ;; *) exit 2;; esac
 bin=${BIN_DIR:-$root/target/release}; stage=$root/build/macos-$arch; out=$root/dist/BitNet-$version-macos-$arch
 test ! -f "$out/SHA256SUMS" || { echo "Packages already exist for $version; increment the version before packaging again" >&2; exit 2; }
@@ -24,7 +25,10 @@ else
     public=${BITNET_RELEASE_PUBLIC_KEY_FILE:?External public key required}
 fi
 test -n "${BITNET_RELEASE_PUBLIC_KEY:-}"; test -f "$secret"; test -f "$public"
-grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitmaint" >/dev/null || { echo 'Rebuild bitmaint with this public key' >&2; exit 2; }
+if [ -n "${BITNET_UPDATE_FEED:-}" ]; then
+    grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitmaint" >/dev/null || { echo 'Rebuild bitmaint with this public key' >&2; exit 2; }
+fi
+native=$(python3 "$root/scripts/check-unix-payload.py" macos "$arch" "$minimum_macos" "$bin")
 test ! -e "$stage" || { echo "Stage already exists: $stage" >&2; exit 2; }
 app=$stage/payload/Applications/BitNet.app
 helpers=$stage/payload/Library/PrivilegedHelperTools
@@ -57,7 +61,7 @@ cat > "$app/Contents/Info.plist" <<EOF
 <key>CFBundleIdentifier</key><string>top.nsapi.bitnet.gui</string><key>CFBundleName</key><string>BitNet</string>
 <key>CFBundleExecutable</key><string>bitnet-gui</string><key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>$version</string><key>CFBundleVersion</key><string>$version</string>
-<key>LSMinimumSystemVersion</key><string>11.0</string><key>NSHighResolutionCapable</key><true/>
+<key>LSMinimumSystemVersion</key><string>$minimum_macos</string><key>NSHighResolutionCapable</key><true/>
 </dict></plist>
 EOF
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
@@ -96,12 +100,16 @@ for asset in "$client" "$pkg" "$out/BitNet-$version-macos-$arch.dmg" "$app_archi
 done
 (cd "$out" && shasum -a 256 ./*.pkg ./*.dmg ./*.app.tar.gz > SHA256SUMS)
 if [ -f "$bin/bitnet-build-source.json" ]; then cp "$bin/bitnet-build-source.json" "$out/build-source.json"; fi
-python3 - "$out" "$version" "$arch" "$bin/bitnet-build-source.json" <<'PY'
+python3 - "$out" "$version" "$arch" "$target" "$bin/bitnet-build-source.json" "$native" <<'PY'
 import json, sys
+import subprocess
 from pathlib import Path
-out, version, arch, record = sys.argv[1:5]
+out, version, arch, target, record, native = sys.argv[1:]
 source_sha256 = json.loads(Path(record).read_text(encoding='utf-8'))['source_sha256']
-info = dict(version=version, arch=arch, renderer='vello-cpu', source_sha256=source_sha256)
+info = dict(version=version, arch=arch, target=target, renderer='vello-cpu',
+            mcp_bridge_included=True, source_sha256=source_sha256,
+            rustc=subprocess.check_output(['rustc', '--version', '--verbose'], text=True).strip(),
+            native=json.loads(native))
 Path(out, 'build-info.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
 PY
 printf 'Built and project-signature-checked %s. Apple Gatekeeper may require manual approval.\n' "$out"

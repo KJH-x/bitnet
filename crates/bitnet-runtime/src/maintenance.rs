@@ -95,6 +95,25 @@ pub async fn check_installable_update(scope: Scope) -> Result<Option<CheckedUpda
     }))
 }
 
+pub fn can_flush_dns_cache() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Path::new("/usr/bin/resolvectl").is_file()
+            && Path::new("/run/systemd/resolve/stub-resolv.conf").is_file()
+            && (bitnet_platform::service::is_admin()
+                || (Path::new("/usr/bin/pkexec").is_file()
+                    && root_helper(Path::new("/usr/libexec/bitnet/bitmaint")).is_ok()))
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        false
+    }
+}
+
 /// Native Windows adapter identity. Alias, address and display name are never
 /// used as a privileged operation's selector.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +325,90 @@ pub async fn execute(
         }
         return outcome;
     }
+    #[cfg(unix)]
+    if scope == Scope::System
+        && interactive
+        && !bitnet_platform::service::is_admin()
+        && matches!(
+            action,
+            MaintenanceAction::ServiceInstall | MaintenanceAction::ServiceStart
+        )
+        && prepare_unix_handoff(&action)?
+    {
+        let _handoff = HandoffLock::acquire()?;
+        let stopped = stop_personal_controller().await?;
+        let outcome = match execute_inner(scope, action, interactive).await {
+            Ok(result) => verify_unix_system_controller().await.map(|()| result),
+            Err(error) => Err(error),
+        };
+        if outcome.is_err() && stopped {
+            let state = bitnet_platform::service::status();
+            if !state.running
+                && state.detail.is_none()
+                && restart_personal_controller().await.is_err()
+            {
+                return Err(err(
+                    ErrorCode::Unavailable,
+                    "System maintenance failed and the previous personal controller could not be restored; restart the personal client",
+                ));
+            }
+        }
+        return outcome;
+    }
     execute_inner(scope, action, interactive).await
+}
+
+#[cfg(unix)]
+async fn verify_unix_system_controller() -> Result<(), AppError> {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if crate::ipc::request(Scope::System, bitnet_core::Command::Status)
+                .await
+                .is_ok()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .map_err(|_| {
+        err(
+            ErrorCode::Unavailable,
+            "The system controller did not become ready",
+        )
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_unix_handoff(action: &MaintenanceAction) -> Result<bool, AppError> {
+    root_helper(Path::new("/usr/libexec/bitnet/bitmaint"))?;
+    if !Path::new("/usr/bin/pkexec").is_file() {
+        return Err(err(ErrorCode::Unavailable, "PolicyKit is unavailable"));
+    }
+    if matches!(action, MaintenanceAction::ServiceInstall) {
+        installed_linux_unit()?;
+    }
+    Ok(true)
+}
+
+#[cfg(target_os = "macos")]
+fn prepare_unix_handoff(_: &MaintenanceAction) -> Result<bool, AppError> {
+    let helper = Path::new("/Library/PrivilegedHelperTools/top.nsapi.bitnet.maint");
+    match helper.try_exists().map_err(|_| {
+        err(
+            ErrorCode::PermissionDenied,
+            "Could not inspect the installed maintenance helper",
+        )
+    })? {
+        true => {
+            root_helper(helper)?;
+            Ok(true)
+        }
+        // First installation opens Apple's Installer asynchronously. Keep
+        // the active controller until the user has completed installation.
+        false => Ok(false),
+    }
 }
 
 /// Entry point used only by the newly authorized helper. The helper receives
@@ -374,9 +476,9 @@ fn open_handoff_lock(path: &Path, create: bool) -> Result<File, AppError> {
     })
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 struct HandoffLock(File);
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl HandoffLock {
     fn acquire() -> Result<Self, AppError> {
         let path = bitnet_platform::paths(Scope::User)?.data_dir;
@@ -393,7 +495,7 @@ impl HandoffLock {
         Ok(Self(file))
     }
 }
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 impl Drop for HandoffLock {
     fn drop(&mut self) {
         let _ = FileExt::unlock(&self.0);
@@ -406,10 +508,12 @@ async fn execute_inner(
     interactive: bool,
 ) -> Result<MaintenanceResult, AppError> {
     if action.is_ipv6_maintenance() {
-        if !cfg!(windows) {
+        let supported = cfg!(windows)
+            || (matches!(action, MaintenanceAction::FlushDnsCache) && can_flush_dns_cache());
+        if !supported {
             return Err(err(
                 ErrorCode::Unavailable,
-                "IPv6 maintenance is currently supported on Windows",
+                "This IPv6 repair is unavailable on the current system",
             ));
         }
         if scope != Scope::System {
@@ -449,6 +553,11 @@ async fn execute_inner(
     #[cfg(windows)]
     if action.is_ipv6_maintenance() {
         return ipv6::execute(&action).await;
+    }
+    #[cfg(target_os = "linux")]
+    if matches!(action, MaintenanceAction::FlushDnsCache) {
+        run(plan("/usr/bin/resolvectl", &["flush-caches"], 10)).await?;
+        return Ok(result("The systemd-resolved DNS cache was cleared"));
     }
     match action {
         MaintenanceAction::SetAutostart { enabled } if scope == Scope::User => {
@@ -578,19 +687,28 @@ async fn execute_inner(
     service_action(action).await
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 async fn stop_personal_controller() -> Result<bool, AppError> {
+    let path = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join("engine.lock");
     match crate::ipc::request(Scope::User, bitnet_core::Command::Status).await {
-        Err(error) if error.code == ErrorCode::Unavailable => return Ok(false),
+        Err(error) if error.code == ErrorCode::Unavailable => {
+            #[cfg(unix)]
+            if lock_in_progress(&path) {
+                return Err(err(
+                    ErrorCode::Busy,
+                    "The personal controller is still running but cannot be reached",
+                ));
+            }
+            return Ok(false);
+        }
         Err(error) => return Err(error),
         Ok(_) => {}
     }
     // Call the personal endpoint directly: Client routes to the installed
     // system service, which is intentionally not the controller being handed off.
     crate::ipc::request(Scope::User, bitnet_core::Command::Shutdown).await?;
-    let path = bitnet_platform::paths(Scope::User)?
-        .data_dir
-        .join("engine.lock");
     // No installer is started until the controller's OS lock is released.
     wait_controller_exit(&path).await?;
     Ok(true)
@@ -603,7 +721,7 @@ fn restore_personal_controller(stopped: bool, service: &bitnet_core::ServiceStat
     stopped && !service.installed && !service.running
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, unix, test))]
 async fn wait_controller_exit(path: &Path) -> Result<(), AppError> {
     let file = open_handoff_lock(path, false)?;
     let deadline = Instant::now() + Duration::from_secs(15);
@@ -623,7 +741,7 @@ async fn wait_controller_exit(path: &Path) -> Result<(), AppError> {
             Err(_) if Instant::now() >= deadline => {
                 return Err(err(
                     ErrorCode::Busy,
-                    "The personal controller did not stop; installation was not started",
+                    "The personal controller did not stop; system maintenance was not started",
                 ));
             }
             Err(_) => tokio::time::sleep(Duration::from_millis(100)).await,
@@ -631,13 +749,24 @@ async fn wait_controller_exit(path: &Path) -> Result<(), AppError> {
     }
 }
 
-#[cfg(windows)]
+#[cfg(any(windows, unix))]
 async fn restart_personal_controller() -> Result<(), AppError> {
-    use std::os::windows::process::CommandExt;
+    #[cfg(windows)]
     let mut process = Command::new(sibling("bitengine.exe")?);
-    process
+    #[cfg(unix)]
+    let mut process = Command::new(sibling("bitengine")?);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        process.creation_flags(0x0800_0000 | 0x0000_0008);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        process.process_group(0);
+    }
+    let child = process
         .arg("--user")
-        .creation_flags(0x0800_0000 | 0x0000_0008)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -648,6 +777,13 @@ async fn restart_personal_controller() -> Result<(), AppError> {
                 "Could not restore the personal controller",
             )
         })?;
+    #[cfg(windows)]
+    drop(child);
+    #[cfg(unix)]
+    std::thread::spawn(move || {
+        let mut child = child;
+        let _ = child.wait();
+    });
     for _ in 0..50 {
         tokio::time::sleep(Duration::from_millis(100)).await;
         if crate::ipc::request(Scope::User, bitnet_core::Command::Status)

@@ -7,6 +7,7 @@ use bitnet_runtime::{
     diagnostics,
     engine::network_fingerprint,
     maintenance::{self, CheckedUpdate, InterfaceTarget, MaintenanceAction},
+    update_policy::{self, DesktopUpdatePath, UpdateOutcome},
 };
 use crossterm::event::KeyCode;
 use std::{path::PathBuf, sync::Arc};
@@ -28,6 +29,7 @@ pub(super) enum Work {
     Diagnose(Box<Snapshot>),
     OpenReport(Arc<diagnostics::Report>),
     CheckUpdate,
+    OpenReleaseDownloads,
     LogWeb(bitnet_launcher::WebAction),
     Export(PathBuf),
     Import(PathBuf, u64),
@@ -56,9 +58,36 @@ impl Job {
                 return message("已打开浏览器报告 / Report opened".into());
             }
             Work::CheckUpdate => {
-                return Ok(Output::Update(
-                    maintenance::check_installable_update(self.scope).await?,
-                ))
+                if update_policy::desktop_update_path() == DesktopUpdatePath::SignedInstaller {
+                    return Ok(Output::Update(
+                        maintenance::check_installable_update(self.scope).await?,
+                    ));
+                }
+                let status = update_policy::check_desktop(self.scope, false).await?;
+                return message(match status {
+                    UpdateOutcome::Available { version }
+                    | UpdateOutcome::PublicRelease { version } => format!(
+                        "{} {version}",
+                        if english {
+                            "Update available"
+                        } else {
+                            "发现新版本"
+                        }
+                    ),
+                    _ if english => "No newer release is available".into(),
+                    _ => "当前没有新版".into(),
+                });
+            }
+            Work::OpenReleaseDownloads => {
+                update_policy::open_release_downloads().await?;
+                return message(
+                    if english {
+                        "Opened release downloads"
+                    } else {
+                        "已打开版本下载页"
+                    }
+                    .into(),
+                );
             }
             Work::LogWeb(action) => {
                 let scope = self.scope;
@@ -680,15 +709,26 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                     settings.check_updates,
                     |settings: &mut Settings| settings.check_updates = !settings.check_updates,
                 ),
-                (
-                    t("自动安装个人更新", "Install personal updates automatically"),
-                    settings.auto_update,
-                    |settings: &mut Settings| settings.auto_update = !settings.auto_update,
-                ),
             ] {
                 let mut updated = settings.clone();
                 change(&mut updated);
                 let status = if enabled {
+                    t("开启", "On")
+                } else {
+                    t("关闭", "Off")
+                };
+                items.push(entry(
+                    format!("{label} · {status}"),
+                    settings_work(updated),
+                    false,
+                ));
+            }
+            if update_policy::automatic_personal_update_available(scope, snapshot.service.installed)
+            {
+                let mut updated = settings.clone();
+                updated.auto_update = !updated.auto_update;
+                let label = t("自动安装个人更新", "Install personal updates automatically");
+                let status = if settings.auto_update {
                     t("开启", "On")
                 } else {
                     t("关闭", "Off")
@@ -757,20 +797,28 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
             ));
             if !simulation {
                 items.push(entry("检查可用更新".into(), Work::CheckUpdate, false));
-                if let Some(update) = &app.management.update {
+                if update_policy::desktop_update_path() == DesktopUpdatePath::SignedInstaller {
+                    if let Some(update) = &app.management.update {
+                        items.push(entry(
+                            format!("安装 {}", update.version),
+                            Work::Maintain(MaintenanceAction::InstallCheckedUpdate {
+                                manifest_sha256: update.manifest_sha256.clone(),
+                            }),
+                            true,
+                        ));
+                    }
                     items.push(entry(
-                        format!("安装 {}", update.version),
-                        Work::Maintain(MaintenanceAction::InstallCheckedUpdate {
-                            manifest_sha256: update.manifest_sha256.clone(),
-                        }),
+                        "恢复上一已验证版本".into(),
+                        Work::Maintain(MaintenanceAction::RollbackUpdate),
                         true,
                     ));
+                } else {
+                    items.push(entry(
+                        "查看发行包".into(),
+                        Work::OpenReleaseDownloads,
+                        false,
+                    ));
                 }
-                items.push(entry(
-                    "恢复上一已验证版本".into(),
-                    Work::Maintain(MaintenanceAction::RollbackUpdate),
-                    true,
-                ));
             }
             items.push(edit("导出设置", Field::Export, String::new()));
             items.push(edit("导入设置", Field::Import, String::new()));

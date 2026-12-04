@@ -19,7 +19,13 @@ if [ "${1:-}" = configure ]; then
     chmod 0600 /etc/bitnet/masterkey
     if [ -d /run/systemd/system ]; then
         systemctl daemon-reload
-        systemctl enable bitnet.service
-        systemctl restart bitnet.service
+        if [ -n "${2:-}" ]; then
+            # Restart a running service with the new binaries. Preserve both
+            # the unit's enablement and a deliberate manual stop on upgrade.
+            systemctl try-restart bitnet.service
+        else
+            systemctl enable bitnet.service
+            systemctl restart bitnet.service
+        fi
     fi
 fi
