@@ -1,5 +1,9 @@
 # 实现与验收状态
 
+## 0.2.5
+
+- Windows x64 开发包已生成于 `dist/BitNet-0.2.5-windows-x64/`：`BitNetSetup-0.2.5-windows-x64.exe`（12.75 MiB）、`BitNetPortable-0.2.5-windows-x64.exe`（6.96 MiB）、`BitNet-0.2.5-windows-x64.zip`（15.14 MiB）、`BitNet-0.2.5-windows-x64-Client.msi`（12.57 MiB）、`BitNet-0.2.5-windows-x64-Service.msi`（2.17 MiB），含 5 个 `.minisig`、`SHA256SUMS`、`build-info.json`（源码指纹 `1e120809…`、`development=true`、`installation_tested=false`）。自校验：`SHA256SUMS` 5 行重算一致，Minisign 用开发公钥对 5 个产物全部通过；包内实测（解压 zip、隔离模拟）显示 `v0.2.5`、状态卡掩码 15 点、三徽标同列 x=589、设置页无保存/放弃、网络页保留单页签且眼睛在 x=1068。门禁：`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -D warnings`、`cargo test --locked --workspace` 全部通过。本轮未构建 Linux 与 macOS 包，未安装包、未注册服务、未执行真实校园网认证。
+
 ## 平台一致性修复中的版本
 
 - Unix 增加 IPv6 地址、无线和诊断数据采集，Linux 以实际目标路由选择认证接口。Mac 的 IPv6、DNS、无线入口仍需原生验收。来源不明的地址保持原有的未知语义。
