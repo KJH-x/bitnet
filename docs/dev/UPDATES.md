@@ -47,6 +47,22 @@ Windows 每次系统维护分别请求 UAC，不创建可执行任意操作的�
 
 Windows“停止后台”先禁用服务再停止，因此也阻止 SCM 已排队的故障恢复重启，并持续保持关闭；“启动后台”恢复自动启动再启动。只需暂停自动认证时使用认证页 Pause。停止后台、退出 GUI、暂停认证是三个不同操作。
 
+## Windows 安装器交接
+
+`BitNetSetup-*.exe` 只负责页面、文件释放与顺序编排，自身不做提权动作；需要写系统状态的操作全部经 `bitmaint` 的闭口动作执行：
+
+```text
+bitmaint --scope user --action setup-probe [--json|--line]
+bitmaint --scope user --action setup-install --mode user|service [--consent <探测修订>]
+bitmaint --scope user --action setup-finish --mode user|service --desktop 0|1 --launch 0|1 --autostart 0|1 --start-service 0|1 [--upgrade]
+```
+
+- `setup-probe` 只读，不需要管理员：返回 `schema_version`、已装版本、组件清单、按角色识别的运行实例和服务状态。`--line` 给安装器单行 `key=value`，`--json` 给结构化结果。
+- `setup-install` 在需要管理员时以固定动作请求一次授权，完成后按探测记录恢复原来的图形前端；`--consent` 绑定探测到的修订号，授权期间安装对象变化即拒绝。设置 `BITNET_DATA_DIR` 或 `BITNET_SIMULATE_ONLY` 的模拟环境拒绝执行真实安装。
+- `setup-finish` 只执行完成动作：桌面快捷方式（MSI 的 `DesktopShortcut` 特性）、打开界面、开机自启、启动服务。系统模式下开机自启写服务启动类型，个人模式下写当前用户的登录启动项；升级路径不接受启动、自启或启动服务选项。
+- 安装模式来自 `/MODE=user|service` 或模式页；已有安装沿用当前模式。静默安装缺少 `/MODE` 时失败，`/MODE` 与已装模式不一致时拒绝继续。
+- 安装器在替换文件前把旧配置按当前字段白名单规整，并保留原字节作为回退副本；目标引擎确认可用后才清理副本，回退恢复原字节。
+
 ## Windows 离线服务安装链
 
 Client MSI 将以下资源一起安装到当前用户的程序目录：
@@ -57,7 +73,7 @@ packages/Service.msi
 packages/Service.msi.minisig
 ```
 
-Service MSI 的固定 UpgradeCode 为 `{7FBA8135-7341-4F91-A39E-615190032EA2}`；Client UpgradeCode 为 `{81E2553E-095D-49AF-A95A-B0FD47A3E61E}`。服务名为 `BitNet`。
+Service MSI 的固定 UpgradeCode 为 `{7FBA8135-7341-4F91-A39E-615190032EA2}`。两个客户端包由同一份 `Client.wxs` 生成：per-user 的 `Client.msi` 用 `{81E2553E-095D-49AF-A95A-B0FD47A3E61E}`，per-machine 的 `ClientMachine.msi` 用 `{A15D7695-F2DE-4C62-B2C7-C7791F7A94EB}`，两者安装相同文件、各自独立 ProductCode。服务名为 `BitNet`。
 
 流水线先构建已嵌入公钥的二进制和 Service MSI，再对最终 MSI 原始字节执行 Minisign 签名，最后把 MSI 和 `.minisig` 放进 Client MSI。服务包不包含自己的散列或签名，因此不存在自身散列循环。
 

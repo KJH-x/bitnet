@@ -43,9 +43,17 @@ python scripts/generate-notices.py --target x86_64-unknown-linux-gnu --output-di
 
 ## 分发位置与验证
 
-- Windows 的 Client/Service MSI 各自安装目录的 `licenses/`。
+- Windows 的 Client、ClientMachine 与 Service MSI 各自安装目录的 `licenses/`。
 - Windows/Linux 便携包的 `licenses/`。
 - Linux 的 `/usr/share/doc/bitnet-core/` 与 `/usr/share/doc/bitnet-gui/`，按各包独立归属。
 - macOS App 的 `Contents/Resources/licenses/`，系统后台的 `/Library/PrivilegedHelperTools/BitNetLicenses/`。
 
 至少包含项目 `LICENSE`、网关 `NOTICE`、`THIRD-PARTY-NOTICES.txt`；JSON 可作为发布审计附件保留。打包只复制已生成文件，不在用户安装时访问网络或运行许可收集工具。离线提取测试为 `python scripts/test-generate-notices.py`；实际包还需检查文件清单。
+
+## 上游登记与依赖版本的对应
+
+[`upstream-provenance.json`](licenses/upstream-provenance.json) 的每个条目必须与当前 `Cargo.lock` 的名称、版本和提交逐项一致，否则生成器不会采用该原文，只会把缺项写进报告。换依赖版本时要同批更新登记、`docs/licenses/` 下的原文文件和 `file` 字段：
+
+- `iced_widget`、`iced_winit`：随 iced 从 crates.io 0.14.x 换到 git `bb97596ddb79c23de7a2393a4671aa64a4146e34`（0.15.0-dev），登记已按新版本与新提交更新；三个 iced crate 的目录本身不带许可原文，统一引用该提交根目录的 `LICENSE`。
+- `iced_tiny_skia`：仓库内 `crates/bitnet-gui/vendor/iced_renderer` 只映射上游的 tiny-skia 特性槽位，不链接该 crate，因此它不在当前依赖图中。登记保留为被替换上游路径的记录，不参与匹配；不要因为报告未采用它就删掉原文。
+- `clipboard-win`、`harfrust`、`lyon_geom`、`lyon_path`：版本未变，登记与原文保持原样。

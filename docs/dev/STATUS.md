@@ -1,9 +1,11 @@
 # 实现与验收状态
 
-## Windows 安装器与桌面生命周期
+## 0.2.6
 
+- Windows x64 开发包已生成于 `dist/BitNet-0.2.6-windows-x64/`，共 6 个签名产物：`BitNetSetup-0.2.6-windows-x64.exe`（26.75 MiB，内嵌三个 MSI）、`BitNetPortable-0.2.6-windows-x64.exe`（7.02 MiB）、`BitNet-0.2.6-windows-x64.zip`（15.31 MiB）、`BitNet-0.2.6-windows-x64-Client.msi`（12.73 MiB，per-user）、`BitNet-0.2.6-windows-x64-ClientMachine.msi`（12.73 MiB，per-machine）、`BitNet-0.2.6-windows-x64-Service.msi`（2.24 MiB），含 6 个 `.minisig`、`SHA256SUMS`、`build-info.json` 与 `build-source.json`（`version=0.2.6`、`renderer=vello-cpu`、`source_sha256=5dd113b6fdc658c19a0ecbbe78f80e7171e3881e9889fe5c199d09bc1c07ac73`、127 个应用输入、`development=true`、`installation_tested=false`、`wix_source=7.0.0/b8977d6`）。`SHA256SUMS` 6 行重算一致（Setup `5bb34f25…`、Portable `f10345cd…`、ZIP `a8ea4026…`、Client `24d43253…`、ClientMachine `82b782d3…`、Service `f33b1266…`），Minisign 用开发公钥对 6 个产物全部通过。本包在本次文档修订之前构建；随后只改了 `docs/` 与 `AGENTS.md`，未改应用源码。
 - Windows 托盘统一启动 GUI。首次打开及隐藏后再次唤出时，GUI 的父进程均为 `bitnet-tray`。托盘退出等待 GUI 正常结束。Windows 隔离桌面验证四种启动入口和 26 次关闭重开，Linux GUI 与托盘通过编译检查。
 - Setup 区分个人客户端、全用户客户端和系统服务的 MSI 注册。安装与修复路径核对版本和签名，已有安装沿用当前模式，首装分别控制立即启动服务与开机自启。进程确认绑定已验证的进程身份，升级在替换前要求可用回退包。配置规整保留有效字段，回退恢复原字节。目标引擎完成启动核验后清理其已提交的配置备份。
+- Setup 页面流：预检经只读 `bitmaint --action setup-probe` 取得已装版本、组件清单、运行中实例和服务状态；新装显示模式页（为所有人安装 / 仅为自己安装）与只读组件确认页，已有安装跳过这两页，改走升级或修复确认页；仅当发现运行实例时出现进程确认页；完成页的启动、开机自启选项按模式与首装/升级分支显示，桌面快捷方式默认勾选。安装与完成阶段分别调用 `setup-install --mode` 与 `setup-finish --mode … --desktop/--launch/--autostart/--start-service`，权限提升仍由 `bitmaint` 的固定动作完成。
 - Windows 工作区通过 235 项测试，严格 Clippy 和格式检查通过。Ubuntu 22.04 通过运行时全目标编译。Windows x86、x64、ARM64 的 WiX 测试素材可编译，NSIS 使用替身验证页面编译、静默模式和安装参数。真实的 UAC、MSI 安装、迁移、故障注入与回退仍需一次性 Windows 环境。升级使用停止服务、覆盖安装和验证服务重新就绪的流程。已建立的校园网会话随后台停止保留。涉及其他会话中的图形前端时，Setup 在停止进程前报告无法恢复该会话。本轮保留交接文档。
 
 ## 0.2.5
@@ -95,13 +97,13 @@ Windows x64 118 项测试、WSL Ubuntu 117 项测试及两平台严格 Clippy �
 
 后续项目：[三平台加密诊断包](PLANNED-ENCRYPTED-DIAGNOSTICS.md)，决策已记录，计划中，暂不实施。
 
-界面选型：[MyGo 轻量化调研](MYGO-UI-EVALUATION-2026-11-11.md)，当前保留 Iced。
+界面选型：[MyGo 轻量化调研](https://github.com/KJH-x/bitnet/blob/416d776/docs/MYGO-UI-EVALUATION-2026-11-11.md)，当前保留 Iced。
 
-现场反馈：[Windows 首装反馈](WINDOWS-FIRST-INSTALL-FEEDBACK.md)。2026-11-12 故障机成功安装并启动系统后台。2026-11-13 同一机器临时换用门户兼容修正版引擎，验证有线校园网网页注销后由 BitNet 自己成功重连。随后现场验收通过：0.1.0 → 0.1.1 → 0.1.0 → 0.1.1，配置和加密账户文件保持一致，最终 0.1.1 正常运行，校园网会话未中断。系统重启且无人登录时的行为仍待验收。
+现场反馈：[Windows 首装反馈](https://github.com/KJH-x/bitnet/blob/416d776/docs/WINDOWS-FIRST-INSTALL-FEEDBACK.md)。2026-11-12 故障机成功安装并启动系统后台。2026-11-13 同一机器临时换用门户兼容修正版引擎，验证有线校园网网页注销后由 BitNet 自己成功重连。随后现场验收通过：0.1.0 → 0.1.1 → 0.1.0 → 0.1.1，配置和加密账户文件保持一致，最终 0.1.1 正常运行，校园网会话未中断。系统重启且无人登录时的行为仍待验收。
 
-Windows x64 0.1.1 后台升级包采用 Rust 1.93.1 和现有开发签名。该构建全 workspace 100 项测试通过。对比 0.1.0 服务修正版和 0.1.1 MSI，确认版本提升、ProductCode 不同、UpgradeCode 和服务身份一致、永久数据组件及其 ACL 一致，且旧产品移除位于安装事务内。从服务 MSI 和便携 ZIP 解出的引擎与现场最终安装的引擎一致。产物和结果见 [Windows 后台升级验收](WINDOWS-FIRST-INSTALL-FEEDBACK.md#windows-后台升级验收)。开发机未注册或升级服务。
+Windows x64 0.1.1 后台升级包采用 Rust 1.93.1 和现有开发签名。该构建全 workspace 100 项测试通过。对比 0.1.0 服务修正版和 0.1.1 MSI，确认版本提升、ProductCode 不同、UpgradeCode 和服务身份一致、永久数据组件及其 ACL 一致，且旧产品移除位于安装事务内。从服务 MSI 和便携 ZIP 解出的引擎与现场最终安装的引擎一致。产物和结果见 [Windows 后台升级验收](https://github.com/KJH-x/bitnet/blob/416d776/docs/WINDOWS-FIRST-INSTALL-FEEDBACK.md#windows-后台升级验收)。开发机未注册或升级服务。
 
-首批界面和交互改进已进入源码，见 [实施进度](WINDOWS-FIRST-INSTALL-FEEDBACK.md#首批界面改进)。这批改动独立于现场已验收的 0.1.1 安装包。
+首批界面和交互改进已进入源码，见 [实施进度](https://github.com/KJH-x/bitnet/blob/416d776/docs/WINDOWS-FIRST-INSTALL-FEEDBACK.md#首批界面改进)。这批改动独立于现场已验收的 0.1.1 安装包。
 
 这是本地开发验收版本，尚未公开发布。各项需求的源码位置、证据和剩余验收见 [200 项需求矩阵](FEATURE-MATRIX.md)。不能将构建、模拟测试或项目签名等同于真实校园网可用性、操作系统信任或全部安装验收。
 
@@ -115,14 +117,14 @@ Windows x64 0.1.1 后台升级包采用 Rust 1.93.1 和现有开发签名。该�
 - 新增运行时测试覆盖未知网络不自动发送凭据、导入不能新增网络信任、认证域锁竞争、多环境切换权限与暂停保留、IPv6 loopback 探测、自适应间隔，以及签名更新与下载攻击边界。
 - 2026-10-27 Windows 全 workspace 共 100 项单元/集成测试通过（core 4、gateway 25、platform 8、GUI 13、runtime 48、两个后台命令入口各 1），严格 Clippy 与格式检查通过。最终 release 的真实 CLI/IPC 模拟联调另有 10 组通过，报告 `.local/e2e/20261027-030635-9782f6b54c/report.json`。
 - Windows 最终构建改用静态 CRT，解决额外 `VCRUNTIME140.dll` 安装依赖；源码与构建前后指纹一致。安装包和二进制的最终导入表核查以发行报告为准。
-- 已按用户时间约束，在 2026-10-27 03:00 后完成七个 GUI 页面的只读 Computer Use 检查，并于 03:07 复核最终 release 的模拟横幅。范围与限制见 [界面检查](GUI-SMOKE.md)。
-- 2026-10-31 经用户授权完成当前真实在线会话的只读验证：正式 Rust 接口绑定与状态查询成功，六字段原始响应回放匹配、系统选路一致，测试结束仍在线且网络快照未变。没有输入密码、登录、注销或启动引擎。发现累计值的界面措辞易误解，已修正。范围见 [实网只读报告](LIVE-READONLY-2026-10-31.md)。
+- 已按用户时间约束，在 2026-10-27 03:00 后完成七个 GUI 页面的只读 Computer Use 检查，并于 03:07 复核最终 release 的模拟横幅。范围与限制见 [界面检查](https://github.com/KJH-x/bitnet/blob/416d776/docs/GUI-SMOKE.md)。
+- 2026-10-31 经用户授权完成当前真实在线会话的只读验证：正式 Rust 接口绑定与状态查询成功，六字段原始响应回放匹配、系统选路一致，测试结束仍在线且网络快照未变。没有输入密码、登录、注销或启动引擎。发现累计值的界面措辞易误解，已修正。范围见 [实网只读报告](https://github.com/KJH-x/bitnet/blob/416d776/docs/LIVE-READONLY-2026-10-31.md)。
 
-2026-10-31 文案修订已重新离线构建 Windows x64 和 Linux amd64 包，应用源码指纹为 `1a96595e474537cb5bd4f4c41686ed94f27236e2f5a4de3956c8fa7db34844ec`（50 文件）。两平台的引擎、CLI、维护工具共六个程序与旧版字节相同，仅 GUI 改变；新包签名与真实解包核对通过。旧包和原源码归档保存在 `dist/archive/20261027/`，当前包哈希见 [本轮记录](validation-2026-10-31.json)。
+2026-10-31 文案修订已重新离线构建 Windows x64 和 Linux amd64 包，应用源码指纹为 `1a96595e474537cb5bd4f4c41686ed94f27236e2f5a4de3956c8fa7db34844ec`（50 文件）。两平台的引擎、CLI、维护工具共六个程序与旧版字节相同，仅 GUI 改变；新包签名与真实解包核对通过。旧包和原源码归档当时存放在 `dist/archive/20261027/`，该目录已在后续清理中移除；当前包哈希见 [本轮记录](https://github.com/KJH-x/bitnet/blob/416d776/docs/validation-2026-10-31.json)。
 
-2026-10-27 对最终 Windows x64 release 引擎的隔离模拟采样持续 600 秒、300 个样本：内存峰值 **11.99 MiB**，中位数 **11.94 MiB**，CPU 平均 **0.0234% / 单逻辑核心**，达到该场景的 30 MiB、0.1% 目标。引擎 SHA-256 为 `25da79410054534d2fd9bb90becece2f0c333acc2e842f489ab026e9a49504c5`，证据文件为 `.local/e2e/20261027-030625-b046cb8e37/benchmark.json`；可随源码查看的测量与包哈希摘要见 [本轮验证记录](validation-2026-10-27.json)。它不包含 GUI、真实网络请求或更新下载，不构成长期性能验收。
+2026-10-27 对最终 Windows x64 release 引擎的隔离模拟采样持续 600 秒、300 个样本：内存峰值 **11.99 MiB**，中位数 **11.94 MiB**，CPU 平均 **0.0234% / 单逻辑核心**，达到该场景的 30 MiB、0.1% 目标。引擎 SHA-256 为 `25da79410054534d2fd9bb90becece2f0c333acc2e842f489ab026e9a49504c5`，证据文件为 `.local/e2e/20261027-030625-b046cb8e37/benchmark.json`；可随源码查看的测量与包哈希摘要见 [本轮验证记录](https://github.com/KJH-x/bitnet/blob/416d776/docs/validation-2026-10-27.json)。它不包含 GUI、真实网络请求或更新下载，不构成长期性能验收。
 
-2026-10-27 源码归档口径修正：初次 54 文件指纹误含 4 个未参与构建的预览临时文件，对当日实际 50 个应用输入计算 `f7a7043c…`；原构建指纹与逐文件映射完整保留，见 [来源记录](build-source-provenance.json)。打包工具新增 3 项回归测试通过，当次修正没有改变应用源码或二进制。2026-10-31 的界面措辞修订另行记录，不沿用旧版源码指纹。
+2026-10-27 源码归档口径修正：初次 54 文件指纹误含 4 个未参与构建的预览临时文件，对当日实际 50 个应用输入计算 `f7a7043c…`；原构建指纹与逐文件映射完整保留，见 [来源记录](https://github.com/KJH-x/bitnet/blob/416d776/docs/build-source-provenance.json)。打包工具新增 3 项回归测试通过，当次修正没有改变应用源码或二进制。2026-10-31 的界面措辞修订另行记录，不沿用旧版源码指纹。
 
 ## 仍需补齐的功能
 

@@ -2,7 +2,7 @@
 
 ## 进程与统一接口
 
-`bitnet-core` 定义 Command/Reply/Snapshot、配置、错误与退避策略，不能依赖 GUI 或操作系统。`bitnet-gateway` 提供单次有界 SRUN 操作。`bitnet-platform` 提供系统网络、路径、凭据和服务宿主。`bitnet-runtime` 持有唯一状态机、历史和本地 IPC；GUI 与 CLI 仅调用该接口，安装维护通过统一 maintenance API。
+`bitnet-core` 定义 Command/Reply/Snapshot、配置、错误与退避策略，不能依赖 GUI 或操作系统。`bitnet-gateway` 提供单次有界 SRUN 操作。`bitnet-platform` 提供系统网络、路径、凭据和服务宿主。`bitnet-runtime` 持有唯一状态机、历史和本地 IPC；GUI 与 CLI 仅调用该接口，安装维护通过统一 maintenance API。`bitnet-desktop` 承载窗口进程之外的桌面生命周期：独立托盘进程、进程激活/单实例、重启与原生通知。
 
 用户模式和系统模式共用引擎。客户端在系统服务已经安装时连接系统后台；服务不可用时不创建第二个用户控制器。共享后台允许本机用户管理账户、连接和自动认证，管理员可控制服务程序、认证目标与更新信任根。桌面启动与后台启动分别配置。
 
@@ -10,6 +10,7 @@
 
 ```mermaid
 flowchart LR
+  TRAY[bitnet-tray 托盘进程] --> GUI
   GUI[Iced 桌面界面] --> SDK[统一客户端 SDK]
   CLI[命令行] --> SDK
   SDK --> IPC[仅本机 IPC / 身份校验]
@@ -24,6 +25,8 @@ flowchart LR
 ```
 
 Iced 使用 Vello CPU 光栅化软件渲染（`iced_renderer` 由仓库内 `crates/bitnet-gui/vendor/iced_renderer` 以 Cargo patch 替换），关闭 wgpu，不依赖浏览器或 WebView。引擎使用单线程异步运行时，状态与外网健康分别检查；GUI 每两秒读取本地快照，不另起认证循环。后台单次响应、IPC 帧、等待队列、网络超时、日志、历史条数和下载均有上限。
+
+桌面界面与托盘是两个进程：`bitnet-tray` 负责唤出/隐藏、退出编排和系统托盘菜单，界面进程的父进程是托盘。关闭窗口或按 Esc 只隐藏界面，托盘与独立引擎继续运行；`--silent` 与 `--hidden` 都表示隐藏启动。没有托盘宿主的平台保留普通窗口，关闭窗口不终止引擎。
 
 进程数据目录锁避免同一实例重复启动。主动认证还按标准化网关 origin 与源 IPv4 组合争用本机认证域锁：Windows 使用显式跨用户权限的命名 mutex；Linux 使用内核 abstract AF_UNIX 地址占用，跨越 PrivateTmp；macOS 使用持有的 flock 文件，拒绝链接并核对 inode，释放时不删除。不同用户不会因个人数据目录不同而绕过同域排他。macOS 锁文件所有者恶意删除自身文件属于同身份恶意程序边界，真实跨用户测试尚未完成。
 
@@ -55,8 +58,39 @@ Unix 本地 socket 通过内核 peer credentials 验证身份；系统控制目�
 
 配置采用 schema version、revision 和原子替换；旧 revision 写入被拒绝。账户密文与非敏感配置分开。SQLite 仅保存事件和统计，保留期限与总条数有上限。升级、卸载保留数据时不得重新生成机器密钥或改服务身份。
 
+Windows 安装器跨版本升级前，由 `persistence::setup_settings` 在持有作用域引擎锁的前提下按当前字段白名单规整配置：保留有效字段、丢弃已删除字段与未知键，写回前校验 schema version；回退副本留在受保护的配置目录，目标引擎确认网络订阅、凭据与 IPC 可用后才清理。回退路径恢复原字节，不尝试重新解释旧字段。
+
 结构日志包含级别、状态、脱敏网络指纹、重试次数和下次时间；保留期限与 5 MiB × 5 文件双重限额生效。系统模式尝试写 Windows Application Event Log，Unix 由服务管理器收集输出；持久文件与 SQLite 为主要诊断证据。数据库升级仅追加非敏感字段。
 
 ## 发布原则
 
-默认用户安装免管理员；系统后台安装和升级按次授权。NSIS 编排两份不同作用域 MSI，MSI 是安装文件和服务的唯一归属方。更新需要可信项目签名和完整性验证，下载源不可用不影响现有认证。真实签名根、发布地址和 macOS 项目身份在正式发布前由维护者绑定，缺失时安全关闭更新，不能假报成功。
+默认用户安装免管理员；系统后台安装和升级按次授权。Windows 发行三个 MSI：per-user 的 `Client.msi`、per-machine 的 `ClientMachine.msi`（与 Client 同一源文件、`Scope=perMachine`）和 per-machine 的 `Service.msi`；NSIS Setup 内嵌三者并按安装模式选择，MSI 是安装文件和服务的唯一归属方，Setup 自身不做提权动作。安装与完成阶段通过闭口的 `bitmaint` 动作（`setup-probe`、`setup-install`、`setup-finish`）执行，接受固定动作名与固定参数，不接受任意路径、命令或下载地址。更新需要可信项目签名和完整性验证，下载源不可用不影响现有认证。真实签名根、发布地址和 macOS 项目身份在正式发布前由维护者绑定，缺失时安全关闭更新，不能假报成功。
+
+## 关键接口契约
+
+原 `docs/CONTRACT.md` 于 2026-12-06 并入本节。权威模型仍是 `crates/bitnet-core/src/lib.rs`；改动该文件时必须同步本节。
+
+### 网关 crate
+
+- `GatewayClient::new(GatewayConfig) -> Result<Self, GatewayError>`
+- `async status(&self, Option<&NetworkBinding>) -> Result<GatewaySession, GatewayError>`
+- `async login(&self, username: &str, password: &str, Option<&NetworkBinding>) -> Result<GatewaySession, GatewayError>`
+- `async logout(&self, username: &str, Option<&NetworkBinding>) -> Result<GatewaySession, GatewayError>`
+- `GatewayError` 经 `into_app_error()` 映射为 `AppError`；不得暴露请求 URL 或认证材料。仅字面 loopback 夹具允许不绑定接口，其余认证必须绑定；服务模式下端点自定义由管理员控制。
+- `GatewaySession.bytes_used` 对应网关 `sum_bytes`（字节），`online_seconds` 对应 `sum_seconds`（秒），`balance` 直接保留 `user_balance` 不缩放。这些是网关计费累计值，不是本次连接的测量值；周期由网关定义，不得推断为月度或连续会话时长。本地观测在线统计是独立数据。
+
+### 平台 crate
+
+- `paths(scope: Scope) -> Result<AppPaths, AppError>`；`AppPaths { data_dir, config_file, credentials_file, history_file, log_dir }`
+- `CredentialStore::open(scope, data_dir) -> Result<Self, AppError>`；`load() -> Result<Vec<AccountSecret>, AppError>`；`save(&[AccountSecret]) -> Result<(), AppError>`
+- `network::interfaces() -> Result<Vec<NetworkInterface>, AppError>`；网络变化通知宜用 channel 或单调 generation，轮询为显式兜底
+- `service::status() -> ServiceStatus`；`is_admin() -> bool`；`run(callback)`：平台守护回调不得记录或持久化明文凭据；测试期间绝不安装或启动宿主服务
+
+### 运行时 SDK（GUI/CLI）
+
+- `bitnet_runtime::client::Client::new(scope: Scope) -> Self`
+- `async command(&self, Command) -> Result<ReplyData, AppError>`
+- `async status(&self) -> Result<Snapshot, AppError>`
+- `async ensure_running(&self) -> Result<(), AppError>`：可拉起用户引擎；**系统服务已安装但不可用时绝不回退用户引擎**
+- `Client` 是 `Clone + Send + Sync`；UI 可用 `iced::Task::perform`；发送秘密前校验服务端身份
+- 引擎串行化所有命令变更；GUI/CLI 以命令结果为准再刷新快照；保持 API v1 兼容并显式标注不支持的操作

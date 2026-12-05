@@ -1,5 +1,7 @@
 # V1.0 原始需求覆盖与验证矩阵
 
+> **快照声明（2026-12-06 复核）**：本表是 2026-10-31 的源码与证据审查快照，不是现状声明。此后的变化（0.2.3 独立托盘进程、0.2.4 平台一致性、0.2.6 三个 MSI 与 `setup-probe`/`setup-install`/`setup-finish` 安装交接）只影响已列条目的勾选，不会自动改写这里的日期、测试项数与包结构描述。“现在支持什么”看 [平台与发行对照](PLATFORM-PARITY.md)；按版本的门禁数字与未验证项看 [实现与验收状态](STATUS.md)。
+
 审查日期：2026-10-31。基线为 `REQUIREMENTS.original.zh-CN.md` 的全部 200 个 ID，结合本次会话已确定的三平台、GUI/CLI、NSIS+MSI、所有本机用户可管理共享账户、逐次授权更新等调整。此表是源码与证据审查快照，不能用“有按钮”“有配置字段”“有安装脚本”替代功能完成或实机验收。
 
 状态说明：**已验**仅指列明的模拟/单元边界；**实现**表示有后端实现，但仍有未执行的验收；**部分**表示存在实质缺口；**未实现**表示尚无完整执行逻辑；**待验**表示必须靠安装、系统或校园环境才能确认；**调整**表示后续用户决策改变原条目；**不纳入**对应原 P3。
@@ -7,12 +9,12 @@
 证据索引：
 
 - **E1**：`tests/e2e.py`，Windows x64 最终 release 的真实 CLI+IPC、独立 `--simulate` 引擎；10 组通过，报告 `.local/e2e/20261027-030635-9782f6b54c/report.json`。覆盖账户、环境配置保存/选择/移除、revision 冲突、注销持久暂停、重启、密码错误阻止重试/改密恢复、导入不能增加网络信任或清除暂停/阻止标记、停止后不启动真实引擎、JSON/Markdown Issue 报告/日志/SQLite 无合成密码。
-- **E2**：GUI `cargo check` 与 `clippy --all-targets -D warnings` 通过；13 项状态/隐私/通知策略单元测试通过，包括秘密 Debug、草稿 revision、保存中继续编辑、过期状态回包、维护与启动互斥、失联服务重启入口、未知网络一次性登录确认、原生通知持续/去重/频控/静态内容。另在用户允许的 03:00 后只读检查七页，并复核最终 release 的模拟标识，见 [GUI-SMOKE](GUI-SMOKE.md)。没有调用真实桌面通知或验证全部交互。
+- **E2**：GUI `cargo check` 与 `clippy --all-targets -D warnings` 通过；13 项状态/隐私/通知策略单元测试通过，包括秘密 Debug、草稿 revision、保存中继续编辑、过期状态回包、维护与启动互斥、失联服务重启入口、未知网络一次性登录确认、原生通知持续/去重/频控/静态内容。另在用户允许的 03:00 后只读检查七页，并复核最终 release 的模拟标识，见 [GUI-SMOKE](https://github.com/KJH-x/bitnet/blob/416d776/docs/GUI-SMOKE.md)。没有调用真实桌面通知或验证全部交互。
 - **G**：`crates/bitnet-gateway/tests/gateway.rs` 有 loopback HTTP 场景；不等于真实 BIT 网关验收。**R**：runtime 的 engine/history/updates 单元测试。**P**：platform 的 DPAPI/AES、接口与通知测试。引用测试源码不表示本轮已执行该平台的全部测试。
 - **I**：`installers/`、`scripts/package-*`、maintenance 源码；当前不能据此宣称已生成、签名、安装并验证所有目标包。
 - **R-cache / R-policy**：2026-10-27 额外直接复跑已验签前版缓存 6 项、更新策略 4 项测试，均通过；覆盖篡改/跨 scope/不兼容 API/schema/精确当前版本/缓存预算/路径边界，以及启动延迟/冷却/禁自动提权/无发布配置不联网。没有执行真实安装器。
-- **L1**：2026-10-31 用户授权的当前 Windows 路由器下游真实在线只读验证。正式 GatewayClient.status 绑定查询成功、原始 JSONP 回放六字段精确匹配、系统网卡与来源选路一致；结束仍在线且账号/IP/add_time 未变。无登录/注销/challenge、无引擎启动或凭据读取。官方门户静态 JS 证实字节/秒/余额映射，累计周期未定；独立 HTTP/DNS 健康参考正常，IPv6 未知。范围及脱敏证据见 [实网报告](LIVE-READONLY-2026-10-31.md)。
-- **Perf**：2026-10-27 最终 Windows x64 release 引擎隔离模拟 600 秒、300 样本，RSS 峰值 11.99 MiB、中位 11.94 MiB，CPU 均值 0.0234%/单逻辑核心；`.local/e2e/20261027-030625-b046cb8e37/benchmark.json`。最终二进制哈希与包摘要见 [验证记录](validation-2026-10-27.json)。不包含 GUI、真实网络、更新下载或长期运行。
+- **L1**：2026-10-31 用户授权的当前 Windows 路由器下游真实在线只读验证。正式 GatewayClient.status 绑定查询成功、原始 JSONP 回放六字段精确匹配、系统网卡与来源选路一致；结束仍在线且账号/IP/add_time 未变。无登录/注销/challenge、无引擎启动或凭据读取。官方门户静态 JS 证实字节/秒/余额映射，累计周期未定；独立 HTTP/DNS 健康参考正常，IPv6 未知。范围及脱敏证据见 [实网报告](https://github.com/KJH-x/bitnet/blob/416d776/docs/LIVE-READONLY-2026-10-31.md)。
+- **Perf**：2026-10-27 最终 Windows x64 release 引擎隔离模拟 600 秒、300 样本，RSS 峰值 11.99 MiB、中位 11.94 MiB，CPU 均值 0.0234%/单逻辑核心；`.local/e2e/20261027-030625-b046cb8e37/benchmark.json`。最终二进制哈希与包摘要见 [验证记录](https://github.com/KJH-x/bitnet/blob/416d776/docs/validation-2026-10-27.json)。不包含 GUI、真实网络、更新下载或长期运行。
 
 ## 本次补齐与剩余验收边界
 

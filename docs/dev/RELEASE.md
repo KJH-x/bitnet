@@ -2,7 +2,7 @@
 
 仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.6。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.2.5-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.2.6-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
@@ -51,7 +51,7 @@ macOS 最后一行改为 `DEVELOPMENT=1 sh scripts/package-macos.sh`。使用自
 
 Linux amd64 和 arm64 可额外生成 AppImage 和 RPM。准备 `squashfs-tools` 与 `rpm`，执行 `sh scripts/bootstrap-appimage.sh`，将输出的 `APPIMAGE_RUNTIME` 导出后以 `EXTRA_FORMATS=1` 执行相同的 Linux 打包命令。建议构建 AppImage 时使用 `OPENSSL_STATIC=1`。AppImage 使用固定的 [AppImage type-2 运行时 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108)，按架构校验 SHA-256。
 
-AppImage 内包含运行时的 [MIT 许可和静态依赖声明](../installers/linux/appimage-runtime.LICENSE)。运行时源码与构建配置位于 [AppImage/type2-runtime 20251108](https://github.com/AppImage/type2-runtime/tree/20251108)。
+AppImage 内包含运行时的 [MIT 许可和静态依赖声明](../../installers/linux/appimage-runtime.LICENSE)。运行时源码与构建配置位于 [AppImage/type2-runtime 20251108](https://github.com/AppImage/type2-runtime/tree/20251108)。
 
 macOS 同样原生构建，并额外生成 platform 的 `bitkeychain`。执行 `DEVELOPMENT=1 sh scripts/package-macos.sh` 生成 DMG+PKG。`CODESIGN_IDENTITY` 与 `INSTALLER_SIGN_IDENTITY` 分别控制可选程序与安装包签名。当前按免费分发约束保留项目 Minisign、自持签名与用户 Gatekeeper 手动允许路径，不承诺已获 Apple 信誉。Developer ID、公证和 stapling 是未来可选渠道；脚本不会绕过 Gatekeeper。
 
@@ -81,16 +81,24 @@ GitHub 的 `release.yml` 仅在精确匹配工作区版本的 `v<版本>` 标签
 
 ## 现有证据与待验收
 
-本机 Windows x64 已实际编译、构建 NSIS+双 MSI+免安装 ZIP，并通过 Minisign 自校验；只读 MSI 表确认 Client 为个人安装、Service 的 ALLUSERS=1、两个 UpgradeCode 独立、服务账户为 NT SERVICE\BitNet、启动参数 --service、数据目录为保护 DACL。四个程序的真实导入表均无 VCRUNTIME、MSVCP 或 api-ms-win-crt 额外运行库。Windows 平台 8 项测试通过，macOS x86_64 平台全部目标已交叉 check/clippy；交叉检查不代表真实 macOS 运行验收。
+Windows x64 0.2.6 开发包位于 `dist/BitNet-0.2.6-windows-x64/`，内含 Setup（26.75 MiB，内嵌三个 MSI）、便携 EXE（7.02 MiB）、ZIP（15.31 MiB）、`Client.msi`（12.73 MiB）、`ClientMachine.msi`（12.73 MiB）、`Service.msi`（2.24 MiB），以及 6 个 `.minisig`、`SHA256SUMS`、`build-info.json` 与 `build-source.json`。`SHA256SUMS` 6 行重算一致（Setup `5bb34f25…`、Portable `f10345cd…`、ZIP `a8ea4026…`、Client `24d43253…`、ClientMachine `82b782d3…`、Service `f33b1266…`），用开发公钥验证 6 个签名全部通过；`build-info.json` 记录 `version=0.2.6`、`renderer=vello-cpu`、`source_sha256=5dd113b6fdc658c19a0ecbbe78f80e7171e3881e9889fe5c199d09bc1c07ac73`（127 个应用输入）、`development=true`、`installation_tested=false`。
 
-WSL Ubuntu 24.04 amd64 已构建整个工作区 release，生成并签名 core/gui DEB 和个人 tar.gz。两平台构建源码指纹均为 `aec928fcb7bcd8e8e7a874bdcb76552c1e84392ecaf77077dcdbf374f205a90c`。只读解出 MSI、ZIP、DEB、tar 中的程序、许可文本、离线服务缓存，与 release 目标逐字节比对通过；DEB 中程序为 root:root/0755、许可与模板为 root:root/0644。Windows 的依赖声明收录 277 个包、198 份独立原文；Linux 收录 342 个包、242 份独立原文（含静态 OpenSSL），均启用严格检查且无缺失项。更新清单和源码归档脚本另行验证，不代表已发布公网。
+打包脚本在封装前执行 `inspect-windows-packages.ps1`，核对三包 ProductCode 互不相同、Client 为 per-user、ClientMachine 与 Service 为 per-machine、三个 UpgradeCode 分离、服务账户为 `NT SERVICE\BitNet`、启动参数 `--service`、`DesktopShortcut` 特性与 RemoveUserStartup 条件，并比对两个客户端包的文件清单一致；任一项不符即中止打包，因此本包能生成即表示这些只读检查通过。四个程序的真实导入表均无 VCRUNTIME、MSVCP 或 api-ms-win-crt 额外运行库。
 
-仍须在可销毁环境验证首次安装、取消 UAC、离线启用、修复、升级、保留数据卸载、服务身份 DPAPI 跨重启、恢复动作、Linux 249 DynamicUser 凭据交付、i386运行、macOS Keychain/launchd/签名，以及无校园认证副作用的长时间稳定性。已有构建产物不代表这些用例已通过。
+门禁：`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -D warnings`、`cargo test --locked --workspace`（235 通过、4 忽略）在 Windows x64 全部通过。
+
+仍须在可销毁环境验证：首次安装的两种模式、只装个人模式后再启用系统后台、取消 UAC、进程确认后跨会话前端恢复、修复、升级保留数据与启动项、配置规整后的回退、保留数据卸载、服务身份 DPAPI 跨重启、恢复动作、Linux 249 DynamicUser 凭据交付、i386 运行、macOS Keychain/launchd/签名，以及无校园认证副作用的长时间稳定性。已有构建产物不代表这些用例已通过。
+
+### 历史证据（0.2.2–0.2.4）
+
+Windows x64 0.2.4 曾通过只读 MSI 表检查与四程序导入表检查，并验证当时双 MSI 的 UpgradeCode 分离；该结论不自动覆盖 0.2.6 的三包结构与新建的 per-machine 客户端包。
+
+WSL Ubuntu 24.04 amd64 已构建整个工作区 release，生成并签名 core/gui DEB 和个人 tar.gz，当时记录的源码指纹为 `aec928fcb7bcd8e8e7a874bdcb76552c1e84392ecaf77077dcdbf374f205a90c`。只读解出 MSI、ZIP、DEB、tar 中的程序、许可文本、离线服务缓存，与 release 目标逐字节比对通过；DEB 中程序为 root:root/0755、许可与模板为 root:root/0644。Windows 的依赖声明收录 277 个包、198 份独立原文；Linux 收录 342 个包、242 份独立原文（含静态 OpenSSL），均启用严格检查且无缺失项。更新清单和源码归档脚本另行验证，不代表已发布公网。0.2.6 未重新构建 Linux 与 macOS 包。
 
 ### 本轮源码指纹修正
 
-初次构建记录 `aec928fc…` 共 54 文件，其中误含忽略目录内 4 个未参与正式构建的 GUI 预览文件。最终源码归档仅含实际 50 个应用输入，规范化指纹为 `f7a7043c82b3f1f6626b549979bda70e7d717674e40dcce9741ff1344aeca0e8`。指纹脚本已排除临时目录并固定跨系统排序，新增 3 项回归测试通过。原构建元数据保留，完整逐文件哈希、排除理由与包哈希映射见 [来源记录](build-source-provenance.json)。本轮只修正打包工具与证据口径，未改应用源码、二进制或安装包字节；不以改写历史指纹替代重新构建。
+初次构建记录 `aec928fc…` 共 54 文件，其中误含忽略目录内 4 个未参与正式构建的 GUI 预览文件。最终源码归档仅含实际 50 个应用输入，规范化指纹为 `f7a7043c82b3f1f6626b549979bda70e7d717674e40dcce9741ff1344aeca0e8`。指纹脚本已排除临时目录并固定跨系统排序，新增 3 项回归测试通过。原构建元数据保留，完整逐文件哈希、排除理由与包哈希映射见 [来源记录](https://github.com/KJH-x/bitnet/blob/416d776/docs/build-source-provenance.json)。本轮只修正打包工具与证据口径，未改应用源码、二进制或安装包字节；不以改写历史指纹替代重新构建。
 
 ### 2026-10-31 实网只读验证修订
 
-当前在线接口已通过正式绑定查询及原始响应回放验证；详见 [实网报告](LIVE-READONLY-2026-10-31.md)。本轮仅修正 GUI 对校方累计流量/时长的措辞，没有修改登录、注销或自动认证策略。旧发行文件逐字节保留在 `dist/archive/20261027/`，新构建与审计另行记录；不把旧版性能/视觉证据改写成新功能测试。原始实网响应与身份信息只保存在忽略的私有目录，不随任何包或源码发布。
+当前在线接口已通过正式绑定查询及原始响应回放验证；详见 [实网报告](https://github.com/KJH-x/bitnet/blob/416d776/docs/LIVE-READONLY-2026-10-31.md)。本轮仅修正 GUI 对校方累计流量/时长的措辞，没有修改登录、注销或自动认证策略。当时的旧发行文件已不在 `dist/` 中保留，需要比对时按对应提交重新构建；不把旧版性能/视觉证据改写成新功能测试。原始实网响应与身份信息只保存在忽略的私有目录，不随任何包或源码发布。

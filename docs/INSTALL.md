@@ -1,22 +1,49 @@
 # 安装与维护
 
-当前产物使用开发签名密钥，供验收。Windows x64 已实际构建双 MSI、NSIS 和免安装 ZIP；Ubuntu 24.04 amd64 已构建 DEB 与个人压缩包，并验证项目签名。没有在开发者主机安装、注册服务或执行校园网认证。Ubuntu 22.04、其他架构及 macOS 的实际支持仍以 CI、隔离虚拟机和真机验收为准。
+当前产物使用开发签名密钥，供验收。Windows x64 已实际构建三个 MSI（per-user 客户端、per-machine 客户端、per-machine 系统后台）、NSIS 安装器和免安装 ZIP，Ubuntu 24.04 amd64 已构建 DEB 与个人压缩包，并验证项目签名。没有在开发者主机安装、注册服务或执行校园网认证。Ubuntu 22.04、其他架构及 macOS 的实际支持仍以 CI、隔离虚拟机和真机验收为准。
 
 ## Windows
 
-普通用户运行 `BitNetSetup-<版本>-windows-<架构>.exe`。默认安装桌面界面、CLI、TUI、Web 日志查看器、个人引擎和维护工具到 `%LOCALAPPDATA%\Programs\BitNet`。选择后台服务时才请求系统授权；取消授权会保留已成功安装的客户端。完成页可直接启动界面。个人数据位于 `%LOCALAPPDATA%\BitNet`，与程序文件分开。程序采用静态 CRT，不要求另装 VC++ 运行库。
+普通用户运行 `BitNetSetup-<版本>-windows-<架构>.exe`。安装器以普通用户权限启动，只有系统后台相关动作才逐次请求管理员授权。
 
-命令行程序未写入全局 PATH。可在 PowerShell 使用 `& "$env:LOCALAPPDATA\Programs\BitNet\bitctl.exe" status`，或进入安装目录运行 `.\bitnet-tui.exe`。免安装 ZIP 提供同一组程序、许可文本及已签名的离线服务缓存。默认数据仍在 AppData。需要独立数据目录时，在启动前设置 `BITNET_DATA_DIR` 为绝对路径，只影响个人模式。
+### 安装模式
 
-无人值守服务独立安装到 Program Files，固定服务名 `BitNet`，身份为 `NT SERVICE\BitNet`，系统数据位于 `%ProgramData%\BitNet`。凭据用该身份的用户范围 DPAPI 加密，数据 ACL 只允许服务身份、SYSTEM 与 Administrators。客户端和服务具有独立 MSI ProductCode、UpgradeCode 与文件组件；卸载程序不删除账号数据。
+| 模式 | 静默参数 | 结果 |
+| --- | --- | --- |
+| 为所有人安装（推荐） | `/MODE=service` | per-machine 客户端与系统后台服务；Windows 登录前即可连网；系统动作按次授权 |
+| 仅为自己安装（公用电脑适用） | `/MODE=user` | per-user 客户端与个人引擎；登录 Windows 后才能连网；不注册服务 |
 
-静默安装客户端：
+首装时在模式页选择，之后可在界面的「后台服务」页启用或移除系统后台。静默安装必须显式给出 `/MODE`，省略时以状态码 2 退出；`/MODE` 与已安装模式不一致时安装器拒绝继续，并提示应使用的值。
+
+### 页面流程
+
+新装：欢迎 → 安装模式 → 组件确认（只读，说明当前模式必须或无需系统后台）→ 复制文件 → 完成。
+
+已有安装：欢迎 → 升级或修复确认（显示已装版本与安装包版本）→ 发现运行实例时的进程确认 → 复制文件 → 完成。升级与修复跳过模式页和组件页，沿用已安装模式。
+
+完成页默认勾选全部选项：打开界面、启动后台服务（仅系统后台模式）、开机自启、添加桌面快捷方式。开机自启在系统后台模式下设置服务启动类型，在个人模式下设置当前用户的登录启动项，界面不区分这两种情况。静默安装不打开界面，其余完成动作照常执行。发现运行实例时先列出将被关闭的进程，确认后由安装器关闭再替换文件；涉及其他登录会话的图形前端时，安装器在停止前说明该会话无法自动恢复。
+
+### 产物与权限边界
+
+`Client.msi` 安装到当前用户 `%LOCALAPPDATA%\Programs\BitNet`，`ClientMachine.msi` 安装到 Program Files（与 Client 同一源文件，`Scope=perMachine`、`ALLUSERS=1`、安装相同文件），`Service.msi` 安装固定服务名 `BitNet`，身份为 `NT SERVICE\BitNet`，系统数据位于 `%ProgramData%\BitNet`。三者 ProductCode 与 UpgradeCode 各自独立；Setup 内嵌三个 MSI 及其签名，发行目录同时提供独立 MSI。个人数据位于 `%LOCALAPPDATA%\BitNet`，与程序文件分开。程序采用静态 CRT，不要求另装 VC++ 运行库。
+
+安装、升级和修复由固定维护动作执行，安装器本身不直接调用 `msiexec` 提权：预检用只读的 `bitmaint --scope user --action setup-probe` 取已装版本、组件、运行实例与服务状态，安装阶段用 `setup-install --mode user|service`，完成阶段用 `setup-finish --mode … --desktop/--launch/--autostart/--start-service`。动作清单与其他维护命令见 [安装维护与签名更新](dev/UPDATES.md)。
+
+升级保留账户、设置、历史与启动项。升级前安装器把旧配置按当前字段白名单规整：保留有效字段，丢弃已删除字段与未知键，并在回退副本中保留原字节；缺少本次涉及的前版安装包时停在预检。降级需要显式回退计划，普通升级路径拒绝较旧版本。
 
 ```powershell
-.\BitNetSetup-0.1.0-windows-x64.exe /S /MODE=user
+# 静默安装为个人模式（无需管理员）
+.\BitNetSetup-0.2.6-windows-x64.exe /S /MODE=user
+
+# 静默安装为系统后台模式（调用者需已具备管理员权限）
+.\BitNetSetup-0.2.6-windows-x64.exe /S /MODE=service
 ```
 
-静默安装客户端及后台服务使用 `/S /MODE=service`，调用者须已有管理员权限；静默模式不会弹出授权框。非静默安装也可稍后在界面启用服务。标准退出码 0 表示成功，3010 表示需重启；服务步骤失败时返回失败码，客户端仍保留。
+标准退出码 0 表示成功，3010 表示需要重启；服务步骤失败时返回失败码，已安装的客户端保留。
+
+命令行程序未写入全局 PATH。可在 PowerShell 使用 `& "$env:LOCALAPPDATA\Programs\BitNet\bitctl.exe" status`，或进入安装目录运行 `.\bitnet-tui.exe`。免安装 ZIP 提供同一组程序、许可文本及已签名的离线服务缓存；默认数据仍在 AppData。需要独立数据目录时，在启动前把 `BITNET_DATA_DIR` 设为绝对路径，只影响个人模式。
+
+系统后台的凭据用该服务身份的用户范围 DPAPI 加密，数据 ACL 只允许服务身份、SYSTEM 与 Administrators。客户端与后台各自有独立的 ProductCode、UpgradeCode 与文件组件；卸载程序默认不删除账号数据。
 
 `Client.msi` 内缓存 `packages/Service.msi` 和 `Service.msi.minisig`，离线可启用服务。维护工具用编译公钥验证缓存，提权后复制到管理员保护的暂存目录再次验证，再调用系统 MSI。不可用、损坏或缺少签名时拒绝安装。
 
