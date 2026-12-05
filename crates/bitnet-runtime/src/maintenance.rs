@@ -3,6 +3,8 @@
 mod ipv6;
 #[path = "updates.rs"]
 pub mod updates;
+#[cfg(windows)]
+pub mod windows_setup;
 use bitnet_core::{AppError, ErrorCode, NetworkInterface, Scope};
 use fs2::FileExt;
 pub use ipv6::{
@@ -1688,6 +1690,8 @@ struct Staging {
     directory: PathBuf,
     root: PathBuf,
     _lock: File,
+    #[cfg(windows)]
+    retain: bool,
 }
 impl Staging {
     fn new(scope: Scope) -> Result<Self, AppError> {
@@ -1744,6 +1748,8 @@ impl Staging {
                         directory,
                         root,
                         _lock: lock,
+                        #[cfg(windows)]
+                        retain: false,
                     })
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
@@ -1763,6 +1769,10 @@ impl Staging {
 }
 impl Drop for Staging {
     fn drop(&mut self) {
+        #[cfg(windows)]
+        if self.retain {
+            return;
+        }
         if let (Ok(root), Ok(directory)) = (self.root.canonicalize(), self.directory.canonicalize())
         {
             if directory.parent() == Some(root.as_path())
@@ -1841,7 +1851,7 @@ fn set_autostart(gui: bool, enabled: bool) -> Result<MaintenanceResult, AppError
         "top.nsapi.bitnet.engine"
     };
     let executable = sibling(match (gui, cfg!(windows)) {
-        (true, true) => "bitnet-gui.exe",
+        (true, true) => "bitnet-tray.exe",
         (false, true) => "bitengine.exe",
         (true, false) => "bitnet-gui",
         (false, false) => "bitengine",

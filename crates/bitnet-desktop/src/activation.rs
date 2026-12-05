@@ -1,4 +1,4 @@
-use std::{io, time::Duration};
+use std::{borrow::Cow, io, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
     sync::mpsc,
@@ -39,20 +39,49 @@ pub enum Intent {
     Toggle,
     Quit,
     EnableAutomatic,
+    #[cfg(windows)]
+    Startup(StartupRequest),
+}
+
+#[cfg(windows)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StartupRequest {
+    pub system: bool,
+    pub hidden: bool,
+    pub enable_automatic: bool,
 }
 
 impl Intent {
-    fn as_line(self) -> &'static [u8] {
-        match self {
+    fn as_line(self) -> Cow<'static, [u8]> {
+        let line: &'static [u8] = match self {
             Self::Probe => b"PING\n",
             Self::Show => b"SHOW\n",
             Self::Toggle => b"TOGGLE\n",
             Self::Quit => b"QUIT\n",
             Self::EnableAutomatic => b"AUTOMATIC\n",
-        }
+            #[cfg(windows)]
+            Self::Startup(startup) => {
+                let mut line = b"START 000\n".to_vec();
+                line[6] += u8::from(startup.system);
+                line[7] += u8::from(startup.hidden);
+                line[8] += u8::from(startup.enable_automatic);
+                return Cow::Owned(line);
+            }
+        };
+        Cow::Borrowed(line)
     }
 
     fn decode(bytes: &[u8]) -> io::Result<Self> {
+        #[cfg(windows)]
+        if let [system @ (b'0' | b'1'), hidden @ (b'0' | b'1'), automatic @ (b'0' | b'1'), b'\n'] =
+            bytes.strip_prefix(b"START ").unwrap_or_default()
+        {
+            return Ok(Self::Startup(StartupRequest {
+                system: *system == b'1',
+                hidden: *hidden == b'1',
+                enable_automatic: *automatic == b'1',
+            }));
+        }
         [
             Self::Probe,
             Self::Show,
@@ -61,13 +90,16 @@ impl Intent {
             Self::EnableAutomatic,
         ]
         .into_iter()
-        .find(|intent| intent.as_line() == bytes)
+        .find(|intent| intent.as_line().as_ref() == bytes)
         .ok_or_else(|| io::ErrorKind::InvalidData.into())
     }
 
     #[cfg(windows)]
     fn foreground(self) -> bool {
-        matches!(self, Self::Show | Self::Toggle | Self::EnableAutomatic)
+        matches!(
+            self,
+            Self::Show | Self::Toggle | Self::EnableAutomatic | Self::Startup(_)
+        )
     }
 }
 
@@ -195,5 +227,28 @@ fn decode_reply(reply: &[u8], intent: Intent, pid: Option<u32>) -> io::Result<bo
         Ok(true)
     } else {
         Err(io::ErrorKind::InvalidData.into())
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn startup_activation_preserves_each_flag_and_rejects_other_arguments() {
+        for system in [false, true] {
+            for hidden in [false, true] {
+                for enable_automatic in [false, true] {
+                    let intent = Intent::Startup(StartupRequest {
+                        system,
+                        hidden,
+                        enable_automatic,
+                    });
+                    assert_eq!(Intent::decode(intent.as_line().as_ref()).unwrap(), intent);
+                }
+            }
+        }
+        assert!(Intent::decode(b"START 012\n").is_err());
+        assert!(Intent::decode(b"START --run command\n").is_err());
     }
 }

@@ -679,7 +679,7 @@ impl App {
             )
         } else {
             self.t(
-                "将当前已应用的网关、网卡、账户和规则保存为环境。",
+                "将当前已应用的网关、网卡、账号和规则保存为环境。",
                 "Capture the applied gateway, adapter, account, and rules.",
             )
         };
@@ -914,7 +914,7 @@ impl App {
             "{} · SSID {} · {} {}",
             item.priority,
             item.ssid.as_deref().unwrap_or("*"),
-            self.t("账户", "Account"),
+            self.t("账号", "Account"),
             item.account_id
                 .as_deref()
                 .unwrap_or_else(|| self.t("当前", "Selected")),
@@ -1007,7 +1007,7 @@ impl App {
                     )
                     .on_input(Message::RuleGatewayChanged),
                     super::input(
-                        self.t("账户 ID（可空）", "Account ID (optional)"),
+                        self.t("账号 ID（可空）", "Account ID (optional)"),
                         &self.rule.account_id
                     )
                     .on_input(Message::RuleAccountChanged),
@@ -1025,7 +1025,7 @@ impl App {
                         account_options,
                         account_label,
                     )
-                    .placeholder(self.t("选择已保存账户", "Choose saved account"))
+                    .placeholder(self.t("选择已保存账号", "Choose saved account"))
                     .on_select(Message::RuleAccountChanged)
                     .style(design::picker),
                 ]

@@ -1,6 +1,6 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.5。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.6。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
 输出目录形如 `dist/BitNet-0.2.5-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
 
@@ -28,7 +28,9 @@ WiX 固定源码 v7.0.0、提交 `b8977d6f88e7b68e000bac226a2814f236770570`。�
 
 `-Development` 在 `.local/release-keys` 生成仅供验收的测试密钥，限制目录 ACL，不输出私钥。禁止将该密钥或开发签名包当正式发布。正式构建使用外部提供的 `BITNET_RELEASE_SECRET_KEY_FILE`、`BITNET_RELEASE_PUBLIC_KEY_FILE`，不加 Development；私钥不进入仓库、安装包或日志。CI 可从受保护 secrets 临时写入这些路径，完成后销毁 runner。`.cargo/config.toml` 将静态 CRT 限定于 Windows MSVC 目标；打包会审查四个程序的导入表，若仍依赖独立 VCRUNTIME/MSVCP/UCRT 则失败。
 
-打包先把公钥编译进四个程序，构建 Service MSI，再对最终 MSI 原始字节签名，最后把 MSI 与 `.minisig` 嵌入 Client MSI，封装 NSIS。没有二进制自包含哈希循环。`-SkipBuild` 仅复用已带同一公钥的产物，脚本会检查维护程序中是否存在该公钥。
+Windows 打包先把公钥编译进维护工具并构建、签名 `Service.msi`。`Client.msi` 安装给当前用户，`ClientMachine.msi` 安装给所有用户。两者各自签名并保留同一份已签名的离线服务包。Setup 内嵌三个 MSI 及其签名，独立 MSI 同时随发行包发布。`-SkipBuild` 仅复用已带同一公钥并通过源码指纹校验的产物。
+
+Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿用已安装的模式。Setup 在事务前把用于回退的 MSI 及签名复制到受保护的暂存目录，并核对产品标识与版本。旧 Setup 尚未缓存前版安装包时，将对应的旧包及 `.minisig` 放在 Setup 同目录的 `rollback` 下，按产品分别命名为 `Client.msi`、`ClientMachine.msi` 和 `Service.msi`。缺少本次涉及的前版资料时，Setup 停在预检阶段。
 
 ## Linux 与 macOS
 
@@ -59,7 +61,7 @@ Linux 使用项目 `build/` 内唯一 stage；macOS stage 已存在时拒绝覆�
 
 `scripts/source-archive.ps1` 从已提交的 HEAD 生成源码压缩包；当前未提交开发快照可显式使用 `-WorkingTree`，只枚举未被 Git 忽略的文件并使用单独快照名称。应用构建前后对 Cargo、项目编译配置和 crates 内容计算源指纹，变化时拒绝封包；`build-info.json` 或 `build-source.json` 保留对应指纹。
 
-`release-manifest.py` 接受 JSON 数组 spec，每项包含 `path/platform/arch/kind`，可用 `filename` 指定发布时唯一文件名。清单仅放自动更新包，不放 Setup EXE、DMG、完整组合 PKG 或源码等人工下载条目。使用 canonical 架构 `x86/x86_64/aarch64`；Windows kind 为 `client-msi/service-msi`，Linux 为 `core-deb/gui-deb`，macOS 为 `client-pkg/service-pkg`。多个架构的 Service.msi 发布前必须用不同文件名，客户端缓存仍固定为 `packages/Service.msi`。
+`release-manifest.py` 接受 JSON 数组 spec，每项包含 `path/platform/arch/kind`，可用 `filename` 指定发布时唯一文件名。架构使用 `x86/x86_64/aarch64`。自动更新清单的 Windows kind 为 `client-msi/service-msi`，Linux 为 `core-deb/gui-deb`，macOS 为 `client-pkg/service-pkg`。Windows 全用户客户端通过发行页的已签名 Setup 更新，`ClientMachine.msi` 作为独立签名资产供安装和回退。各架构的文件名独立，客户端内的离线缓存路径为 `packages/Service.msi`。
 
 ```sh
 python scripts/release-manifest.py --spec release-assets.json --version 0.1.0 --base-url https://downloads.example.test/0.1.0 --out dist/publish

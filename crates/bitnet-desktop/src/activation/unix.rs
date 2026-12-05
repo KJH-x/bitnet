@@ -179,7 +179,7 @@ async fn send(path: &Path, intent: Intent) -> io::Result<bool> {
     if peer.uid() != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    stream.write_all(intent.as_line()).await?;
+    stream.write_all(intent.as_line().as_ref()).await?;
     decode_reply(
         &read_line(&mut stream).await?,
         intent,

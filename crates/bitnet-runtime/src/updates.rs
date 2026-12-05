@@ -319,6 +319,13 @@ impl Manifest {
     }
 
     pub fn assets_for_install(&self, scope: Scope) -> Result<Vec<&Asset>, AppError> {
+        #[cfg(windows)]
+        if windows_machine_client() {
+            return Err(fail(
+                ErrorCode::Unavailable,
+                "Use the signed BitNet Setup to update or roll back the all-users installation",
+            ));
+        }
         self.assets_for_target(scope, std::env::consts::OS, std::env::consts::ARCH)
     }
 
@@ -382,6 +389,35 @@ impl Manifest {
         }
         Ok(selected)
     }
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_machine_client() -> bool {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt, ptr};
+    use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+
+    let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) else {
+        return false;
+    };
+    let mut path = [0u16; 1024];
+    let mut bytes = std::mem::size_of_val(&path) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            super::wide("Software\\BitNet").as_ptr(),
+            super::wide("ClientInstallDir").as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            path.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    if result != 0 || bytes <= 2 || !bytes.is_multiple_of(2) {
+        return false;
+    }
+    let directory = OsString::from_wide(&path[..bytes as usize / 2 - 1]);
+    std::fs::canonicalize(directory)
+        .is_ok_and(|directory| executable.parent() == Some(directory.as_path()))
 }
 
 fn https_url(value: &str) -> Result<Url, AppError> {

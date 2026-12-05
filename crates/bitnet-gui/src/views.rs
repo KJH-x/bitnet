@@ -710,7 +710,7 @@ impl App {
         };
         let body = column![
             text(self.t(
-                "请确认这是校园网。信任后，BitNet 会在此网络用已保存的账户登录。",
+                "请确认这是校园网。信任后，BitNet 会在此网络用已保存的账号登录。",
                 "Make sure this is your campus network. Once trusted, BitNet can sign in here with a saved account.",
             ))
             .size(d.typography.body)
@@ -1430,7 +1430,7 @@ impl App {
             );
             if !snapshot.accounts.is_empty() {
                 actions = actions.push(
-                    action_button(self.t("使用已保存账户", "Use saved account"), width)
+                    action_button(self.t("使用已保存账号", "Use saved account"), width)
                         .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
                         .style(design::flat_button),
                 );
@@ -1824,7 +1824,7 @@ impl App {
                     .unwrap_or_else(|| "—".into()),
             ))
             .push(pair(
-                self.t("账户余额", "Balance"),
+                self.t("账号余额", "Balance"),
                 snapshot
                     .session
                     .balance
@@ -1845,7 +1845,7 @@ impl App {
                     button(self.t("打开诊断", "Open diagnostics"))
                         .on_press(Message::Navigate(Page::Diagnostics))
                         .style(action_style),
-                    button(self.t("账户管理", "Manage accounts"))
+                    button(self.t("账号管理", "Manage accounts"))
                         .on_press(Message::Navigate(Page::Accounts))
                         .style(action_style),
                 ]
@@ -1937,7 +1937,7 @@ impl App {
         if accounts.is_empty() {
             rows = rows.push(
                 container(
-                    text(self.t("尚未保存账户", "No saved accounts"))
+                    text(self.t("尚未保存账号", "No saved accounts"))
                         .size(d.typography.body)
                         .style(design::text_style(design::muted)),
                 )
@@ -1972,7 +1972,7 @@ impl App {
                 .into()
             } else {
                 let label = if is_current {
-                    self.t("登录此账户", "Sign in")
+                    self.t("登录此账号", "Sign in")
                 } else {
                     self.t("设为当前", "Set current")
                 };
@@ -2012,7 +2012,7 @@ impl App {
         }
 
         let heading = row![
-            text(self.t("已保存账户", "Saved accounts"))
+            text(self.t("已保存账号", "Saved accounts"))
                 .size(d.typography.section_title)
                 .font(design::family_medium())
                 .width(Length::Fill),
@@ -2155,7 +2155,7 @@ impl App {
         );
 
         self.dialog(
-            self.t("添加校园账户", "Add campus account"),
+            self.t("添加校园账号", "Add campus account"),
             body.into(),
             Message::AccountCancel,
             560,
@@ -2825,27 +2825,27 @@ impl App {
                 self.ipv6_repair_label(&request.action),
                 self.ipv6_repair_confirmation(&request.action),
             ),
-            Confirmation::DeleteProfile(_) => (self.t("删除保存的认证环境？", "Delete this authentication profile?"), self.t("删除该环境快照，不删除账户密码。实际使用的认证目标和当前会话由引擎按统一规则处理。", "Remove this saved profile without deleting account passwords. The engine applies its shared rules to the active configuration and session.")),
+            Confirmation::DeleteProfile(_) => (self.t("删除保存的认证环境？", "Delete this authentication profile?"), self.t("删除该环境快照，不删除账号密码。实际使用的认证目标和当前会话由引擎按统一规则处理。", "Remove this saved profile without deleting account passwords. The engine applies its shared rules to the active configuration and session.")),
             Confirmation::LoginOnce => (self.t("只在当前网络登录一次？", "Connect once on this untrusted network?"), self.t("确认当前网络和认证目标由你信任。本次操作会发送认证材料，但不会保存长期网络信任；后续自动认证仍需明确“信任当前网络”。HTTP 门户无法提供加密的服务器身份保证。", "Confirm that you trust this network and authentication endpoint. This sends authentication material once without saving network trust. Automatic authentication still requires trusting the network. An HTTP portal provides no cryptographic server identity guarantee.")),
             Confirmation::TemporaryLogin { .. } => (self.t("确认仅登录本次？", "Confirm this one-time sign-in?"), self.t("请确认下方网卡和网关属于校园网。凭据只用于此次登录。", "Confirm the adapter and gateway belong to the campus network. Your credentials are used for this sign-in only.")),
             Confirmation::EnableAutomatic { .. } => (self.t("信任当前网络并启用自动认证？", "Trust this network and enable automatic authentication?"), self.t("确认这是校园认证网络。启用后，BitNet 会在已信任的网络自动登录。", "Confirm that this is the campus authentication network. BitNet will then sign in automatically on trusted networks.")),
             Confirmation::SwitchAccount(_) => (
-                self.t("切换校园网账户？", "Switch campus account?"),
+                self.t("切换校园网账号？", "Switch campus account?"),
                 self.t(
-                    "将退出当前账户并使用下方已保存的账户登录。远程桌面可能因此断开。",
+                    "将退出当前账号并使用下方已保存的账号登录。远程桌面可能因此断开。",
                     "Sign out of the current account and connect with the saved account below. Remote Desktop may disconnect.",
                 ),
             ),
             Confirmation::Logout => (self.t("确认注销校园网？", "Disconnect the campus session?"), self.t("可能影响共享这个认证会话的设备。注销后自动认证保持暂停，直到你主动恢复。", "Devices sharing this session may lose connectivity. Automatic authentication stays paused until you resume it.")),
             Confirmation::ForceLogin => (self.t("强制重新认证？", "Force reauthentication?"), self.t("将执行完整的重新认证流程，可能影响共享连接。", "A full reauthentication may affect devices sharing this connection.")),
             Confirmation::DeleteAccount { unlock_at: Some(_), .. } => (
-                self.t("删除当前使用的账户？", "Delete the current account?"),
+                self.t("删除当前使用的账号？", "Delete the current account?"),
                 self.t(
-                    "建议先登录新账户，或将另一个已保存的账户设为当前。删除此账户会一并移除已保存的密码，当前网络会话会继续保持。5 秒后可忽略此提示并继续删除。",
+                    "建议先登录新账号，或将另一个已保存的账号设为当前。删除此账号会一并移除已保存的密码，当前网络会话会继续保持。5 秒后可忽略此提示并继续删除。",
                     "Sign in with a new account or set another saved account as current first. Deleting this account removes its saved password and leaves the current network session active. You can continue deleting after 5 seconds.",
                 ),
             ),
-            Confirmation::DeleteAccount { .. } => (self.t("删除保存的账户？", "Delete the saved account?"), self.t("账户及保存的密码将被删除。不会自动注销当前网络会话。", "The account and saved password will be removed. The current network session is not disconnected automatically.")),
+            Confirmation::DeleteAccount { .. } => (self.t("删除保存的账号？", "Delete the saved account?"), self.t("账号及保存的密码将被删除。不会自动注销当前网络会话。", "The account and saved password will be removed. The current network session is not disconnected automatically.")),
             Confirmation::DeleteRule(_) => (self.t("删除网络规则？", "Delete this network rule?"), self.t("更改将立即保存，之后的自动认证使用剩余规则。", "This change is saved immediately. Future authentication uses the remaining rules.")),
             Confirmation::ClearLogs { .. } => (self.t("清除诊断日志？", "Clear diagnostic logs?"), self.t("清除已写入本机的诊断日志。连接历史和运行统计仍可查看。", "Clear the diagnostic log files on this computer. Connection history and statistics stay available.")),
             Confirmation::Maintenance(action) => match action {
@@ -2861,7 +2861,7 @@ impl App {
                 MaintenanceAction::ServiceRemove { .. } => (
                     self.t("卸载系统后台？", "Remove the system service?"),
                     self.t(
-                        "系统后台会停止并卸载。保留已有设置和已保存的账户。此操作需要管理员确认。",
+                        "系统后台会停止并卸载。保留已有设置和已保存的账号。此操作需要管理员确认。",
                         "The system service will be stopped and removed. Your settings and saved accounts are kept. This change requires administrator approval.",
                     ),
                 ),

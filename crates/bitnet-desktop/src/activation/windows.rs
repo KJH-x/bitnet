@@ -281,7 +281,7 @@ async fn notify(names: &Names, intent: Intent, retry: bool) -> io::Result<bool> 
         // Best effort: the shell may restrict foreground activation.
         unsafe { AllowSetForegroundWindow(pid) };
     }
-    pipe.write_all(intent.as_line()).await?;
+    pipe.write_all(intent.as_line().as_ref()).await?;
     decode_reply(&read_line(&mut pipe).await?, intent, Some(pid))
 }
 

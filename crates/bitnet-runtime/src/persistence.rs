@@ -6,15 +6,28 @@ use std::{
     sync::atomic::{AtomicU64, Ordering},
 };
 
+mod setup_settings;
+pub(crate) use setup_settings::{
+    accept_setup_settings, has_setup_settings_backup, setup_settings_ready,
+};
+pub use setup_settings::{
+    mark_setup_settings_complete, prepare_setup_settings, SetupSettingsBackup,
+};
+
+const MAX_SETTINGS_BYTES: usize = 1024 * 1024;
+
 pub fn read_settings(path: &Path) -> Result<Settings, AppError> {
     if !path.exists() {
         return Ok(Settings::default());
     }
     let mut bytes = Vec::new();
     fs::File::open(path)
-        .and_then(|file| file.take(1024 * 1024 + 1).read_to_end(&mut bytes))
+        .and_then(|file| {
+            file.take(MAX_SETTINGS_BYTES as u64 + 1)
+                .read_to_end(&mut bytes)
+        })
         .map_err(|_| AppError::new(ErrorCode::Unavailable, "无法读取设置文件"))?;
-    if bytes.len() > 1024 * 1024 {
+    if bytes.len() > MAX_SETTINGS_BYTES {
         return Err(AppError::new(ErrorCode::InvalidInput, "设置文件过大"));
     }
     let value: Settings = serde_json::from_slice(&bytes).map_err(|_| {

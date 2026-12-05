@@ -81,7 +81,7 @@ pub fn desktop_update_path() -> DesktopUpdatePath {
     }
     #[cfg(windows)]
     {
-        if UpdateConfig::configured() {
+        if UpdateConfig::configured() && !crate::maintenance::updates::windows_machine_client() {
             SignedInstaller
         } else {
             ReleaseDownloads

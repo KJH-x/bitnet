@@ -6,6 +6,8 @@ pub mod notifications;
 pub mod restart;
 pub mod tray;
 
+#[cfg(windows)]
+pub use activation::StartupRequest;
 pub use activation::{
     acquire, activation_retryable, request, show_startup_error, Incoming, Intent, Launch, Role,
 };
@@ -70,6 +72,56 @@ pub fn launch_sibling(name: &str, arguments: &[&str]) -> io::Result<Child> {
         command.process_group(0);
     }
     command.spawn()
+}
+
+/// A Windows shortcut starts a launcher, then the tray owns the real window.
+#[cfg(windows)]
+pub fn launch_through_tray(startup: StartupRequest) -> io::Result<()> {
+    let preview = preview_only();
+    let deadline = Instant::now() + Duration::from_secs(4);
+    let mut started = false;
+    loop {
+        match request(Role::Tray, Intent::Startup(startup), preview) {
+            Ok(true) => break,
+            Err(error) if no_endpoint(&error) && !started => {
+                launch_sibling("bitnet-tray", &[])?;
+                started = true;
+            }
+            Ok(false) => {}
+            Err(error) if activation_retryable(&error) || no_endpoint(&error) => {}
+            Err(error) => return Err(error),
+        }
+        if Instant::now() >= deadline {
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        thread::sleep(Duration::from_millis(40));
+    }
+
+    // A startup that was requested to stay hidden may legitimately have no
+    // window. For an explicit open, report a failed spawn to the launcher.
+    if !startup.hidden {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match request(Role::Gui, Intent::Probe, preview) {
+                Ok(true) => break,
+                Ok(false) => {}
+                Err(error) if activation_retryable(&error) || no_endpoint(&error) => {}
+                Err(error) => return Err(error),
+            }
+            if Instant::now() >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+    Ok(())
+}
+
+fn no_endpoint(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+    )
 }
 
 /// Probe the current graphical session, starting a helper when none owns it.

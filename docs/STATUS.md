@@ -1,5 +1,11 @@
 # 实现与验收状态
 
+## Windows 安装器与桌面生命周期
+
+- Windows 托盘统一启动 GUI。首次打开及隐藏后再次唤出时，GUI 的父进程均为 `bitnet-tray`。托盘退出等待 GUI 正常结束。Windows 隔离桌面验证四种启动入口和 26 次关闭重开，Linux GUI 与托盘通过编译检查。
+- Setup 区分个人客户端、全用户客户端和系统服务的 MSI 注册。安装与修复路径核对版本和签名，已有安装沿用当前模式，首装分别控制立即启动服务与开机自启。进程确认绑定已验证的进程身份，升级在替换前要求可用回退包。配置规整保留有效字段，回退恢复原字节。目标引擎完成启动核验后清理其已提交的配置备份。
+- Windows 工作区通过 235 项测试，严格 Clippy 和格式检查通过。Ubuntu 22.04 通过运行时全目标编译。Windows x86、x64、ARM64 的 WiX 测试素材可编译，NSIS 使用替身验证页面编译、静默模式和安装参数。真实的 UAC、MSI 安装、迁移、故障注入与回退仍需一次性 Windows 环境。升级使用停止服务、覆盖安装和验证服务重新就绪的流程。已建立的校园网会话随后台停止保留。涉及其他会话中的图形前端时，Setup 在停止进程前报告无法恢复该会话。本轮保留交接文档。
+
 ## 0.2.5
 
 - Windows x64 开发包已生成于 `dist/BitNet-0.2.5-windows-x64/`：`BitNetSetup-0.2.5-windows-x64.exe`（12.75 MiB）、`BitNetPortable-0.2.5-windows-x64.exe`（6.96 MiB）、`BitNet-0.2.5-windows-x64.zip`（15.14 MiB）、`BitNet-0.2.5-windows-x64-Client.msi`（12.57 MiB）、`BitNet-0.2.5-windows-x64-Service.msi`（2.17 MiB），含 5 个 `.minisig`、`SHA256SUMS`、`build-info.json`（源码指纹 `1e120809…`、`development=true`、`installation_tested=false`）。自校验：`SHA256SUMS` 5 行重算一致，Minisign 用开发公钥对 5 个产物全部通过；包内实测（解压 zip、隔离模拟）显示 `v0.2.5`、状态卡掩码 15 点、三徽标同列 x=589、设置页无保存/放弃、网络页保留单页签且眼睛在 x=1068。门禁：`cargo fmt --check`、`cargo clippy --locked --workspace --all-targets -D warnings`、`cargo test --locked --workspace` 全部通过。本轮未构建 Linux 与 macOS 包，未安装包、未注册服务、未执行真实校园网认证。

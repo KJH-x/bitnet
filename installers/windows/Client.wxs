@@ -1,17 +1,36 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="BitNet Client" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ClientProductCode)" UpgradeCode="{81E2553E-095D-49AF-A95A-B0FD47A3E61E}" Scope="perUser" InstallerVersion="500" Compressed="yes" Language="1033">
+  <?if $(var.ClientScope) = "perMachine" ?>
+    <?define ClientName = "BitNet Client (All Users)" ?>
+    <?define ClientUpgradeCode = "{A15D7695-F2DE-4C62-B2C7-C7791F7A94EB}" ?>
+    <?define ClientRegistryRoot = "HKMU" ?>
+    <?define ClientDeployment = "machine" ?>
+    <?define ClientScopeCondition = "ALLUSERS = &quot;1&quot;" ?>
+  <?else?>
+    <?define ClientName = "BitNet Client" ?>
+    <?define ClientUpgradeCode = "{81E2553E-095D-49AF-A95A-B0FD47A3E61E}" ?>
+    <?define ClientRegistryRoot = "HKCU" ?>
+    <?define ClientDeployment = "personal" ?>
+    <?define ClientScopeCondition = "NOT ALLUSERS" ?>
+  <?endif?>
+  <Package Name="$(var.ClientName)" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ClientProductCode)" UpgradeCode="$(var.ClientUpgradeCode)" Scope="$(var.ClientScope)" InstallerVersion="500" Compressed="yes" Language="1033">
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
-    <Upgrade Id="{81E2553E-095D-49AF-A95A-B0FD47A3E61E}"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
+    <Upgrade Id="$(var.ClientUpgradeCode)"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
     <Property Id="BITNET_ALLOW_DOWNGRADE" Secure="yes" />
     <Property Id="MSIRMSHUTDOWN" Value="0" />
     <Property Id="MSIDISABLERMRESTART" Value="0" />
     <SetProperty Id="MSIDISABLERMRESTART" Value="1" Before="InstallValidate" Sequence="execute" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
     <Launch Condition="NOT BITNET_NEWER_PRODUCT_FOUND OR BITNET_ALLOW_DOWNGRADE = &quot;1&quot;" Message="A newer BitNet Client is installed. Use the explicit verified rollback action to downgrade." />
+    <Launch Condition="$(var.ClientScopeCondition)" Message="Use the BitNet MSI package for the requested installation scope." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <?if $(var.ClientScope) = "perUser" ?>
     <Binary Id="UninstallActions" SourceFile="$(var.UninstallActions)" />
     <CustomAction Id="RemoveUserStartup" BinaryRef="UninstallActions" DllEntry="RemoveStartup" Execute="deferred" Impersonate="yes" Return="ignore" />
     <InstallExecuteSequence><Custom Action="RemoveUserStartup" Before="RemoveFiles" Condition="REMOVE = &quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" /></InstallExecuteSequence>
-    <StandardDirectory Id="LocalAppDataFolder"><Directory Id="ProgramsFolder" Name="Programs"><Directory Id="ClientDir" Name="BitNet">
+    <StandardDirectory Id="LocalAppDataFolder"><Directory Id="ProgramsFolder" Name="Programs"><Directory Id="ClientDir" Name="BitNet" /></Directory></StandardDirectory>
+    <?else?>
+    <StandardDirectory Id="$(var.ClientProgramFiles)"><Directory Id="ClientDir" Name="BitNet" /></StandardDirectory>
+    <?endif?>
+    <DirectoryRef Id="ClientDir">
       <Component Id="ClientGui" Guid="*"><File Id="GuiExe" Source="$(var.Stage)\bitnet-gui.exe" KeyPath="yes" /></Component>
       <Component Id="ClientTray" Guid="*"><File Id="TrayExe" Source="$(var.Stage)\bitnet-tray.exe" KeyPath="yes" /></Component>
       <Component Id="ClientCli" Guid="*"><File Source="$(var.Stage)\bitctl.exe" KeyPath="yes" /></Component>
@@ -30,23 +49,33 @@
         <Component Id="OfflineService" Guid="*"><File Source="$(var.ServiceMsi)" Name="Service.msi" KeyPath="yes" /></Component>
         <Component Id="OfflineSignature" Guid="*"><File Source="$(var.ServiceSignature)" Name="Service.msi.minisig" KeyPath="yes" /></Component>
       </Directory>
-    </Directory></Directory></StandardDirectory>
+    </DirectoryRef>
     <StandardDirectory Id="ProgramMenuFolder"><Directory Id="BitNetMenu" Name="BitNet">
-      <Component Id="UserShortcuts" Guid="*">
-        <Shortcut Id="StartMenu" Name="BitNet" Target="[#GuiExe]" WorkingDirectory="ClientDir"><ShortcutProperty Key="System.AppUserModel.ID" Value="top.nsapi.bitnet.gui" /></Shortcut>
-        <RegistryValue Root="HKCU" Key="Software\BitNet" Name="ClientInstallDir" Type="string" Value="[ClientDir]" KeyPath="yes" />
+      <Component Id="StartMenuShortcut" Guid="*">
+        <Shortcut Id="StartMenu" Name="BitNet" Target="[#TrayExe]" Arguments="--show" WorkingDirectory="ClientDir"><ShortcutProperty Key="System.AppUserModel.ID" Value="top.nsapi.bitnet.gui" /></Shortcut>
+        <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\BitNet" Name="ClientInstallDir" Type="string" Value="[ClientDir]" KeyPath="yes" />
+        <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\BitNet" Name="ClientDeployment" Type="string" Value="$(var.ClientDeployment)" />
         <RemoveFolder Id="RemoveBitNetMenu" On="uninstall" />
       </Component>
-      <Component Id="UserNotificationIdentity" Guid="*">
-        <RegistryValue Root="HKCU" Key="Software\Classes\AppUserModelId\top.nsapi.bitnet.gui" Name="DisplayName" Type="string" Value="BitNet" KeyPath="yes" />
-        <RegistryValue Root="HKCU" Key="Software\Classes\AppUserModelId\top.nsapi.bitnet.gui" Name="ShowInSettings" Type="integer" Value="1" />
+      <Component Id="NotificationIdentity" Guid="*">
+        <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\Classes\AppUserModelId\top.nsapi.bitnet.gui" Name="DisplayName" Type="string" Value="BitNet" KeyPath="yes" />
+        <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\Classes\AppUserModelId\top.nsapi.bitnet.gui" Name="ShowInSettings" Type="integer" Value="1" />
       </Component>
     </Directory></StandardDirectory>
+    <StandardDirectory Id="DesktopFolder">
+      <Component Id="DesktopShortcutComponent" Guid="*">
+        <Shortcut Id="Desktop" Name="BitNet" Target="[#TrayExe]" Arguments="--show" WorkingDirectory="ClientDir"><ShortcutProperty Key="System.AppUserModel.ID" Value="top.nsapi.bitnet.gui" /></Shortcut>
+        <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\BitNet" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
     <Feature Id="Client" Title="BitNet desktop and command line" Level="1">
       <ComponentRef Id="ClientTray"/>
       <ComponentRef Id="ClientFontLicense"/>
       <ComponentRef Id="ClientTui"/><ComponentRef Id="ClientWeb"/>
-      <ComponentRef Id="ClientGui"/><ComponentRef Id="ClientCli"/><ComponentRef Id="UserEngine"/><ComponentRef Id="ClientMaintenance"/><ComponentRef Id="ClientProjectLicense"/><ComponentRef Id="ClientGatewayNotice"/><ComponentRef Id="ClientThirdPartyNotices"/><ComponentRef Id="ClientThirdPartyMetadata"/><ComponentRef Id="OfflineService"/><ComponentRef Id="OfflineSignature"/><ComponentRef Id="UserShortcuts"/><ComponentRef Id="UserNotificationIdentity"/>
+      <ComponentRef Id="ClientGui"/><ComponentRef Id="ClientCli"/><ComponentRef Id="UserEngine"/><ComponentRef Id="ClientMaintenance"/><ComponentRef Id="ClientProjectLicense"/><ComponentRef Id="ClientGatewayNotice"/><ComponentRef Id="ClientThirdPartyNotices"/><ComponentRef Id="ClientThirdPartyMetadata"/><ComponentRef Id="OfflineService"/><ComponentRef Id="OfflineSignature"/><ComponentRef Id="StartMenuShortcut"/><ComponentRef Id="NotificationIdentity"/>
+    </Feature>
+    <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="2" AllowAdvertise="no">
+      <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
   </Package>
 </Wix>

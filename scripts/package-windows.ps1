@@ -76,30 +76,46 @@ function WixBuild([string]$Source,[string]$Output,[string[]]$Definitions) {
 }
 $service=Join-Path $out "BitNet-$Version-windows-$Arch-Service.msi"
 $client=Join-Path $out "BitNet-$Version-windows-$Arch-Client.msi"
+$clientMachine=Join-Path $out "BitNet-$Version-windows-$Arch-ClientMachine.msi"
 $hash=[Security.Cryptography.SHA1]::Create().ComputeHash([Text.Encoding]::Unicode.GetBytes('BITNET'))
 $parts=0..4 | ForEach-Object {[BitConverter]::ToUInt32($hash,$_ * 4)}
 $sid='S-1-5-80-'+($parts -join '-')
 $sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
 $programFiles=if($Arch -eq 'x86') {'ProgramFilesFolder'} else {'ProgramFiles64Folder'}
+$nsisProgramFiles=if($Arch -eq 'x86') {'$PROGRAMFILES32'} else {'$PROGRAMFILES64'}
 $definitions=@('-d',"Version=$msiVersion",'-d',"Stage=$stage")
 function ProductCode([string]$Kind) {
     $bytes=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("top.nsapi.bitnet/$Kind/$Version/$Arch"))
     $guidBytes=New-Object byte[] 16; [Array]::Copy($bytes,$guidBytes,16)
     return [Guid]::new($guidBytes).ToString('B').ToUpperInvariant()
 }
-$definitions+=@('-d',"ClientProductCode=$(ProductCode 'client')",'-d',"ServiceProductCode=$(ProductCode 'service')")
+$definitions+=@('-d',"ServiceProductCode=$(ProductCode 'service')")
 $definitions+=@('-d',"UninstallActions=$root\build\windows-actions-$Arch\BitNetUninstallActions.dll")
 $definitions+=@('-d',"ProjectLicense=$root\LICENSE",'-d',"GatewayNotice=$root\crates\bitnet-gateway\NOTICE",'-d',"ThirdPartyNotices=$licenses\THIRD-PARTY-NOTICES.txt",'-d',"ThirdPartyMetadata=$licenses\THIRD-PARTY-NOTICES.json")
 $definitions+=@('-d',"FontLicense=$root\crates\bitnet-gui\assets\fonts\LICENSE.txt")
+function SignPackage([string]$Package) {
+    & $Minisign -S -s $SecretKey -m $Package -x "$Package.minisig" -t "BitNet $Version Windows $Arch" *> $null
+    if($LASTEXITCODE) {throw "Release artifact signing failed: $Package"}
+    & $Minisign -V -p $PublicKey -m $Package -x "$Package.minisig" *> $null
+    if($LASTEXITCODE) {throw "Release artifact signature self-check failed: $Package"}
+}
 WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl"))
-& $Minisign -S -s $SecretKey -m $service -x "$service.minisig" -t "BitNet $Version Windows $Arch service" *> $null
-if($LASTEXITCODE) {throw 'Service MSI signing failed'}
-& $Minisign -V -p $PublicKey -m $service -x "$service.minisig" *> $null
-if($LASTEXITCODE) {throw 'Service MSI signature self-check failed'}
-WixBuild "$root\installers\windows\Client.wxs" $client ($definitions+@('-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig"))
+SignPackage $service
+$clientDefinitions=$definitions+@('-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig",'-d',"ClientProgramFiles=$programFiles")
+WixBuild "$root\installers\windows\Client.wxs" $client ($clientDefinitions+@('-d','ClientScope=perUser','-d',"ClientProductCode=$(ProductCode 'client')"))
+WixBuild "$root\installers\windows\Client.wxs" $clientMachine ($clientDefinitions+@('-d','ClientScope=perMachine','-d',"ClientProductCode=$(ProductCode 'client-machine')"))
+SignPackage $client
+SignPackage $clientMachine
 & "$PSScriptRoot\inspect-windows-packages.ps1" -Directory $out
 $setup=Join-Path $out "BitNetSetup-$Version-windows-$Arch.exe"
-& $MakeNsis /INPUTCHARSET UTF8 "/DCLIENT_MSI=$client" "/DOUTPUT=$setup" "$root\installers\windows\Setup.nsi"
+$setupDefinitions=@(
+    "/DCLIENT_MSI=$client", "/DCLIENT_MSI_SIGNATURE=$client.minisig",
+    "/DCLIENT_MACHINE_MSI=$clientMachine", "/DCLIENT_MACHINE_MSI_SIGNATURE=$clientMachine.minisig",
+    "/DSERVICE_MSI=$service", "/DSERVICE_MSI_SIGNATURE=$service.minisig",
+    "/DSETUP_MAINT=$stage\bitmaint.exe", "/DVERSION=$Version",
+    "/DPROGRAM_FILES_VAR=$nsisProgramFiles", "/DOUTPUT=$setup"
+)
+& $MakeNsis /INPUTCHARSET UTF8 @setupDefinitions "$root\installers\windows\Setup.nsi"
 if($LASTEXITCODE) {throw 'NSIS wrapper build failed'}
 $portable=Join-Path $root "build\portable-windows-$Arch-$([Guid]::NewGuid().ToString('N'))"
 New-Item -ItemType Directory -Force "$portable\licenses","$portable\packages" | Out-Null
@@ -120,13 +136,10 @@ $payloadBytes=[Text.Encoding]::ASCII.GetBytes(($payloadHashes -join ':'))
 $payloadHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payloadBytes))
 & $MakeNsis /INPUTCHARSET UTF8 "/DSTAGE=$portable" "/DOUTPUT=$portableExe" "/DPAYLOAD_ID=$Version-$Arch-$payloadHash" "$root\installers\windows\Portable.nsi"
 if($LASTEXITCODE) {throw 'NSIS portable wrapper build failed'}
-foreach($asset in @($client,$setup,$zip,$portableExe)) {
-    & $Minisign -S -s $SecretKey -m $asset -x "$asset.minisig" -t "BitNet $Version Windows $Arch" *> $null
-    if($LASTEXITCODE) {throw 'Release artifact signing failed'}
-    & $Minisign -V -p $PublicKey -m $asset -x "$asset.minisig" *> $null
-    if($LASTEXITCODE) {throw 'Release artifact signature self-check failed'}
+foreach($asset in @($setup,$zip,$portableExe)) {
+    SignPackage $asset
 }
-@($service,$client,$setup,$zip,$portableExe) | ForEach-Object {$item=Get-Item $_; "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(),$item.Name} | Set-Content -Encoding ascii "$out\SHA256SUMS"
+@($service,$client,$clientMachine,$setup,$zip,$portableExe) | ForEach-Object {$item=Get-Item $_; "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(),$item.Name} | Set-Content -Encoding ascii "$out\SHA256SUMS"
 Copy-Item -LiteralPath "$stage\bitnet-build-source.json" -Destination "$out\build-source.json"
 @{version=$Version;arch=$Arch;target=$triple;rustc=(& rustc --version --verbose) -join "`n";development=[bool]$Development;renderer='vello-cpu';mcp_bridge_included=$true;public_key=$publicLines[0];source_sha256=$fingerprint.source_sha256;wix_source='7.0.0/b8977d6f88e7b68e000bac226a2814f236770570';static_crt_imports_checked=$true;installation_tested=$false} | ConvertTo-Json | Set-Content -Encoding utf8 "$out\build-info.json"
 Write-Output "Built and signature-checked Windows packages: $out. Nothing was installed."

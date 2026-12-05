@@ -210,7 +210,7 @@ fn menu(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     if lines.is_empty() {
         lines.push(Line::raw(if app.page == Page::Accounts {
-            "暂无账户。可在 GUI 中验证新账户，或使用 bitctl。"
+            "暂无账号。可在 GUI 中验证新账号，或使用 bitctl。"
         } else {
             "暂时没有可用操作。"
         }));

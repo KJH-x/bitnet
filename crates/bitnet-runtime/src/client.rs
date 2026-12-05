@@ -303,6 +303,13 @@ fn write_preferences(preferences: &UserPreferences) -> Result<(), AppError> {
         .map_err(|_| AppError::new(ErrorCode::Internal, "个人设置编码失败"))?;
     super::persistence::atomic_write(&path, &encoded)
 }
+
+#[cfg(windows)]
+pub(crate) fn setup_gui_autostart(enabled: bool) -> Result<(), AppError> {
+    let mut preferences = read_preferences();
+    preferences.gui = enabled;
+    write_preferences(&preferences)
+}
 pub fn engine_path() -> Result<PathBuf, AppError> {
     let current = std::env::current_exe()
         .map_err(|_| AppError::new(ErrorCode::Unavailable, "无法定位安装目录"))?;

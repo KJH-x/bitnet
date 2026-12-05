@@ -1,7 +1,7 @@
 use super::{Action, Tray};
 use crate::{
-    acquire, activation_retryable, launch_sibling, notifications, preview_only, request, Incoming,
-    Intent, Launch, Role,
+    acquire, activation_retryable, launch_sibling, no_endpoint, notifications, preview_only,
+    request, Incoming, Intent, Launch, Role,
 };
 use bitnet_core::{Command, Scope, Snapshot};
 use bitnet_runtime::{
@@ -24,16 +24,25 @@ pub fn run() {
     {
         return;
     }
-    let Ok(Launch::Primary(_owner, inbox)) = acquire(Role::Tray, Intent::Probe, preview_only())
-    else {
+    #[cfg(windows)]
+    let startup = startup_from_args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    let intent = startup.map_or(Intent::Probe, Intent::Startup);
+    #[cfg(not(windows))]
+    let intent = Intent::Probe;
+    let Ok(Launch::Primary(_owner, inbox)) = acquire(Role::Tray, intent, preview_only()) else {
         return;
     };
 
     #[cfg(any(windows, target_os = "macos"))]
-    run_native(inbox);
+    run_native(
+        inbox,
+        #[cfg(windows)]
+        startup,
+    );
     #[cfg(target_os = "linux")]
     if let Ok(tray) = Tray::new() {
-        let mut resident = Resident::new(tray, inbox);
+        let mut resident = Resident::new(Some(tray), inbox);
         loop {
             if !resident.tick() {
                 break;
@@ -43,9 +52,34 @@ pub fn run() {
     }
 }
 
+#[cfg(windows)]
+fn startup_from_args(
+    args: impl IntoIterator<Item = std::ffi::OsString>,
+) -> Option<crate::StartupRequest> {
+    let (mut show, mut hide, mut autostart) = (false, false, false);
+    let (mut system, mut enable_automatic) = (false, false);
+    for arg in args {
+        match arg.to_str() {
+            Some("--show") => show = true,
+            Some("--hidden" | "--silent") => hide = true,
+            Some("--autostart") => autostart = true,
+            Some("--system") => system = true,
+            Some("--enable-automatic") => enable_automatic = true,
+            _ => {}
+        }
+    }
+    (show || hide || autostart || enable_automatic).then(|| crate::StartupRequest {
+        system,
+        hidden: !show && (hide || (autostart && Client::desktop_start_hidden())),
+        enable_automatic,
+    })
+}
+
 enum Work {
     Action(Action),
     Activate(Intent),
+    #[cfg(windows)]
+    Startup(crate::StartupRequest),
     #[cfg(target_os = "linux")]
     RecoverWindow,
 }
@@ -56,7 +90,7 @@ enum Update {
 }
 
 struct Resident {
-    tray: Tray,
+    tray: Option<Tray>,
     inbox: mpsc::Receiver<Incoming>,
     commands: mpsc::Sender<Work>,
     updates: mpsc::Receiver<Update>,
@@ -67,7 +101,7 @@ struct Resident {
 }
 
 impl Resident {
-    fn new(tray: Tray, inbox: mpsc::Receiver<Incoming>) -> Self {
+    fn new(tray: Option<Tray>, inbox: mpsc::Receiver<Incoming>) -> Self {
         let (commands, actions) = mpsc::channel(16);
         let (updates, replies) = mpsc::channel(4);
         thread::spawn(move || {
@@ -90,6 +124,12 @@ impl Resident {
         }
     }
 
+    #[cfg(windows)]
+    fn request_startup(&self, startup: crate::StartupRequest) -> bool {
+        (startup.hidden && self.tray.as_ref().is_some_and(Tray::is_available))
+            || self.commands.try_send(Work::Startup(startup)).is_ok()
+    }
+
     fn tick(&mut self) -> bool {
         #[cfg(windows)]
         if crate::restart::tray_stopping() {
@@ -97,16 +137,22 @@ impl Resident {
         }
         #[cfg(windows)]
         if self.registration_at.elapsed() >= STATUS_INTERVAL {
-            self.tray.recheck_registration();
+            if let Some(tray) = &mut self.tray {
+                tray.recheck_registration();
+            } else {
+                self.tray = Tray::new().ok();
+            }
             self.registration_at = Instant::now();
         }
         while let Ok(incoming) = self.inbox.try_recv() {
             let intent = incoming.intent;
             let accepted = match intent {
-                Intent::Probe => self.tray.is_available(),
+                Intent::Probe => self.tray.as_ref().is_some_and(Tray::is_available),
                 Intent::Show | Intent::Toggle | Intent::Quit | Intent::EnableAutomatic => {
                     self.commands.try_send(Work::Activate(intent)).is_ok()
                 }
+                #[cfg(windows)]
+                Intent::Startup(startup) => self.request_startup(startup),
             };
             incoming.reply(accepted);
         }
@@ -115,15 +161,17 @@ impl Resident {
                 Update::Quit => return false,
                 Update::Snapshot(snapshot) => {
                     let english = snapshot.settings.language == "en";
-                    self.tray.update(&snapshot, english);
+                    if let Some(tray) = &mut self.tray {
+                        tray.update(&snapshot, english);
+                    }
                 }
             }
         }
-        while let Some(action) = self.tray.poll() {
+        while let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
             let _ = self.commands.try_send(Work::Action(action));
         }
         #[cfg(target_os = "linux")]
-        if self.tray.is_available() {
+        if self.tray.as_ref().is_some_and(Tray::is_available) {
             self.tray_was_available = true;
         } else if self.tray_was_available && self.commands.try_send(Work::RecoverWindow).is_ok() {
             self.tray_was_available = false;
@@ -133,7 +181,10 @@ impl Resident {
 }
 
 #[cfg(any(windows, target_os = "macos"))]
-fn run_native(inbox: mpsc::Receiver<Incoming>) {
+fn run_native(
+    inbox: mpsc::Receiver<Incoming>,
+    #[cfg(windows)] startup: Option<crate::StartupRequest>,
+) {
     use winit::{
         application::ApplicationHandler,
         event::{StartCause, WindowEvent},
@@ -144,6 +195,8 @@ fn run_native(inbox: mpsc::Receiver<Incoming>) {
     struct Native {
         inbox: Option<mpsc::Receiver<Incoming>>,
         resident: Option<Resident>,
+        #[cfg(windows)]
+        startup: Option<crate::StartupRequest>,
     }
 
     impl ApplicationHandler for Native {
@@ -152,11 +205,17 @@ fn run_native(inbox: mpsc::Receiver<Incoming>) {
                 let Some(inbox) = self.inbox.take() else {
                     return;
                 };
-                let Ok(tray) = Tray::new() else {
+                let tray = Tray::new().ok();
+                if cfg!(target_os = "macos") && tray.is_none() {
                     events.exit();
                     return;
-                };
-                self.resident = Some(Resident::new(tray, inbox));
+                }
+                let resident = Resident::new(tray, inbox);
+                #[cfg(windows)]
+                if let Some(startup) = self.startup.take() {
+                    resident.request_startup(startup);
+                }
+                self.resident = Some(resident);
             }
         }
 
@@ -194,6 +253,8 @@ fn run_native(inbox: mpsc::Receiver<Incoming>) {
         let _ = event_loop.run_app(&mut Native {
             inbox: Some(inbox),
             resident: None,
+            #[cfg(windows)]
+            startup,
         });
     }
 }
@@ -324,6 +385,16 @@ impl Worker {
 
     async fn act(&mut self, work: Work) -> bool {
         let intent = match work {
+            #[cfg(windows)]
+            Work::Startup(startup) => {
+                let intent = if startup.enable_automatic {
+                    Intent::EnableAutomatic
+                } else {
+                    Intent::Show
+                };
+                activate_gui(intent, startup.system).await;
+                return true;
+            }
             #[cfg(target_os = "linux")]
             Work::RecoverWindow => {
                 let needs_window = tokio::task::spawn_blocking(|| {
@@ -334,7 +405,7 @@ impl Worker {
                 .await
                 .unwrap_or(false);
                 if needs_window {
-                    activate_gui(Intent::Show).await;
+                    activate_gui(Intent::Show, false).await;
                 }
                 return true;
             }
@@ -354,7 +425,7 @@ impl Worker {
                         match client.status().await {
                             Ok(snapshot) if snapshot.settings.automatic => Command::Resume,
                             _ => {
-                                activate_gui(Intent::EnableAutomatic).await;
+                                activate_gui(Intent::EnableAutomatic, false).await;
                                 return true;
                             }
                         }
@@ -370,21 +441,12 @@ impl Worker {
             }
         };
         if intent == Intent::Quit {
-            let accepted =
-                tokio::task::spawn_blocking(move || request(Role::Gui, intent, preview_only()))
-                    .await
-                    .ok()
-                    .and_then(|result| match result {
-                        Ok(accepted) => Some(accepted),
-                        Err(error) if no_endpoint(&error) => Some(true),
-                        _ => None,
-                    });
-            if accepted == Some(true) {
+            if tokio::task::spawn_blocking(quit_gui).await.unwrap_or(false) {
                 let _ = self.updates.send(Update::Quit).await;
                 return false;
             }
         } else {
-            activate_gui(intent).await;
+            activate_gui(intent, false).await;
         }
         true
     }
@@ -396,14 +458,31 @@ fn notify(kind: notifications::Kind, english: bool) {
     });
 }
 
-fn no_endpoint(error: &io::Error) -> bool {
-    matches!(
-        error.kind(),
-        io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
-    )
+fn quit_gui() -> bool {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut accepted = false;
+    while Instant::now() < deadline {
+        let intent = if accepted {
+            Intent::Probe
+        } else {
+            Intent::Quit
+        };
+        match request(Role::Gui, intent, preview_only()) {
+            Err(error) if no_endpoint(&error) => return true,
+            Err(error) if activation_retryable(&error) => {}
+            Ok(false) => {}
+            // The GUI reopened because a save or another in-progress operation
+            // failed. Keep the tray available so the user can resolve it.
+            Ok(true) if accepted => return false,
+            Ok(true) => accepted = true,
+            Err(_) => return false,
+        }
+        thread::sleep(Duration::from_millis(45));
+    }
+    false
 }
 
-async fn activate_gui(intent: Intent) {
+async fn activate_gui(intent: Intent, system: bool) {
     let _ = tokio::task::spawn_blocking(move || {
         let deadline = Instant::now() + Duration::from_secs(2);
         let mut intent = intent;
@@ -429,6 +508,9 @@ async fn activate_gui(intent: Intent) {
             thread::sleep(Duration::from_millis(40));
         }
         let mut arguments = vec!["--show", "--tray-child"];
+        if system {
+            arguments.push("--system");
+        }
         if intent == Intent::EnableAutomatic {
             arguments.push("--enable-automatic");
         }
@@ -436,6 +518,11 @@ async fn activate_gui(intent: Intent) {
             let Ok(mut child) = launch_sibling("bitnet-gui", &arguments) else {
                 return;
             };
+            #[cfg(windows)]
+            unsafe {
+                use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
+                AllowSetForegroundWindow(child.id());
+            }
             // Wait for WindowOpened before processing another tray action.
             let deadline = Instant::now() + Duration::from_secs(4);
             loop {

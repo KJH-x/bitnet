@@ -3,8 +3,12 @@
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
     <Upgrade Id="{7FBA8135-7341-4F91-A39E-615190032EA2}"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
     <Property Id="BITNET_ALLOW_DOWNGRADE" Secure="yes" />
+    <Property Id="BITNET_SETUP_DEFER_START" Secure="yes" />
     <Launch Condition="NOT BITNET_NEWER_PRODUCT_FOUND OR BITNET_ALLOW_DOWNGRADE = &quot;1&quot;" Message="A newer BitNet service is installed. Use the explicit verified rollback action to downgrade." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+    <InstallExecuteSequence>
+      <StartServices Condition="NOT (BITNET_SETUP_DEFER_START = &quot;1&quot;)" />
+    </InstallExecuteSequence>
     <StandardDirectory Id="$(var.ProgramFilesId)"><Directory Id="ServiceDir" Name="BitNet Service">
       <Component Id="SystemEngine" Guid="*">
         <File Id="SystemEngineExe" Source="$(var.Stage)\bitengine.exe" KeyPath="yes" />

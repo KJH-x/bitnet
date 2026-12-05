@@ -354,7 +354,7 @@ impl Management {
                     "JSON 数组 / JSON array"
                 }
                 Field::Profile => "环境名称 / profile name",
-                Field::Rule(_) => "名称|网卡ID|SSID|网关|账户ID|优先级|allow 或 ignore",
+                Field::Rule(_) => "名称|网卡ID|SSID|网关|账号ID|优先级|allow 或 ignore",
                 Field::Import | Field::Export => "文件绝对路径 / absolute file path",
             };
             format!("{label}  › {}  ·  Enter 提交 · Esc 取消", input.value)

@@ -123,7 +123,7 @@ enum Commands {
         #[command(subcommand)]
         action: UpdateAction,
     },
-    /// 首次配置或修改账户：中文交互向导
+    /// 首次配置或修改账号：中文交互向导
     Configure,
     /// 主动导入第三方明文配置；不自动读取第三方文件
     Migrate {
@@ -393,7 +393,7 @@ async fn run(args: &Args) -> Result<(), AppError> {
             )?;
             if *delete_source {
                 std::fs::remove_file(from)
-                    .map_err(|_| input("账户已导入，但来源文件无法删除；请手动处理"))?;
+                    .map_err(|_| input("账号已导入，但来源文件无法删除；请手动处理"))?;
             }
         }
         _ => {
@@ -470,7 +470,7 @@ async fn run(args: &Args) -> Result<(), AppError> {
                         password: read_password(*password_stdin, args)?,
                     },
                     AccountAction::Remove { id, yes } => {
-                        confirm(*yes, args, "删除保存的账户？当前校园会话不会被注销。")?;
+                        confirm(*yes, args, "删除保存的账号？当前校园会话不会被注销。")?;
                         Command::AccountDelete { id: id.clone() }
                     }
                     AccountAction::Select { id } => Command::AccountSelect { id: id.clone() },
@@ -736,7 +736,7 @@ fn print_data(value: ReplyData, json: bool) -> Result<(), AppError> {
                 s.environment, s.session.auth, s.health.internet
             );
             println!(
-                "账户：{}  自动认证：{}  暂停：{}",
+                "账号：{}  自动认证：{}  暂停：{}",
                 s.session.username.as_deref().unwrap_or("未知"),
                 s.settings.automatic,
                 s.settings.paused || s.verification_hold

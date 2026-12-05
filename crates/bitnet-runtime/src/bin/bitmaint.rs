@@ -1,10 +1,16 @@
 //! A closed maintenance action CLI; never accepts a command, path, URL or secret.
 use bitnet_core::{AppError, ErrorCode, Scope};
 use bitnet_runtime::maintenance::{self, InterfaceTarget, MaintenanceAction, UpdateManifestId};
-fn arguments() -> Result<(Scope, MaintenanceAction, bool, bool), AppError> {
-    let args = std::env::args().skip(1).collect::<Vec<_>>();
-    parse_arguments(&args)
-}
+#[cfg(windows)]
+#[path = "bitmaint/setup_apply.rs"]
+mod setup_apply;
+#[cfg(windows)]
+#[path = "bitmaint/setup_probe.rs"]
+mod setup_probe;
+#[cfg(windows)]
+#[path = "bitmaint/setup_processes.rs"]
+mod setup_processes;
+
 fn parse_arguments(args: &[String]) -> Result<(Scope, MaintenanceAction, bool, bool), AppError> {
     let mut scope = Scope::User;
     let mut action = None;
@@ -99,16 +105,47 @@ fn parse_arguments(args: &[String]) -> Result<(Scope, MaintenanceAction, bool, b
     Ok((scope, action, interactive, elevated))
 }
 fn main() {
-    if std::env::args().len() == 2
-        && std::env::args()
-            .nth(1)
-            .is_some_and(|a| a == "--help" || a == "-h")
-    {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    if matches!(args.as_slice(), [option] if option == "--help" || option == "-h") {
         println!("BitNet maintenance\nUsage: bitmaint --scope user|system --action ACTION [--interactive] [--purge] [--interface GUID@index] [--manifest-sha256 SHA256]\nActions: service-install, service-start, service-stop, service-remove, repair,\n         check-update, install-update, rollback-update, autostart-on, autostart-off,\n         gui-autostart-on, gui-autostart-off, ipv6-enable, ipv6-disable, ipv6-reset, ipv6-renew,\n         ipv6-renew-dhcp, ipv6-restart-adapter, ipv6-flush-dns, ipv6-stack-reset\nIPv6 actions require Windows and system scope. Adapter-specific actions require --interface GUID@index.\n--purge is valid only with service-remove. --manifest-sha256 is valid only with install-update.\nNoninteractive operations never elevate.");
+        #[cfg(windows)]
+        println!(
+            "Read-only setup inventory: bitmaint --scope user --action setup-probe [--json|--line]"
+        );
+        return;
+    }
+    #[cfg(windows)]
+    if args
+        .get(..4)
+        .is_some_and(|prefix| prefix == ["--scope", "user", "--action", "setup-probe"])
+    {
+        let outcome = match &args[4..] {
+            [] => setup_probe::run(false),
+            [option] if option == "--json" || option == "--line" => {
+                setup_probe::run(option == "--line")
+            }
+            _ => Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "Expected at most one setup inventory output format",
+            )),
+        };
+        if let Err(error) = outcome {
+            eprintln!("{}", serde_json::json!({"ok":false,"error":error}));
+            std::process::exit(error.code.exit_code());
+        }
+        return;
+    }
+    #[cfg(windows)]
+    if let Some(outcome) = setup_apply::parse_and_run(&args) {
+        if let Err(error) = outcome {
+            setup_apply::record_worker_error(&args, &error);
+            println!("{}", error.message);
+            std::process::exit(error.code.exit_code());
+        }
         return;
     }
     let outcome = (|| {
-        let (scope, action, interactive, elevated) = arguments()?;
+        let (scope, action, interactive, elevated) = parse_arguments(&args)?;
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()

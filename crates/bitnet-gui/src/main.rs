@@ -31,6 +31,20 @@ use zeroize::Zeroize;
 
 fn main() -> iced::Result {
     let launch = Startup::from_args(std::env::args_os().skip(1));
+    #[cfg(windows)]
+    if !launch.tray_child && !launch.automation {
+        if let Err(error) = bitnet_desktop::launch_through_tray(bitnet_desktop::StartupRequest {
+            system: launch.mode == Mode::System,
+            hidden: launch
+                .visibility
+                .hidden(true, Client::desktop_start_hidden()),
+            enable_automatic: launch.enable_automatic,
+        }) {
+            bitnet_desktop::show_startup_error(&error);
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     let automation = if launch.automation {
         let mut config = iced_mcp::Config::from_env();
         if launch.mode != Mode::User
@@ -90,7 +104,10 @@ fn main() -> iced::Result {
         }
     };
     #[cfg(windows)]
-    bitnet_desktop::restart::register("--show");
+    if !launch.automation {
+        // Restart Manager must return through the same tray-owned entry point.
+        bitnet_desktop::restart::register("--show");
+    }
     let app = iced::daemon(
         move || {
             let (state, task) = App::new(launch, tray_ready);
@@ -187,7 +204,7 @@ impl Page {
         match (self, english) {
             (Self::Status, false) => "连接",
             (Self::Status, true) => "Connection",
-            (Self::Accounts, false) => "账户",
+            (Self::Accounts, false) => "账号",
             (Self::Accounts, true) => "Accounts",
             (Self::Networks, false) => "网络",
             (Self::Networks, true) => "Network",
@@ -1181,7 +1198,7 @@ impl App {
             self.show_notice(
                 true,
                 self.t(
-                    "账户或网络已变化，请刷新后重新选择",
+                    "账号或网络已变化，请刷新后重新选择",
                     "The account or network changed. Refresh and choose again.",
                 )
                 .into(),
@@ -2004,7 +2021,7 @@ impl App {
                             (
                                 false,
                                 self.t(
-                                    "登录验证通过，账户已保存",
+                                    "登录验证通过，账号已保存",
                                     "Sign-in verified. Account saved.",
                                 ),
                             )
@@ -2017,7 +2034,7 @@ impl App {
                         } else if credential_request == Some(CredentialRequest::SwitchAccount) {
                             (
                                 false,
-                                self.t("已切换并确认账户在线", "Account switched and connected"),
+                                self.t("已切换并确认账号在线", "Account switched and connected"),
                             )
                         } else if !checked {
                             (false, self.t("操作已完成", "Operation completed"))
@@ -2671,7 +2688,7 @@ impl App {
                     self.page = Page::Accounts;
                     self.error(AppError::new(
                         ErrorCode::Credentials,
-                        self.t("请先保存校园账户", "Save a campus account first"),
+                        self.t("请先保存校园账号", "Save a campus account first"),
                     ));
                     return Task::none();
                 }
@@ -3273,7 +3290,7 @@ impl App {
                 return Err(AppError::new(
                     ErrorCode::InvalidInput,
                     self.t(
-                        "规则中的账户不存在",
+                        "规则中的账号不存在",
                         "The rule refers to an unknown account",
                     ),
                 ));
@@ -3308,7 +3325,7 @@ impl App {
             EngineState::Online => self.t("已联网", "Online"),
             EngineState::Retrying => self.t("等待重试", "Retry scheduled"),
             EngineState::Paused => self.t("自动认证已暂停", "Automatic authentication paused"),
-            EngineState::NeedsCredentials => self.t("请添加账户", "Add an account"),
+            EngineState::NeedsCredentials => self.t("请添加账号", "Add an account"),
             EngineState::CredentialsUnavailable => {
                 self.t("凭据暂不可用", "Credentials unavailable")
             }

@@ -110,7 +110,7 @@ impl Page {
         }
         match self {
             Self::Status => "连接状态",
-            Self::Accounts => "账户管理",
+            Self::Accounts => "账号管理",
             Self::Networks => "网络与规则",
             Self::Service => "后台服务",
             Self::Settings => "软件设置",
@@ -185,7 +185,7 @@ impl StatusView {
         if let Some(account) = snapshot.accounts.iter().find(|account| {
             Some(account.id.as_str()) == snapshot.settings.selected_account.as_deref()
         }) {
-            fields.push(("已选账户", account.username.clone()));
+            fields.push(("已选账号", account.username.clone()));
         }
         for info in &snapshot.connection_ipv6.addresses {
             fields.push(("本机 IPv6", info.address.to_string()));
@@ -689,7 +689,7 @@ fn engine_state(state: &EngineState) -> &'static str {
         EngineState::Online => "在线",
         EngineState::Retrying => "等待重试",
         EngineState::Paused => "暂停",
-        EngineState::NeedsCredentials => "缺少账户",
+        EngineState::NeedsCredentials => "缺少账号",
         EngineState::CredentialsUnavailable => "无法读取凭据",
         EngineState::AuthError => "认证失败",
         EngineState::NetworkDegraded => "网络异常",

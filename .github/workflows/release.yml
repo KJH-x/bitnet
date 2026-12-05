@@ -67,7 +67,7 @@ jobs:
               system, arch = target.split("-", 1)
               stem = f"BitNet-{version}-{target}"
               if system == "windows":
-                  return {f"{stem}-Client.msi", f"{stem}-Service.msi", f"{stem}.zip",
+                  return {f"{stem}-Client.msi", f"{stem}-ClientMachine.msi", f"{stem}-Service.msi", f"{stem}.zip",
                           f"BitNetSetup-{version}-{target}.exe",
                           f"BitNetPortable-{version}-{target}.exe"}
               if system == "linux":

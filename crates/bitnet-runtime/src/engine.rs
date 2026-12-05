@@ -617,7 +617,7 @@ impl Engine {
         {
             return Err(AppError::new(
                 ErrorCode::Credentials,
-                "请先保存并选择校园网账户",
+                "请先保存并选择校园网账号",
             ));
         }
         // The read-only gateway probe above awaited network I/O. Check again
@@ -725,7 +725,7 @@ impl Engine {
         let account = self
             .selected(self.snapshot.active_binding.as_ref(), id)?
             .cloned()
-            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园网账户"))?;
+            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园网账号"))?;
         self.snapshot.state = EngineState::LoggingIn;
         self.emit();
         let start = std::time::Instant::now();
@@ -928,7 +928,7 @@ impl Engine {
         GatewayClient::validate_credentials(&candidate.username, candidate.password.expose())
             .map_err(|error| error.into_app_error())?;
         if self.accounts.len() >= 32 && !self.accounts.iter().any(|a| a.id == candidate.id) {
-            return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账户"));
+            return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账号"));
         }
         let stored_accounts = match self.vault.as_ref() {
             Some(Vault::Real(store)) => Some(store.load()?),
@@ -936,8 +936,8 @@ impl Engine {
             None => {
                 return Err(AppError::new(
                     ErrorCode::CredentialsUnavailable,
-                    "凭据存储不可用，请修复后再验证校园账户",
-                ))
+                    "凭据存储不可用，请修复后再验证校园账号",
+                ));
             }
         };
         let mut changes = self.network_changes.clone().filter(|_| !self.simulation);
@@ -958,7 +958,7 @@ impl Engine {
         if original.auth == AuthState::Unknown {
             return Err(AppError::new(
                 ErrorCode::GatewayUnavailable,
-                "无法确认网关会话，账户验证未开始",
+                "无法确认网关会话，账号验证未开始",
             ));
         }
         self.verification_binding(expected_network, Some(&binding))
@@ -975,7 +975,7 @@ impl Engine {
                 self.reconcile_auth(false).await?;
                 self.event(
                     "account_selected",
-                    "已选中当前在线的账户",
+                    "已选中当前在线的账号",
                     Some(&candidate.id),
                     None,
                 );
@@ -984,7 +984,7 @@ impl Engine {
             if original.auth == AuthState::Authenticated && !confirmed {
                 return Err(AppError::new(
                     ErrorCode::ConfirmationRequired,
-                    "当前账户已在线，请确认退出后再切换账户。远程桌面可能因此断开",
+                    "当前账号已在线，请确认退出后再切换账号。远程桌面可能因此断开",
                 ));
             }
         }
@@ -1041,15 +1041,15 @@ impl Engine {
                     EngineState::Idle
                 };
                 let status = if restored && original.auth == AuthState::Authenticated {
-                    "已确认原账户在线"
+                    "已确认原账号在线"
                 } else if restored {
                     "原网络会话未登录，自动认证已暂停"
                 } else {
                     "未确认恢复原会话，自动认证已暂停"
                 };
                 let operation = match activation {
-                    AccountActivation::Verify => "账户验证失败，凭据未保存",
-                    AccountActivation::Switch { .. } => "账户切换失败",
+                    AccountActivation::Verify => "账号验证失败，凭据未保存",
+                    AccountActivation::Switch { .. } => "账号切换失败",
                 };
                 let error = AppError::new(
                     error.code,
@@ -1083,7 +1083,7 @@ impl Engine {
             "login_success",
             match activation {
                 AccountActivation::Verify => "新凭据认证成功并已复核",
-                AccountActivation::Switch { .. } => "已切换账户并确认登录",
+                AccountActivation::Switch { .. } => "已切换账号并确认登录",
             },
             self.snapshot.settings.selected_account.as_deref(),
             Some(started.elapsed().as_millis() as u64),
@@ -1099,7 +1099,7 @@ impl Engine {
         persistence::write_settings(&self.paths.config_file, &settings).map_err(|_| {
             AppError::new(
                 ErrorCode::Unavailable,
-                "账户已登录，但当前账户设置保存失败，请检查存储后重试",
+                "账号已登录，但当前账号设置保存失败，请检查存储后重试",
             )
         })?;
         self.snapshot.settings = settings;
@@ -1233,7 +1233,7 @@ impl Engine {
         self.save_accounts(&accounts).map_err(|_| {
             AppError::new(
                 ErrorCode::Unavailable,
-                "新账户已登录，但凭据保存失败。请检查凭据存储后重试",
+                "新账号已登录，但凭据保存失败。请检查凭据存储后重试",
             )
         })?;
         if persistence::write_settings(&self.paths.config_file, &settings).is_err() {
@@ -1243,12 +1243,12 @@ impl Engine {
                 self.account_metadata();
                 return Err(AppError::new(
                     ErrorCode::Unavailable,
-                    "新账户已登录。设置保存失败，凭据回退也失败，请检查账户存储",
+                    "新账号已登录。设置保存失败，凭据回退也失败，请检查账号存储",
                 ));
             }
             return Err(AppError::new(
                 ErrorCode::Unavailable,
-                "新账户已登录，但设置保存失败，之前的凭据已恢复",
+                "新账号已登录，但设置保存失败，之前的凭据已恢复",
             ));
         }
         self.snapshot.settings = settings;
@@ -1257,7 +1257,7 @@ impl Engine {
             self.failed_credential = None;
         }
         self.account_metadata();
-        self.event("account_saved", "验证成功的账户已安全保存", Some(&id), None);
+        self.event("account_saved", "验证成功的账号已安全保存", Some(&id), None);
         Ok(())
     }
     pub async fn execute(
@@ -1562,7 +1562,7 @@ impl Engine {
                     {
                         return Err(AppError::new(
                             ErrorCode::ConfirmationRequired,
-                            "已有其他账户在线；切换账户需要确认强制重新认证",
+                            "已有其他账号在线；切换账号需要确认强制重新认证",
                         ));
                     }
                     if !force {
@@ -1634,7 +1634,7 @@ impl Engine {
                 let mut accounts = self.accounts.clone();
                 accounts.retain(|a| a.id != id);
                 if accounts.len() >= 32 {
-                    return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账户"));
+                    return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账号"));
                 }
                 accounts.push(AccountSecret {
                     id: id.clone(),
@@ -1657,7 +1657,7 @@ impl Engine {
                 self.snapshot.last_error = None;
                 self.next_check = 0;
                 self.account_metadata();
-                self.event("account_saved", "账户凭据已安全更新", Some(&id), None);
+                self.event("account_saved", "账号凭据已安全更新", Some(&id), None);
             }
             Command::VerifyAccount {
                 id,
@@ -1692,14 +1692,14 @@ impl Engine {
                 self.account_metadata();
                 self.event(
                     "account_deleted",
-                    "已删除保存的账户；现有会话保持不变",
+                    "已删除保存的账号；现有会话保持不变",
                     Some(&id),
                     None,
                 );
             }
             Command::AccountSelect { id } => {
                 if !self.accounts.iter().any(|a| a.id == id) {
-                    return Err(AppError::new(ErrorCode::InvalidInput, "账户不存在"));
+                    return Err(AppError::new(ErrorCode::InvalidInput, "账号不存在"));
                 }
                 self.snapshot.settings.selected_account = Some(id);
                 self.persist()?;
@@ -1718,7 +1718,7 @@ impl Engine {
                 {
                     return Err(AppError::new(
                         ErrorCode::Busy,
-                        "账户或后台设置已变化，请刷新后重新选择",
+                        "账号或后台设置已变化，请刷新后重新选择",
                     ));
                 }
                 let candidate = self
@@ -1727,7 +1727,7 @@ impl Engine {
                     .find(|account| account.id == id)
                     .filter(|account| !account.password.is_empty())
                     .cloned()
-                    .ok_or_else(|| AppError::new(ErrorCode::Credentials, "保存的账户已不可用"))?;
+                    .ok_or_else(|| AppError::new(ErrorCode::Credentials, "保存的账号已不可用"))?;
                 self.activate_account(
                     candidate,
                     &expected_network,
@@ -1821,7 +1821,7 @@ impl Engine {
                         .as_ref()
                         .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
                         .recent(limit)?,
-                ))
+                ));
             }
             Command::HistoryBefore { limit, before_id } => {
                 return Ok(ReplyData::History(
@@ -1862,7 +1862,7 @@ impl Engine {
                             return Err(AppError::new(
                                 ErrorCode::Unavailable,
                                 "无法清除全部诊断日志，请重新读取大小后再试",
-                            ))
+                            ));
                         }
                     }
                 }
@@ -2185,7 +2185,7 @@ fn engine_log_files(
                 return Err(AppError::new(
                     ErrorCode::Unavailable,
                     "无法读取诊断日志文件",
-                ))
+                ));
             }
         }
     }
@@ -2397,7 +2397,7 @@ pub fn resolve_account(
         if top.iter().any(|r| r.account_id != first.account_id) {
             return Err(AppError::new(
                 ErrorCode::InvalidInput,
-                "存在相同优先级的冲突网络规则，请修改或手动选择账户",
+                "存在相同优先级的冲突网络规则，请修改或手动选择账号",
             ));
         }
         if first.account_id.is_some() {
@@ -2458,6 +2458,21 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let _ = bitnet_platform::service::notify_ready();
+    let mut next_setup_accept = if !simulation
+        && !changes.polling_only
+        && matches!(engine.vault, Some(Vault::Real(_)))
+        && engine.snapshot.state != EngineState::CredentialsUnavailable
+    {
+        match persistence::has_setup_settings_backup(&paths.config_file, APP_VERSION) {
+            Ok(pending) => pending.then(Instant::now),
+            Err(error) => {
+                tracing::warn!(code = ?error.code, "cannot read setup settings backup");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut network_events_open = true;
     let mut last_tick = now_secs();
     let mut next_prune = now_secs() + 3600;
@@ -2514,6 +2529,19 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 if engine.next_health <= now_secs() && engine.health_job.is_none() {
                     engine.start_health_check();
                 }
+                if network_events_open
+                    && changes.receiver.has_changed().is_ok()
+                    && next_setup_accept.is_some_and(|due| now >= due)
+                {
+                    next_setup_accept = match accept_installed_settings(&paths.config_file, scope).await {
+                        Ok(true) => None,
+                        Ok(false) => Some(now + Duration::from_secs(5)),
+                        Err(error) => {
+                            tracing::warn!(code = ?error.code, "cannot accept setup settings backup");
+                            Some(now + Duration::from_secs(60))
+                        }
+                    };
+                }
                 let _=bitnet_platform::service::notify_watchdog();
                 if current>=next_prune{if let Some(h)=&engine.history{let _=h.prune(engine.snapshot.settings.history_retention_days);}prune_logs(&engine.paths.log_dir,engine.snapshot.settings.log_retention_days);next_prune=current+3600;}
             },
@@ -2539,6 +2567,32 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     engine.close_online_window();
     engine.event("engine_stop", "引擎停止，保持校园认证会话", None, None);
     Ok(())
+}
+
+async fn accept_installed_settings(path: &std::path::Path, scope: Scope) -> Result<bool, AppError> {
+    if !persistence::setup_settings_ready(path, APP_VERSION)? {
+        return Ok(!persistence::has_setup_settings_backup(path, APP_VERSION)?);
+    }
+    let Ok(Ok(reply)) = tokio::time::timeout(
+        Duration::from_millis(750),
+        crate::ipc::request(scope, Command::Status),
+    )
+    .await
+    else {
+        return Ok(false);
+    };
+    let snapshot = reply.snapshot()?;
+    if snapshot.scope != scope
+        || snapshot.app_version != APP_VERSION
+        || snapshot.state == EngineState::CredentialsUnavailable
+    {
+        return Ok(false);
+    }
+    persistence::accept_setup_settings(path, &snapshot.app_version)?;
+    Ok(!persistence::has_setup_settings_backup(
+        path,
+        &snapshot.app_version,
+    )?)
 }
 
 async fn shutdown_signal() {
@@ -2776,7 +2830,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Credentials);
-        assert!(error.message.contains("已确认原账户在线"));
+        assert!(error.message.contains("已确认原账号在线"));
         assert_eq!(engine.snapshot.settings, before);
         assert_eq!(engine.simulation_session.username.as_deref(), Some("demo"));
         assert!(!engine.snapshot.verification_hold);
@@ -2840,7 +2894,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(error.code, ErrorCode::Unavailable);
-        assert!(error.message.contains("账户已登录"));
+        assert!(error.message.contains("账号已登录"));
         assert_eq!(engine.snapshot.session.username.as_deref(), Some("demo"));
         assert_eq!(engine.snapshot.settings, before);
         assert!(engine.snapshot.verification_hold);
@@ -2994,7 +3048,7 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(bad.code, ErrorCode::Credentials);
-        assert!(bad.message.contains("已确认原账户在线"));
+        assert!(bad.message.contains("已确认原账号在线"));
         assert_eq!(engine.simulation_session.username.as_deref(), Some("demo"));
         assert_eq!(engine.accounts.len(), 1);
         assert_eq!(engine.snapshot.settings, before);
