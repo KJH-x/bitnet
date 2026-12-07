@@ -31,7 +31,7 @@ GUI 内嵌 Adobe Source Han Sans SC 2.001 的 Regular 与 Medium 子集，原始
 
 ## 额外静态库
 
-Linux 发布构建静态链接 OpenSSL，必须除 Rust 包装 crate 之外另带实际库的版权文件和其引用的完整 Apache-2.0 文本。例如在项目中保留已提取的原始文件后：
+Linux Lite 与 legacy-system 静态链接 Cargo 锁定的 OpenSSL 源码。许可生成器读取 `openssl-src` 中对应版本的原始许可证，并记录版本和源路径。Full 从构建环境中收录系统 OpenSSL 的许可，例如在项目中保留已提取的原始文件后：
 
 ```text
 python scripts/generate-notices.py --target x86_64-unknown-linux-gnu --output-dir build/licenses/linux-amd64 --extra-license OpenSSL=.local/linux-openssl/OpenSSL-COPYRIGHT.txt --extra-license OpenSSL-Apache-2.0=.local/linux-openssl/OpenSSL-APACHE-2.0.txt --strict

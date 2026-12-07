@@ -17,6 +17,7 @@ import subprocess
 import sys
 from typing import Any
 
+from package_profile import PROFILES, cargo_args, cargo_features, cargo_packages, static_tls
 
 PROJECT = Path(__file__).resolve().parent.parent
 MAX_DOCUMENT_BYTES = 8 * 1024 * 1024
@@ -35,9 +36,10 @@ def run_json(command: list[str], cwd: Path) -> dict[str, Any]:
     return json.loads(result.stdout)
 
 
-def active_cargo_packages(target: str) -> set[tuple[str, str]]:
+def active_cargo_packages(target: str, profile: str | None = None) -> set[tuple[str, str]]:
+    selection = cargo_args(profile) if profile else ["--workspace"]
     result = subprocess.run(
-        ["cargo", "tree", "--offline", "--locked", "--workspace", "--target", target,
+        ["cargo", "tree", "--offline", "--locked", *selection, "--target", target,
          "--edges", "normal,build", "--prefix", "none", "--format", "{p}", "--color", "never"],
         cwd=PROJECT, capture_output=True, timeout=120, check=False,
     )
@@ -153,10 +155,16 @@ def embedded_source_notices(name: str, root: Path, documents: dict[str, dict[str
     return result
 
 
-def selected_packages(metadata: dict[str, Any]) -> set[str]:
-    """Conservative normal + build closure of all workspace products, excluding dev-only edges."""
+def selected_packages(metadata: dict[str, Any], profile: str | None = None) -> set[str]:
+    """Normal and build closure of the selected workspace products."""
     nodes = {node["id"]: node for node in metadata["resolve"]["nodes"]}
     pending = list(metadata["workspace_members"])
+    if profile:
+        expected = set(cargo_packages(profile))
+        roots = {p["name"]: p["id"] for p in metadata["packages"] if p["id"] in pending and p["name"] in expected}
+        if expected - roots.keys():
+            raise ValueError(f"Package profile is missing Cargo roots: {', '.join(sorted(expected - roots.keys()))}")
+        pending = list(roots.values())
     selected: set[str] = set()
     while pending:
         package_id = pending.pop()
@@ -274,10 +282,11 @@ def bundled_font_notices(root: Path, documents: dict[str, dict[str, Any]]) -> li
 
 def collect(
     metadata: dict[str, Any], target: str, extras: list[str], active: set[tuple[str, str]],
+    profile: str | None = None,
 ) -> dict[str, Any]:
     root = Path(metadata["workspace_root"]).resolve()
     members = set(metadata["workspace_members"])
-    selected = selected_packages(metadata)
+    selected = selected_packages(metadata, profile)
     # Metadata can include optional dependencies reached through weak feature
     # references. Cargo's target tree shows which packages are actually active.
     packages = [
@@ -351,16 +360,22 @@ def collect(
             entry["warnings"].append("No original LICENSE/COPYING/NOTICE document found in the local package")
         for warning in entry["warnings"]:
             issues.append({"package": f"{entry['name']} {entry['version']}", "detail": warning})
-    external_documents = bundled_font_notices(root, documents)
+    external_documents = bundled_font_notices(root, documents) if profile in (None, "full") else []
     for value in extras:
         # LABEL=PATH is optional. A Windows drive colon is never split.
         label, supplied = value.split("=", 1) if "=" in value else (Path(value).name, value)
         path = Path(supplied).resolve(strict=True)
         document = read_document(path, path.parent, documents)
         external_documents.append({"name": label, "source": "explicit-local-file", "version": None, "spdx": None, "license_files": [document]})
-    return {
+    report = {
         "format_version": 1, "target": target,
-        "scope": "Offline Cargo normal/build dependency closure of all workspace members for the selected target. Dev-only edges excluded; build dependencies included conservatively. Not an exact linker SBOM. Features are Cargo-resolved metadata, which may be unified with dev features.",
+        "scope": " ".join((
+            f"Offline Cargo normal/build dependency closure of the {profile} payload for the selected target."
+            if profile else
+            "Offline Cargo normal/build dependency closure of all workspace members for the selected target.",
+            "Dev-only edges excluded; build dependencies included conservatively.",
+            "Features are Cargo-resolved metadata, which may be unified with dev features.",
+        )),
         "project_documents": project_documents,
         "packages": entries, "external_documents": external_documents,
         "documents": [documents[key] for key in sorted(documents)],
@@ -371,6 +386,19 @@ def collect(
             "packages_without_original_text": sum(not entry["license_files"] for entry in entries),
         },
     }
+    if profile:
+        report["profile"] = profile
+    if profile and static_tls(profile):
+        source = [entry for entry in entries if entry["name"] == "openssl-src"]
+        if len(source) != 1:
+            raise ValueError("The static TLS profile must resolve exactly one openssl-src package")
+        source = source[0]
+        upstream_version = source["version"].rpartition("+")[2]
+        paths = {item["path"] for item in source["license_files"]}
+        if "+" not in source["version"] or not paths.intersection({"openssl/LICENSE", "openssl/LICENSE.txt"}):
+            raise ValueError("The static TLS profile must include the upstream OpenSSL version and license")
+        report["bundled_openssl"] = {"version": upstream_version, "source_crate_version": source["version"]}
+    return report
 
 
 def render(report: dict[str, Any]) -> str:
@@ -424,6 +452,7 @@ def atomic_write(path: Path, text: str) -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", help="Rust target triple (default: rustc host)")
+    parser.add_argument("--profile", choices=PROFILES, help="Limit Linux notices to this package profile")
     parser.add_argument("--output-dir", type=Path, default=PROJECT / "build/licenses")
     parser.add_argument("--extra-license", action="append", default=[], metavar="[LABEL=]PATH", help="Additional local native-library/license document; repeatable")
     parser.add_argument("--strict", action="store_true", help="Write the report, then fail if any collection issue is found")
@@ -433,14 +462,21 @@ def main() -> int:
         target = arguments.target or host
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", target):
             raise ValueError("Invalid target triple")
+        if arguments.profile and not target.endswith("-linux-gnu"):
+            raise ValueError("Package profiles apply to Linux GNU targets")
         output = arguments.output_dir.resolve()
         if not inside(output, PROJECT):
             raise ValueError("Output directory must be inside this project")
         command = ["cargo", "metadata", "--offline", "--locked", "--format-version", "1", "--filter-platform", target]
         if target != host:
             command += ["--filter-platform", host]
+        if arguments.profile:
+            command.extend(cargo_features(arguments.profile))
         metadata = run_json(command, PROJECT)
-        report = collect(metadata, target, arguments.extra_license, active_cargo_packages(target))
+        report = collect(
+            metadata, target, arguments.extra_license,
+            active_cargo_packages(target, arguments.profile), arguments.profile,
+        )
         output.mkdir(parents=True, exist_ok=True)
         atomic_write(output / "THIRD-PARTY-NOTICES.txt", render(report))
         atomic_write(output / "THIRD-PARTY-NOTICES.json", json.dumps(report, ensure_ascii=False, indent=2) + "\n")

@@ -1,9 +1,12 @@
 [Unit]
 Description=BitNet campus connection manager
 After=network.target
+StartLimitIntervalSec=60
+StartLimitBurst=3
 
 [Service]
 Type=notify
+ExecStartPre=!/usr/libexec/bitnet/bitnet-credential-helper
 ExecStart=/usr/bin/bitengine --service
 DynamicUser=yes
 StateDirectory=bitnet

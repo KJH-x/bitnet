@@ -1,12 +1,12 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.6。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.7。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.2.6-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.2.7-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
-构建脚本只生成文件，不安装包、不注册服务、不发布到公网。CI 覆盖 Windows x86/x64/ARM64，Ubuntu amd64/arm64、Debian 12 i386，以及 macOS Intel/Apple Silicon。CI 定义已提供，首次远程执行及各系统安装验收仍待完成。
+构建脚本生成文件及签名。普通 CI 检查 Windows x86、x64 与原生 ARM64，Ubuntu amd64、arm64 和 glibc 2.27 的 Lite，以及 macOS Intel 和 Apple Silicon。Debian 12 i386 仅随手动开发打包进入构建。正式发布继续使用原有七个 Full 目标。
 
 各平台产物均写 `build-info.json`：记录版本、架构、渲染后端（固定 `vello-cpu`）、是否包含 iced-mcp 桥接（`mcp_bridge_included`，桥接默认不监听，需显式 `--iced-mcp` 配合模拟模式、独立数据目录与令牌）以及源码指纹。Linux 与 macOS 脚本至少写 `version`/`arch`/`renderer`/`source_sha256`；Windows 另含 `development`、`public_key`、`wix_source`、`static_crt_imports_checked` 与 `installation_tested`。
 
@@ -34,7 +34,15 @@ Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿�
 
 ## Linux 与 macOS
 
-Linux 在对应最低发行版原生构建 `cargo build --release --workspace --bins`，再执行 `DEVELOPMENT=1 ARCH=amd64 sh scripts/package-linux.sh`。架构取包管理器命名 `amd64/arm64/i386`；版本通过 `VERSION`，二进制路径通过 `BIN_DIR` 覆盖。Python 标准库按 Debian ar/tar 格式生成 core/gui DEB，显式设置 root 所有权和程序/数据权限，再用 `dpkg-deb --info` 验证，兼容 WSL 的 NTFS stage，不运行维护脚本。需准备 OpenSSL、X11、Wayland、xkbcommon、fontconfig 的开发依赖。包依赖写入实际宿主 glibc 最低版本，不得把 Ubuntu 24.04 的产物宣传为 22.04 兼容。
+| `PACKAGE_PROFILE` | 构建环境 | 程序与产物 |
+| --- | --- | --- |
+| `full`（默认） | Ubuntu 22.04 amd64/arm64 | 七个应用和系统凭据助手。core/gui DEB、Full 个人归档，可选 RPM 与 AppImage |
+| `lite` | Ubuntu 18.04 amd64 或 Debian 12 i386 | 引擎、维护工具、CLI、TUI、Web 日志查看器。仅 `bitnet-lite-<版本>-linux-<架构>.tar.gz` |
+| `legacy-system` | Ubuntu 18.04 amd64 | 在 Lite 程序基础上加入系统凭据助手。仅开发用 `bitnet-core_<版本>~legacy1_amd64.deb` |
+
+Lite 和 legacy-system 使用静态 OpenSSL，归档元数据记录实际版本、组件与原始许可证。统一选择器 `scripts/package_profile.py <profile> cargo-args` 提供 Cargo 包和 feature 参数。amd64 使用 `scripts/build-linux-lite-amd64.sh` 构建并隔离两种暂存目录。打包时先用 `cargo fetch --locked --target <目标>` 补齐工作区许可解析所需源码，再用 `BIN_DIR` 指定对应目录。打包器核验 ELF 架构、glibc 符号上限、动态库和实际程序集合。Full 的输出目录格式沿用旧版，Lite 与 legacy-system 分别追加 `-lite` 和 `-legacy-system`。
+
+Jammy 打包步骤从固定 SHA-256 的 Minisign 0.12 源码原生构建工具，普通构建无需安装签名工具。Debian 12 和 Ubuntu 24.04 可使用发行版 Minisign。[上游源码](https://github.com/jedisct1/minisign/tree/0.12)
 
 Linux/macOS 构建前先执行 `sh scripts/prepare-signing.sh --development`，再导出 `.local/release-keys/public.env` 中的公钥。正式构建改用外部密钥文件，不使用 development。打包时开发构建需显式 `DEVELOPMENT=1`；脚本会校验维护二进制已编译相同公钥。构建前后须生成与验证源码凭据，打包脚本拒绝缺失凭据、源码变化或标签版本不符的产物：
 

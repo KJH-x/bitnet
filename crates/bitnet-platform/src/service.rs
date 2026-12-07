@@ -48,9 +48,70 @@ pub fn run(
 pub fn notify_ready() -> Result<(), AppError> {
     notify("READY=1")
 }
+#[cfg(target_os = "linux")]
+pub fn notify_credentials_unavailable() -> Result<(), AppError> {
+    notify("STATUS=credentials unavailable")
+}
+
 pub fn notify_watchdog() -> Result<(), AppError> {
     notify("WATCHDOG=1")
 }
+
+#[cfg(target_os = "linux")]
+pub fn linux_systemctl() -> &'static str {
+    if std::path::Path::new("/usr/bin/systemctl").is_file() {
+        "/usr/bin/systemctl"
+    } else {
+        "/bin/systemctl"
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_unit_fragment() -> Result<Option<std::path::PathBuf>, AppError> {
+    let (code, output) = bounded_output(
+        linux_systemctl(),
+        &[
+            "show",
+            "--property=FragmentPath",
+            "--value",
+            "bitnet.service",
+        ],
+    )?;
+    if code != Some(0) {
+        return Err(crate::error(
+            bitnet_core::ErrorCode::Unavailable,
+            "Could not query the active BitNet system unit",
+        ));
+    }
+    let path = output.trim();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
+}
+
+#[cfg(target_os = "linux")]
+pub fn linux_credential_delivery() -> Result<&'static str, AppError> {
+    let (code, version) = bounded_output(
+        linux_systemctl(),
+        &["show", "--property=Version", "--value"],
+    )?;
+    let major = version
+        .trim()
+        .split(['.', '-', '~'])
+        .next()
+        .and_then(|part| part.parse::<u32>().ok());
+    match (code, major) {
+        (Some(0), Some(247..)) => Ok("systemd-native"),
+        (Some(0), Some(237..247)) => Ok("runtime-directory"),
+        (Some(0), Some(_)) => Err(crate::error(
+            bitnet_core::ErrorCode::Incompatible,
+            "The BitNet system service requires systemd 237 or newer",
+        )),
+        _ => Err(crate::error(
+            bitnet_core::ErrorCode::Unavailable,
+            "Could not determine the running systemd version",
+        )),
+    }
+}
+
 fn notify(message: &str) -> Result<(), AppError> {
     #[cfg(target_os = "linux")]
     {
@@ -82,7 +143,7 @@ fn unix_status() -> ServiceStatus {
     #[cfg(target_os = "linux")]
     {
         let result = bounded_output(
-            "/usr/bin/systemctl",
+            linux_systemctl(),
             &[
                 "show",
                 crate::UNIX_SERVICE_NAME,

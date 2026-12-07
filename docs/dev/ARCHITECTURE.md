@@ -40,7 +40,7 @@ Iced 使用 Vello CPU 光栅化软件渲染（`iced_renderer` 由仓库内 `crat
 
 稳定在线时，认证查询间隔按 10、20、40 秒逐步增至用户上限；错误走独立的指数退避。网络事件与睡眠后时间间隔异常触发快速复查。外网 HTTP、多目标 DNS 和 IPv6 TCP 可达性仅供健康诊断，健康失败不会注销校园认证。持续在线统计只累计连续成功观测的区间，不把网关不可达时段当成已确认在线，不替代校方计费数据。
 
-Windows 使用当前身份 DPAPI，系统服务要求固定 `NT SERVICE\BitNet` 身份。Linux 系统服务通过 systemd LoadCredential 获得 32 字节主密钥，再用成熟 AES-256-GCM 库加密账户集合；密钥只生成一次并保留，不能把 machine-id 当作秘密。Linux 桌面模式使用 Secret Service，缺失或锁定时提示修复而不保存明文。macOS 使用 Keychain，系统上下文与用户会话上下文隔离。
+Windows 使用当前身份 DPAPI，系统服务使用 `NT SERVICE\BitNet`。Linux 系统服务用 AES-256-GCM 加密账号库。主密钥由 systemd 原生交付，旧版 systemd 由特权助手暂存至服务运行时目录。Linux 个人模式使用 Secret Service，缺失或锁定时返回凭据不可用。macOS 使用 Keychain，隔离系统与个人凭据。[Linux 凭据交付与就绪条件](CREDENTIAL-DELIVERY.md)
 
 所有保存的密码只允许覆盖，不提供 GetPassword、通用解密或携带凭据的任意 HTTP 代理。Secret 的 Debug 永远脱敏；日志、诊断和 IPC 返回模型不包含密码、完整认证 URL、challenge 或 SRUN info。密码仅在加密存储和必要的请求期间使用。
 

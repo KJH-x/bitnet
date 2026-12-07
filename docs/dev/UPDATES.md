@@ -85,7 +85,9 @@ Service MSI 的固定 UpgradeCode 为 `{7FBA8135-7341-4F91-A39E-615190032EA2}`�
 
 ## Linux 与 macOS 系统维护
 
-Linux 系统包使用固定 systemd unit `bitnet.service`，维护动作仅调用固定参数的 systemctl/dpkg。移除运行 unit 后，重新安装/修复会核验 root 持有的 `/usr/lib/bitnet/templates/bitnet.service` 与所有父目录权限，恢复到 `/etc/systemd/system/bitnet.service`；模板默认保留。macOS 首次从 DMG 复制 App、系统 helper 尚不存在时，GUI 只允许从自身固定 `Contents/Resources/packages/Service.pkg` 读取包，使用编译公钥验证相邻 `.minisig` 后打开系统 Installer。此时结果为 `installer_opened:true, installation_confirmed:false`；用户必须在系统安装器完成授权与安装，再刷新服务状态。打开安装器不代表安装成功，也不作为后续特权动作的授权。已有 helper 时，每次操作仍通过固定 helper 独立请求授权并重新验证在线更新内容。
+Linux 系统服务使用 `bitnet.service`。维护工具检查 `FragmentPath`、可信模板和已安装的凭据助手，再通过系统目录中的 `systemctl` 执行动作。重新安装或修复可从 `/usr/lib/bitnet/templates/bitnet.service` 恢复活动 unit，兼容 `/lib` 与 `/usr/lib` 的系统包布局。DEB 升级保留原运行和开机启动状态。旧版服务的开发 DEB 带 `~legacy1` 修订，沿用主密钥与加密账号库。[系统凭据交付与就绪条件](CREDENTIAL-DELIVERY.md)
+
+macOS 首次从 DMG 复制 App、系统 helper 尚不存在时，GUI 只允许从自身固定 `Contents/Resources/packages/Service.pkg` 读取包，使用编译公钥验证相邻 `.minisig` 后打开系统 Installer。此时结果为 `installer_opened:true, installation_confirmed:false`；用户必须在系统安装器完成授权与安装，再刷新服务状态。打开安装器不代表安装成功，也不作为后续特权动作的授权。已有 helper 时，每次操作仍通过固定 helper 独立请求授权并重新验证在线更新内容。
 
 macOS 使用以下 root 持有的模板，ServiceInstall/Repair 恢复两份 LaunchDaemon plist：
 

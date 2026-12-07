@@ -104,18 +104,10 @@ impl Engine {
                 }],
             )
         } else {
-            match CredentialStore::open(scope, &paths.data_dir) {
-                Ok(store) => {
-                    let accounts = match store.load() {
-                        Ok(a) => a,
-                        Err(e) => {
-                            snapshot.last_error = Some(e);
-                            snapshot.state = EngineState::CredentialsUnavailable;
-                            Vec::new()
-                        }
-                    };
-                    (Some(Vault::Real(store)), accounts)
-                }
+            match CredentialStore::open(scope, &paths.data_dir)
+                .and_then(|store| Ok((store.load()?, store)))
+            {
+                Ok((accounts, store)) => (Some(Vault::Real(store)), accounts),
                 Err(e) => {
                     snapshot.last_error = Some(e);
                     snapshot.state = EngineState::CredentialsUnavailable;
@@ -269,15 +261,21 @@ impl Engine {
         persistence::write_settings(&self.paths.config_file, &self.snapshot.settings)
     }
     fn save_accounts(&mut self, accounts: &[AccountSecret]) -> Result<(), AppError> {
-        if self.vault.is_none() {
-            self.vault = Some(Vault::Real(CredentialStore::open(
-                self.snapshot.scope,
-                &self.paths.data_dir,
-            )?));
-        }
-        match self.vault.as_ref().unwrap() {
-            Vault::Real(store) => store.save(accounts),
-            Vault::Simulation => Ok(()),
+        match &self.vault {
+            Some(Vault::Real(store)) => store.save(accounts),
+            Some(Vault::Simulation) => Ok(()),
+            None => {
+                let store = CredentialStore::open(self.snapshot.scope, &self.paths.data_dir)?;
+                if !store.load()?.is_empty() {
+                    return Err(AppError::new(
+                        ErrorCode::CredentialsUnavailable,
+                        "请重启后台以重新读取已保存的账号，再修改账号",
+                    ));
+                }
+                store.save(accounts)?;
+                self.vault = Some(Vault::Real(store));
+                Ok(())
+            }
         }
     }
     fn set_error(&mut self, error: AppError) {
@@ -2434,7 +2432,17 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     let (tx, mut requests) = mpsc::channel::<Envelope>(24);
     let (publish, state) = watch::channel(Snapshot::new(scope));
     let mut engine = Engine::open(scope, simulation, publish)?;
-    let ipc = tokio::spawn(crate::ipc::serve(scope, tx, state));
+    let strict_service_startup = cfg!(target_os = "linux") && scope == Scope::System && !simulation;
+    if strict_service_startup && engine.snapshot.state == EngineState::CredentialsUnavailable {
+        #[cfg(target_os = "linux")]
+        let _ = bitnet_platform::service::notify_credentials_unavailable();
+        return Err(engine.snapshot.last_error.take().unwrap_or_else(|| {
+            AppError::new(
+                ErrorCode::CredentialsUnavailable,
+                "System credentials are unavailable",
+            )
+        }));
+    }
     let mut changes = bitnet_platform::network::subscribe_changes()?;
     if changes.polling_only {
         engine
@@ -2455,9 +2463,36 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
             .push("native_network_events".into());
     }
     engine.emit();
+    let ipc = if strict_service_startup {
+        let (listening_tx, listening_rx) = tokio::sync::oneshot::channel();
+        let ipc = tokio::spawn(crate::ipc::serve_with_readiness(
+            scope,
+            tx,
+            state,
+            listening_tx,
+        ));
+        if listening_rx.await.is_err() {
+            ipc.await.map_err(|_| {
+                AppError::new(ErrorCode::Unavailable, "System IPC failed to start")
+            })??;
+            return Err(AppError::new(
+                ErrorCode::Unavailable,
+                "System IPC did not start",
+            ));
+        }
+        ipc
+    } else {
+        tokio::spawn(crate::ipc::serve(scope, tx, state))
+    };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let _ = bitnet_platform::service::notify_ready();
+    if let (true, Err(error)) = (
+        strict_service_startup,
+        bitnet_platform::service::notify_ready(),
+    ) {
+        ipc.abort();
+        return Err(error);
+    }
     let mut next_setup_accept = if !simulation
         && !changes.polling_only
         && matches!(engine.vault, Some(Vault::Real(_)))

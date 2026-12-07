@@ -33,7 +33,7 @@ extern "C" {
 }
 #[link(name = "CoreFoundation", kind = "framework")]
 extern "C" {
-    fn CFRelease(value: Ref);
+    fn CFRelease(value: *const c_void);
 }
 pub(super) fn key(scope: Scope, data_dir: &Path) -> Result<[u8; 32], AppError> {
     let service = b"top.nsapi.bitnet.masterkey.v1";

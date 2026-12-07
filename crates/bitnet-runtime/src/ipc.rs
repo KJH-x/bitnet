@@ -324,8 +324,12 @@ mod native {
         scope: Scope,
         queue: mpsc::Sender<Envelope>,
         state: watch::Receiver<Snapshot>,
+        listening: Option<oneshot::Sender<()>>,
     ) -> Result<(), AppError> {
         let mut server = create(scope, true)?;
+        if let Some(listening) = listening {
+            let _ = listening.send(());
+        }
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
         loop {
             server.connect().await.map_err(|_| unavailable())?;
@@ -517,6 +521,7 @@ mod native {
         scope: Scope,
         queue: mpsc::Sender<Envelope>,
         state: watch::Receiver<Snapshot>,
+        listening: Option<oneshot::Sender<()>>,
     ) -> Result<(), AppError> {
         let path = endpoint(scope)?;
         if let Some(parent) = std::path::Path::new(&path).parent() {
@@ -541,6 +546,9 @@ mod native {
             std::fs::Permissions::from_mode(if scope == Scope::System { 0o666 } else { 0o600 }),
         )
         .map_err(|_| unavailable())?;
+        if let Some(listening) = listening {
+            let _ = listening.send(());
+        }
         let semaphore = std::sync::Arc::new(tokio::sync::Semaphore::new(24));
         loop {
             let (mut stream, _) = listener.accept().await.map_err(|_| unavailable())?;
@@ -589,5 +597,14 @@ pub async fn serve(
     queue: mpsc::Sender<Envelope>,
     state: watch::Receiver<Snapshot>,
 ) -> Result<(), AppError> {
-    native::serve(scope, queue, state).await
+    native::serve(scope, queue, state, None).await
+}
+
+pub(crate) async fn serve_with_readiness(
+    scope: Scope,
+    queue: mpsc::Sender<Envelope>,
+    state: watch::Receiver<Snapshot>,
+    listening: oneshot::Sender<()>,
+) -> Result<(), AppError> {
+    native::serve(scope, queue, state, Some(listening)).await
 }

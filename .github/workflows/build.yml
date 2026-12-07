@@ -110,7 +110,11 @@ jobs:
         with:
           toolchain: ${{ env.BITNET_RUST_VERSION }}
           components: rustfmt, clippy
-      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev minisign rpm squashfs-tools
+      - run: sudo apt-get update && sudo apt-get install -y libssl-dev pkg-config libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev
+      - if: inputs.production || inputs.package
+        run: |
+          sudo apt-get install -y build-essential cmake libsodium-dev rpm squashfs-tools
+          sh scripts/bootstrap-minisign.sh >> "$GITHUB_ENV"
       - if: inputs.production
         run: python3 scripts/prepare-ci-signing.py
         env:
@@ -139,6 +143,66 @@ jobs:
         with:
           name: linux-${{ matrix.arch }}-${{ inputs.production && 'production' || 'development' }}
           path: dist/BitNet-${{ steps.version.outputs.version }}-linux-${{ matrix.arch }}/
+  linux-lite-amd64:
+    if: ${{ !inputs.production && (github.event_name != 'workflow_dispatch' || inputs.build_target != 'macos-x64') }}
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.BITNET_RUST_VERSION }}
+      - name: Test package profiles, notices, and source evidence
+        run: |
+          python3 scripts/test-linux-package-profile.py
+          python3 scripts/test-generate-notices.py
+          python3 scripts/test-fingerprint-source.py
+      - if: inputs.package
+        run: |
+          sudo apt-get update && sudo apt-get install -y minisign
+          sh scripts/prepare-signing.sh --development
+          cat .local/release-keys/public.env >> "$GITHUB_ENV"
+      - name: Build and verify Linux Lite on glibc 2.27
+        env:
+          BUILD_PROFILE: ${{ inputs.package && 'legacy-system' || 'lite' }}
+        run: |
+          python3 scripts/fingerprint-source.py --write .local/lite-build-source.json
+          bash scripts/build-linux-lite-amd64.sh "$BUILD_PROFILE"
+          bin=.local/ci-linux-lite/lite
+          python3 scripts/fingerprint-source.py --check .local/lite-build-source.json --write "$bin/bitnet-build-source.json"
+          python3 scripts/check-unix-payload.py linux amd64 2.27 "$bin" --profile lite
+          python3 tests/e2e.py --bin-dir "$bin"
+          python3 tests/lite_e2e.py --bin-dir "$bin"
+      - name: Start each executable on supported compatibility baselines
+        run: |
+          read -r -a programs <<< "$(python3 scripts/package_profile.py lite applications)"
+          for image in ubuntu:18.04 ubuntu:20.04 ubuntu:22.04; do
+            docker run --rm --network none -v "$PWD/.local/ci-linux-lite/lite:/bitnet:ro" "$image" \
+              sh -ec 'for program do "/bitnet/$program" --help >/dev/null; done' sh "${programs[@]}"
+          done
+      - name: Build development Lite and legacy service packages
+        if: inputs.package
+        run: |
+          cargo fetch --locked --target x86_64-unknown-linux-gnu
+          python3 scripts/fingerprint-source.py --check .local/lite-build-source.json --write .local/ci-linux-lite/legacy-system/bitnet-build-source.json
+          for profile in lite legacy-system; do
+            DEVELOPMENT=1 ARCH=amd64 PACKAGE_PROFILE="$profile" BIN_DIR="$PWD/.local/ci-linux-lite/$profile" sh scripts/package-linux.sh
+          done
+      - name: Resolve package version
+        if: inputs.package
+        id: version
+        run: echo "version=$(python3 scripts/package-version.py)" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          if-no-files-found: error
+          name: linux-amd64-lite-development
+          path: dist/BitNet-${{ steps.version.outputs.version }}-linux-amd64-lite/
+      - uses: actions/upload-artifact@v4
+        if: inputs.package
+        with:
+          if-no-files-found: error
+          name: linux-amd64-legacy-system-development
+          path: dist/BitNet-${{ steps.version.outputs.version }}-linux-amd64-legacy-system/
   linux-i386:
     if: inputs.package && !inputs.production && inputs.build_target != 'macos-x64'
     runs-on: ubuntu-24.04
@@ -147,21 +211,24 @@ jobs:
       - name: Build on Debian 12 i386 baseline
         run: |
           docker run --rm --platform linux/386 -e BITNET_RUST_VERSION -v "$PWD:/work" -w /work i386/debian:12 sh -ec '
-            apt-get update
-            apt-get install -y curl ca-certificates git build-essential pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev minisign python3
+            apt-get -o Acquire::Retries=3 update
+            apt-get -o Acquire::Retries=3 install -y curl ca-certificates git build-essential pkg-config perl minisign python3
             curl --proto "=https" --tlsv1.2 -sSf https://sh.rustup.rs -o /tmp/rustup.sh
-            sh /tmp/rustup.sh -y --default-toolchain "$BITNET_RUST_VERSION" --profile minimal --component rustfmt --component clippy
+            sh /tmp/rustup.sh -y --default-host i686-unknown-linux-gnu --default-toolchain "$BITNET_RUST_VERSION" --profile minimal --component rustfmt --component clippy
             . /root/.cargo/env
             sh scripts/prepare-signing.sh --development
             set -a; . .local/release-keys/public.env; set +a
+            set -- $(python3 scripts/package_profile.py lite cargo-args)
             cargo fmt --all -- --check
-            cargo clippy --locked --workspace --all-targets -- -D warnings
-            cargo test --locked --workspace
+            cargo clippy --locked "$@" --all-targets -- -D warnings
+            cargo test --locked "$@"
             python3 scripts/fingerprint-source.py --write .local/build-source-before.json
-            cargo build --locked --release --workspace --bins
+            cargo build --locked "$@" --release --bins
             python3 tests/e2e.py --bin-dir target/release
+            python3 tests/lite_e2e.py --bin-dir target/release
             python3 scripts/fingerprint-source.py --check .local/build-source-before.json --write target/release/bitnet-build-source.json
-            DEVELOPMENT=1 ARCH=i386 sh scripts/package-linux.sh'
+            cargo fetch --locked --target i686-unknown-linux-gnu
+            DEVELOPMENT=1 ARCH=i386 PACKAGE_PROFILE=lite sh scripts/package-linux.sh'
       - name: Resolve package version
         if: inputs.production || inputs.package
         id: version
@@ -170,8 +237,9 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: inputs.production || inputs.package
         with:
-          name: linux-i386-development
-          path: dist/BitNet-${{ steps.version.outputs.version }}-linux-i386/
+          if-no-files-found: error
+          name: linux-i386-lite-development
+          path: dist/BitNet-${{ steps.version.outputs.version }}-linux-i386-lite/
   macos:
     runs-on: ${{ matrix.runner }}
     environment: ${{ inputs.production && 'release' || 'development' }}
@@ -189,7 +257,8 @@ jobs:
         with:
           toolchain: ${{ env.BITNET_RUST_VERSION }}
           components: rustfmt, clippy
-      - run: brew install minisign
+      - if: inputs.production || inputs.package
+        run: brew install minisign
       - if: inputs.production
         run: python3 scripts/prepare-ci-signing.py
         env:

@@ -54,7 +54,7 @@
 | --- | --- | --- | --- |
 | MODE-01 | P0 | 实现；部分已验 | per-user 客户端和用户引擎；GUI 编译、E1；标准非管理员安装/认证待验。 |
 | MODE-02 | P0 | 已验 | E1 无 GUI 独立运行与停止引擎。 |
-| MODE-03 | P0 | 待验 | Windows SCM、Linux systemd、macOS LaunchDaemon 源码；三平台未登录冷启动认证未验。 |
+| MODE-03 | P0 | 实现；待实机 | Windows SCM、Linux systemd、macOS LaunchDaemon。Linux 237/245 已验证凭据交付和就绪；三平台未登录冷启动认证仍待实机。 |
 | MODE-04 | P0 | 待验 | 启动配置在 I；需实机确认服务与凭据均就绪。 |
 | MODE-05 | P0 | 待验 | 服务恢复/Restart 策略存在；真实崩溃恢复未演练。 |
 | MODE-06 | P0 | 实现；部分已验 | 同一 SDK/IPC；E1/E2；GUI 与已安装系统服务联动待验。 |

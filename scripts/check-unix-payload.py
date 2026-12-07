@@ -6,10 +6,15 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import struct
 import subprocess
 
-PROGRAMS = ("bitengine", "bitctl", "bitmaint", "bitnet-gui", "bitnet-tray", "bitnet-tui", "bitnet-web")
+from package_profile import (
+    FULL_APPLICATIONS, OPENSSL_LIBRARIES, PROFILES, SERVICE_HELPER,
+    glibc_baseline, programs, static_tls,
+)
+
 ELF_TARGETS = {"amd64": (2, 62), "arm64": (2, 183), "i386": (1, 3)}
 MACH_TARGETS = {"x86_64": 0x01000007, "arm64": 0x0100000C, "aarch64": 0x0100000C}
 
@@ -31,7 +36,7 @@ def display(value):
     return ".".join(map(str, value[:2] if value[2] == 0 else value))
 
 
-def elf(file, arch, baseline):
+def elf(file, arch, baseline, require_static_tls=False):
     with file.open("rb") as binary:
         header = binary.read(20)
     if (len(header) != 20 or header[:4] != b"\x7fELF" or header[5] != 1
@@ -48,11 +53,14 @@ def elf(file, arch, baseline):
     dynamic = inspect("readelf", "--dynamic", "--wide", file)
     libraries = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
     for name in libraries:
-        if ("/" in name or (
-            name.startswith(("libssl.so", "libcrypto.so"))
-            and name not in {"libssl.so.3", "libcrypto.so.3"}
-        )):
+        if "/" in name:
             raise ValueError(f"unexpected dynamic dependency {name}")
+        if name.startswith(OPENSSL_LIBRARIES) and (
+            require_static_tls or name not in {"libssl.so.3", "libcrypto.so.3"}
+        ):
+            raise ValueError(f"unexpected dynamic dependency {name}")
+    if require_static_tls and re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
+        raise ValueError("unexpected dynamic library search path")
     return {"minimum_glibc": display(required) if required else None, "libraries": libraries}
 
 
@@ -118,27 +126,56 @@ def digest(file):
     return sha.hexdigest()
 
 
+def verify_payload(platform, arch, baseline, directory, profile, snapshot=None):
+    if platform == "linux":
+        baseline = glibc_baseline(profile, arch, baseline)
+        selected = programs(profile)
+        if profile != "full":
+            forbidden = set((*FULL_APPLICATIONS, SERVICE_HELPER)) - set(selected)
+            for program in sorted(forbidden):
+                candidate = directory / program
+                if candidate.exists() or candidate.is_symlink():
+                    raise ValueError(f"{candidate}: unexpected program for the {profile} profile")
+    else:
+        if profile != "full":
+            raise ValueError(f"the {profile} profile is only supported on Linux")
+        selected = (*FULL_APPLICATIONS, "bitkeychain")
+    limit = version(baseline)
+    evidence = {}
+    for program in selected:
+        file = directory / program
+        try:
+            if snapshot:
+                file = Path(shutil.copyfile(file, snapshot / program))
+            if platform == "linux":
+                evidence[program] = elf(file, arch, limit, static_tls(profile))
+            else:
+                evidence[program] = mach(file, arch, limit)
+            evidence[program]["unsigned_payload_sha256"] = digest(file)
+        except (OSError, ValueError, subprocess.CalledProcessError) as error:
+            raise ValueError(f"{file}: {error}") from error
+    return {"baseline": baseline, "programs": evidence}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("platform", choices=("linux", "macos"))
     parser.add_argument("arch")
     parser.add_argument("baseline")
     parser.add_argument("directory", type=Path)
+    parser.add_argument("--profile", choices=PROFILES, default="full")
+    parser.add_argument("--snapshot", type=Path, help="Inspect and record copies in this empty staging directory")
     args = parser.parse_args()
     targets = ELF_TARGETS if args.platform == "linux" else MACH_TARGETS
-    checker = elf if args.platform == "linux" else mach
     if args.arch not in targets:
         parser.error(f"unsupported {args.platform} architecture {args.arch}")
-    programs = PROGRAMS if args.platform == "linux" else (*PROGRAMS, "bitkeychain")
-    evidence = {}
-    for program in programs:
-        file = args.directory / program
-        try:
-            evidence[program] = checker(file, args.arch, version(args.baseline))
-            evidence[program]["unsigned_payload_sha256"] = digest(file)
-        except (OSError, ValueError, subprocess.CalledProcessError) as error:
-            parser.error(f"{file}: {error}")
-    print(json.dumps({"baseline": args.baseline, "programs": evidence}, sort_keys=True))
+    try:
+        if args.snapshot and (not args.snapshot.is_dir() or any(args.snapshot.iterdir())):
+            raise ValueError("Snapshot must be an existing empty directory")
+        evidence = verify_payload(args.platform, args.arch, args.baseline, args.directory, args.profile, args.snapshot)
+    except (OSError, ValueError) as error:
+        parser.error(str(error))
+    print(json.dumps(evidence, sort_keys=True))
 
 
 if __name__ == "__main__":

@@ -3,6 +3,8 @@ use bitnet_core::{AppError, ErrorCode, Scope};
 use std::path::{Path, PathBuf};
 
 pub mod credentials;
+#[cfg(target_os = "linux")]
+pub mod linux_credentials;
 pub mod network;
 mod secure_fs;
 pub mod service;

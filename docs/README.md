@@ -20,6 +20,7 @@
 | [`dev/PLATFORM-PARITY.md`](dev/PLATFORM-PARITY.md) | 平台与发行对照：Windows / Linux / macOS 的实现差异与验证状态矩阵 | 支持范围或平台实现变化时 |
 | [`dev/FEATURE-MATRIX.md`](dev/FEATURE-MATRIX.md) | 能力覆盖矩阵与验证快照（基线注在文首） | 能力增删时；只作快照，不替代实机验收 |
 | [`dev/STATUS.md`](dev/STATUS.md) | 实现与验收状态：按版本时间序的证据、门禁数字、未验证项 | **每次发包必写一段** |
+| [`dev/CREDENTIAL-DELIVERY.md`](dev/CREDENTIAL-DELIVERY.md) | Linux 系统凭据交付、文件权限、服务就绪与隔离验证 | 凭据交付方式或 systemd 基线变化时 |
 | [`dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md`](dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md) | 计划中的加密诊断包：检查项、导出流程、加密封装 | 计划状态变化时 |
 
 ## 历史记录（已移出仓库跟踪）
@@ -38,6 +39,8 @@
 | `build-source-provenance.json` | 2026-10-27 的构建来源快照 |
 | `validation-2026-10-27.json` / `validation-2026-10-31.json` | 历史验证快照 |
 | `DESIGN-AND-PROGRESS.md` | 项目介绍初稿（本地未跟踪文件）；目标与产品决策已并入根 `README.md`，排障设计已并入 `dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md` |
+| `COMPATIBILITY-FINDINGS.md` | 2026-12-06 本地调查初稿，相关结论并入平台矩阵、凭据交付和验收状态 |
+| `CREDENTIAL-DELIVERY-before-implementation.md` | Linux 双路径凭据交付实现前的设计稿 |
 
 ## 每轮发包前的文档同步清单
 
@@ -51,3 +54,4 @@
 6. **`dev/FEATURE-MATRIX.md`**：新增/移除能力同步勾选，快照声明里的复核日期更新；它不承担“现状态”职责。
 7. **`LICENSES.md` 与 `docs/licenses/`**：依赖变化后重跑 `scripts/generate-notices.py`，并确认 `upstream-provenance.json` 的名称/版本/提交与 `Cargo.lock` 一致。
 8. **链接自检**：`README.md`、本文件、`docs/*.md`、`docs/dev/*.md` 中的相对链接都能打开；指向已归档文件的链接必须使用 `416d776` 的绝对地址。
+9. **`dev/CREDENTIAL-DELIVERY.md`**：systemd 最低版本、双路径实现状态、helper 与 unit 的实际内容是否与代码一致；凭据失败时是否仍然报告就绪。

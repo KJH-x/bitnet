@@ -79,6 +79,7 @@ impl CredentialStore {
         if accounts.len() > 128 {
             return Err(error(ErrorCode::InvalidInput, "Too many accounts"));
         }
+        self.load()?;
         let plaintext = Zeroizing::new(
             serde_json::to_vec(accounts)
                 .map_err(|_| error(ErrorCode::Internal, "Cannot encode account data"))?,
@@ -95,7 +96,10 @@ impl CredentialStore {
     }
 }
 fn invalid_store() -> AppError {
-    error(ErrorCode::CredentialsUnavailable,"Credential data is damaged, incompatible, or protected by a different key; enter credentials again")
+    error(
+        ErrorCode::CredentialsUnavailable,
+        "Stored credentials could not be read. Restore the original key or account backup first",
+    )
 }
 
 #[cfg(any(not(windows), test))]
@@ -144,41 +148,8 @@ fn decrypt(key: &[u8; 32], encoded: &[u8]) -> Result<Vec<u8>, AppError> {
 
 #[cfg(target_os = "linux")]
 fn platform_key(scope: Scope, data_dir: &Path) -> Result<[u8; 32], AppError> {
-    use std::os::unix::fs::MetadataExt;
     if scope == Scope::System {
-        let directory = std::env::var_os("CREDENTIALS_DIRECTORY")
-            .map(PathBuf::from)
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| {
-                error(
-                    ErrorCode::CredentialsUnavailable,
-                    "systemd LoadCredential masterkey is required",
-                )
-            })?;
-        let path = directory.join("masterkey");
-        crate::reject_link(&path)?;
-        let m = std::fs::metadata(&path).map_err(|_| {
-            error(
-                ErrorCode::CredentialsUnavailable,
-                "Cannot read systemd credential masterkey",
-            )
-        })?;
-        if !m.is_file()
-            || m.mode() & 0o077 != 0
-            || ![0, unsafe { libc::geteuid() }].contains(&m.uid())
-        {
-            return Err(error(
-                ErrorCode::PermissionDenied,
-                "systemd masterkey permissions are unsafe",
-            ));
-        }
-        let bytes = Zeroizing::new(std::fs::read(path).map_err(|_| invalid_store())?);
-        return bytes.as_slice().try_into().map_err(|_| {
-            error(
-                ErrorCode::CredentialsUnavailable,
-                "systemd masterkey must contain exactly 32 bytes",
-            )
-        });
+        return crate::linux_credentials::system_key();
     }
     desktop_secret_service_key(data_dir)
 }
@@ -356,8 +327,13 @@ mod tests {
         );
         let mut bad = saved;
         *bad.last_mut().unwrap() ^= 1;
-        std::fs::write(temp.path().join("accounts.enc"), bad).unwrap();
+        std::fs::write(temp.path().join("accounts.enc"), &bad).unwrap();
         assert!(store.load().is_err());
+        assert_eq!(
+            store.save(&[account()]).unwrap_err().code,
+            ErrorCode::CredentialsUnavailable
+        );
+        assert_eq!(std::fs::read(&store.file).unwrap(), bad);
     }
     #[cfg(not(windows))]
     #[test]
@@ -380,5 +356,16 @@ mod tests {
             !String::from_utf8_lossy(&std::fs::read(&store.file).unwrap())
                 .contains("fixture-password")
         );
+        let saved = std::fs::read(&store.file).unwrap();
+        let wrong_key = CredentialStore {
+            scope: Scope::User,
+            file: store.file.clone(),
+            key: Zeroizing::new([20; 32]),
+        };
+        assert_eq!(
+            wrong_key.save(&[]).unwrap_err().code,
+            ErrorCode::CredentialsUnavailable
+        );
+        assert_eq!(std::fs::read(&store.file).unwrap(), saved);
     }
 }

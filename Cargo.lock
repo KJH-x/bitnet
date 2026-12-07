@@ -441,7 +441,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-cli"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
  "bitnet-launcher",
@@ -457,7 +457,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-core"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "serde",
  "serde_json",
@@ -468,7 +468,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-desktop"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
  "bitnet-platform",
@@ -487,7 +487,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-gateway"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "bitnet-core",
@@ -510,7 +510,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-gui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
  "bitnet-desktop",
@@ -530,14 +530,14 @@ dependencies = [
 
 [[package]]
 name = "bitnet-launcher"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
 ]
 
 [[package]]
 name = "bitnet-platform"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "aes-gcm",
  "base64 0.22.1",
@@ -553,7 +553,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-runtime"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "base64 0.22.1",
  "bitnet-core",
@@ -566,6 +566,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "minisign-verify",
+ "openssl",
  "reqwest",
  "rusqlite",
  "semver",
@@ -583,7 +584,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-tui"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
  "bitnet-launcher",
@@ -598,7 +599,7 @@ dependencies = [
 
 [[package]]
 name = "bitnet-web"
-version = "0.2.6"
+version = "0.2.7"
 dependencies = [
  "bitnet-core",
  "bitnet-platform",
@@ -3684,6 +3685,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7c87def4c32ab89d880effc9e097653c8da5d6ef28e6b539d313baaacfbafcbe"
 
 [[package]]
+name = "openssl-src"
+version = "300.6.1+3.6.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "46eb8fb9fb3b61ce1c0f8a026c4c1a0714d3a9e138e7fbde78753ce2babc3846"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "openssl-sys"
 version = "0.9.117"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3691,6 +3701,7 @@ checksum = "b47e7e6bb2c38cd930d25a23b40fa52e068c10e85f3e03a7f5ba5aaca5713695"
 dependencies = [
  "cc",
  "libc",
+ "openssl-src",
  "pkg-config",
  "vcpkg",
 ]

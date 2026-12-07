@@ -79,6 +79,42 @@ class NoticeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "missing from metadata"):
             NOTICES.collect(metadata, "fixture", [], active | {("missing", "1.0.0")})
 
+    def test_lite_notices_include_upstream_openssl_and_exclude_desktop_assets(self):
+        (self.root / "LICENSE").write_text("Project license\n", encoding="utf-8")
+        gateway = self.root / "crates" / "bitnet-gateway"
+        gateway.mkdir(parents=True)
+        (gateway / "NOTICE").write_text("Project notice\n", encoding="utf-8")
+        roots = [*NOTICES.cargo_packages("lite"), "bitnet-gui"]
+        packages = []
+        nodes = []
+        for name in [*roots, "openssl-src"]:
+            package = self.root / name
+            package.mkdir()
+            (package / "LICENSE").write_text(f"{name} license\n", encoding="utf-8")
+            packages.append({
+                "id": name, "name": name, "source": None,
+                "version": "300.6.1+3.6.3" if name == "openssl-src" else "1.0.0",
+                "manifest_path": str(package / "Cargo.toml"), "license": "Apache-2.0",
+            })
+            nodes.append({"id": name, "deps": [], "features": []})
+        nodes[0]["deps"].append({"pkg": "openssl-src", "dep_kinds": [{"kind": "build"}]})
+        license = self.root / "openssl-src" / "openssl" / "LICENSE.txt"
+        license.parent.mkdir()
+        license.write_text("Upstream OpenSSL license\n", encoding="utf-8")
+        metadata = {
+            "workspace_root": str(self.root), "workspace_members": roots,
+            "packages": packages, "resolve": {"nodes": nodes},
+        }
+        active = {(p["name"], p["version"]) for p in packages if p["name"] != "bitnet-gui"}
+        result = NOTICES.collect(metadata, "x86_64-unknown-linux-gnu", [], active, "lite")
+        self.assertEqual(result["profile"], "lite")
+        self.assertEqual(result["bundled_openssl"]["version"], "3.6.3")
+        self.assertEqual({p["name"] for p in result["packages"]}, {*roots, "openssl-src"} - {"bitnet-gui"})
+        self.assertEqual(result["external_documents"], [])
+        license.unlink()
+        with self.assertRaisesRegex(ValueError, "upstream OpenSSL version and license"):
+            NOTICES.collect(metadata, "x86_64-unknown-linux-gnu", [], active, "lite")
+
     def test_nested_documents_keep_original_characters_and_raw_hash(self):
         nested = self.root / "vendor/licenses"
         nested.mkdir(parents=True)

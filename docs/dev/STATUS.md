@@ -1,5 +1,15 @@
 # 实现与验收状态
 
+## 0.2.7
+
+以下为版本提交前的源码和隔离运行检查。本轮尚未生成 0.2.7 安装包。
+
+- Linux 已拆分 Full、Lite 与 legacy-system。Rust 1.98.1 在 Ubuntu 18.04 构建 Lite，五个程序的最高 GLIBC 符号版本均为 2.27，ELF 未依赖共享 OpenSSL。Bionic TLS 用例验证了证书信任和主机名拒绝行为。在 Ubuntu 18.04、20.04 和 22.04 的最小镜像中验证了五个入口。Ubuntu 22.04 容器通过 10 项引擎/CLI 模拟端到端检查，另通过 TUI 导航、终端复原和 Web 日志鉴权、读取、关闭。
+- 在仅有回环网络的 Jammy 容器用 GNOME Keyring 验证 Lite 个人凭据。密钥环不可达、密钥项缺失或返回错误密钥时，拒绝保存并保留原密文。恢复密钥后，重启引擎可读取原账号并继续添加账号。
+- 系统后台支持原生及旧版 systemd 凭据交付。Ubuntu 18.04/237、20.04/245 和 22.04/249 隔离服务验证覆盖权限、停启、密文保留、错密钥、坏库及 IPC 拒绝。[凭据交付](CREDENTIAL-DELIVERY.md)
+- Jammy amd64 从固定源码编译 Minisign 0.12，使用临时密钥完成签名与验签。构建与发布工作流通过 actionlint 1.7.10。
+- Windows x64 工作区测试（236 通过、4 忽略）及严格 Clippy 通过，平台测试在 x64 和 x86 各通过 16 项。macOS Intel 和 Apple Silicon 的平台 crate 通过 Rust 1.98.1 交叉严格 Clippy。GitHub 原生作业及实际安装记录单独核验。
+
 ## 0.2.6
 
 - Windows x64 开发包已生成于 `dist/BitNet-0.2.6-windows-x64/`，共 6 个签名产物：`BitNetSetup-0.2.6-windows-x64.exe`（26.75 MiB，内嵌三个 MSI）、`BitNetPortable-0.2.6-windows-x64.exe`（7.02 MiB）、`BitNet-0.2.6-windows-x64.zip`（15.31 MiB）、`BitNet-0.2.6-windows-x64-Client.msi`（12.73 MiB，per-user）、`BitNet-0.2.6-windows-x64-ClientMachine.msi`（12.73 MiB，per-machine）、`BitNet-0.2.6-windows-x64-Service.msi`（2.24 MiB），含 6 个 `.minisig`、`SHA256SUMS`、`build-info.json` 与 `build-source.json`（`version=0.2.6`、`renderer=vello-cpu`、`source_sha256=5dd113b6fdc658c19a0ecbbe78f80e7171e3881e9889fe5c199d09bc1c07ac73`、127 个应用输入、`development=true`、`installation_tested=false`、`wix_source=7.0.0/b8977d6`）。`SHA256SUMS` 6 行重算一致（Setup `5bb34f25…`、Portable `f10345cd…`、ZIP `a8ea4026…`、Client `24d43253…`、ClientMachine `82b782d3…`、Service `f33b1266…`），Minisign 用开发公钥对 6 个产物全部通过。本包在本次文档修订之前构建；随后只改了 `docs/` 与 `AGENTS.md`，未改应用源码。
@@ -7,6 +17,8 @@
 - Setup 区分个人客户端、全用户客户端和系统服务的 MSI 注册。安装与修复路径核对版本和签名，已有安装沿用当前模式，首装分别控制立即启动服务与开机自启。进程确认绑定已验证的进程身份，升级在替换前要求可用回退包。配置规整保留有效字段，回退恢复原字节。目标引擎完成启动核验后清理其已提交的配置备份。
 - Setup 页面流：预检经只读 `bitmaint --action setup-probe` 取得已装版本、组件清单、运行中实例和服务状态；新装显示模式页（为所有人安装 / 仅为自己安装）与只读组件确认页，已有安装跳过这两页，改走升级或修复确认页；仅当发现运行实例时出现进程确认页；完成页的启动、开机自启选项按模式与首装/升级分支显示，桌面快捷方式默认勾选。安装与完成阶段分别调用 `setup-install --mode` 与 `setup-finish --mode … --desktop/--launch/--autostart/--start-service`，权限提升仍由 `bitmaint` 的固定动作完成。
 - Windows 工作区通过 235 项测试，严格 Clippy 和格式检查通过。Ubuntu 22.04 通过运行时全目标编译。Windows x86、x64、ARM64 的 WiX 测试素材可编译，NSIS 使用替身验证页面编译、静默模式和安装参数。真实的 UAC、MSI 安装、迁移、故障注入与回退仍需一次性 Windows 环境。升级使用停止服务、覆盖安装和验证服务重新就绪的流程。已建立的校园网会话随后台停止保留。涉及其他会话中的图形前端时，Setup 在停止进程前报告无法恢复该会话。本轮保留交接文档。
+
+- 0.2.6 的 Linux 系统作用域在凭据初始化失败时仍可能报告就绪。0.2.7 修复了该行为。[凭据交付与就绪条件](CREDENTIAL-DELIVERY.md)
 
 ## 0.2.5
 

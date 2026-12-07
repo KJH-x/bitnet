@@ -6,6 +6,8 @@ from pathlib import Path
 import sys
 import tarfile
 
+from package_profile import FULL_APPLICATIONS
+
 source, output = map(Path, sys.argv[1:])
 epoch = int(os.environ.get('SOURCE_DATE_EPOCH', '0'))
 with output.open('wb') as stream, gzip.GzipFile(filename='', mode='wb', fileobj=stream, mtime=epoch) as compressed:
@@ -17,9 +19,7 @@ with output.open('wb') as stream, gzip.GzipFile(filename='', mode='wb', fileobj=
             info.uid = info.gid = 0
             info.uname = info.gname = 'root'
             info.mtime = epoch
-            executable = path.parent == source and path.name in {
-                "bitengine", "bitctl", "bitmaint", "bitnet-gui", "bitnet-tray", "bitnet-tui", "bitnet-web",
-            }
+            executable = path.parent == source and path.name in FULL_APPLICATIONS
             info.mode = 0o755 if path.is_dir() or executable else 0o644
             if path.is_dir():
                 info.type = tarfile.DIRTYPE

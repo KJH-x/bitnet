@@ -548,7 +548,10 @@ async fn execute_inner(
     }
     if requires_admin(scope, &action) && !bitnet_platform::service::is_admin() {
         if !interactive {
-            return Err(err(ErrorCode::PermissionDenied,"Administrator authorization is required; noninteractive maintenance cannot elevate"));
+            return Err(err(
+                ErrorCode::PermissionDenied,
+                "Administrator authorization is required; noninteractive maintenance cannot elevate",
+            ));
         }
         return elevate(scope, action).await;
     }
@@ -563,7 +566,7 @@ async fn execute_inner(
     }
     match action {
         MaintenanceAction::SetAutostart { enabled } if scope == Scope::User => {
-            return set_autostart(false, enabled)
+            return set_autostart(false, enabled);
         }
         MaintenanceAction::SetGuiAutostart { enabled } => {
             if scope != Scope::User {
@@ -612,9 +615,15 @@ async fn execute_inner(
             cache.record_update(&config, &release, &packages, bitnet_core::APP_VERSION)
         });
         let (cache_details, message) = match retention {
-            Ok(status) if status.skipped_limit => (json!(status), "Verified update installer completed; the new release was not cached because the shared 1 GiB cache limit would be exceeded"),
+            Ok(status) if status.skipped_limit => (
+                json!(status),
+                "Verified update installer completed; the new release was not cached because the shared 1 GiB cache limit would be exceeded",
+            ),
             Ok(status) => (json!(status), "Verified update installer completed"),
-            Err(_) => (json!({"active_cached":false,"cache_warning":true}), "Verified update installer completed; previous-version cache could not be saved, so rollback may be unavailable"),
+            Err(_) => (
+                json!({"active_cached":false,"cache_warning":true}),
+                "Verified update installer completed; previous-version cache could not be saved, so rollback may be unavailable",
+            ),
         };
         return Ok(MaintenanceResult {
             message: message.into(),
@@ -647,7 +656,10 @@ async fn execute_inner(
                     .iter()
                     .any(|profile| has_extended_gateway_settings(&profile.gateway))
             {
-                return Err(err(ErrorCode::Incompatible, "Clear the request IP and terminal logout options in the active gateway and saved profiles before rolling back below 0.1.2"));
+                return Err(err(
+                    ErrorCode::Incompatible,
+                    "Clear the request IP and terminal logout options in the active gateway and saved profiles before rolling back below 0.1.2",
+                ));
             }
         }
         let assets = previous.release.manifest.assets_for_install(scope)?;
@@ -906,48 +918,42 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
         _ => return Err(err(ErrorCode::InvalidInput, "Unsupported system action")),
     }
     #[cfg(target_os = "linux")]
+    let mut credential_delivery = None;
+    #[cfg(target_os = "linux")]
+    let systemctl = bitnet_platform::service::linux_systemctl();
+    #[cfg(target_os = "linux")]
     match action {
         MaintenanceAction::ServiceInstall => {
+            credential_delivery = Some(bitnet_platform::service::linux_credential_delivery()?);
             installed_linux_unit()?;
-            run(plan("/usr/bin/systemctl", &["daemon-reload"], 30)).await?;
-            run(plan(
-                "/usr/bin/systemctl",
-                &["enable", "--now", "bitnet.service"],
-                45,
-            ))
-            .await?;
+            run(plan(systemctl, &["daemon-reload"], 30)).await?;
+            run(plan(systemctl, &["enable", "--now", "bitnet.service"], 45)).await?;
         }
         MaintenanceAction::ServiceStart => {
-            run(plan("/usr/bin/systemctl", &["start", "bitnet.service"], 45)).await?;
+            run(plan(systemctl, &["start", "bitnet.service"], 45)).await?;
         }
         MaintenanceAction::ServiceStop => {
-            run(plan("/usr/bin/systemctl", &["stop", "bitnet.service"], 45)).await?;
+            run(plan(systemctl, &["stop", "bitnet.service"], 45)).await?;
         }
         MaintenanceAction::SetAutostart { enabled } => {
             run(plan(
-                "/usr/bin/systemctl",
+                systemctl,
                 &[if enabled { "enable" } else { "disable" }, "bitnet.service"],
                 30,
             ))
             .await?;
         }
         MaintenanceAction::Repair => {
+            credential_delivery = Some(bitnet_platform::service::linux_credential_delivery()?);
             installed_linux_unit()?;
-            for args in [
-                vec!["daemon-reload"],
-                vec!["reset-failed", "bitnet.service"],
-                vec!["restart", "bitnet.service"],
-            ] {
-                run(plan("/usr/bin/systemctl", &args, 45)).await?;
-            }
+            run(plan(systemctl, &["daemon-reload"], 30)).await?;
+            // A stopped unit may be unloaded, so a missing failure state is
+            // harmless. Restart is the operation that must succeed.
+            run_exit_code(plan(systemctl, &["reset-failed", "bitnet.service"], 30)).await?;
+            run(plan(systemctl, &["restart", "bitnet.service"], 45)).await?;
         }
         MaintenanceAction::ServiceRemove { purge } => {
-            run(plan(
-                "/usr/bin/systemctl",
-                &["disable", "--now", "bitnet.service"],
-                45,
-            ))
-            .await?;
+            run(plan(systemctl, &["disable", "--now", "bitnet.service"], 45)).await?;
             for path in [
                 "/etc/systemd/system/bitnet.service",
                 "/usr/lib/systemd/system/bitnet.service",
@@ -955,7 +961,7 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
             ] {
                 remove_file(Path::new(path))?;
             }
-            run(plan("/usr/bin/systemctl", &["daemon-reload"], 30)).await?;
+            run(plan(systemctl, &["daemon-reload"], 30)).await?;
             if purge {
                 purge_system_data()?;
             }
@@ -1016,17 +1022,52 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
         }
         _ => return Err(err(ErrorCode::InvalidInput, "Unsupported system action")),
     }
+    let details =
+        json!({"service":bitnet_platform::service::status(),"reboot_required":reboot_required});
+    #[cfg(target_os = "linux")]
+    let details = {
+        let mut details = details;
+        if let Some(delivery) = credential_delivery {
+            details["credential_delivery"] = json!(delivery);
+        }
+        details
+    };
     Ok(MaintenanceResult {
         message: "System maintenance completed".into(),
-        details: json!({"service":bitnet_platform::service::status(),"reboot_required":reboot_required}),
+        details,
     })
 }
 
 #[cfg(target_os = "linux")]
 fn installed_linux_unit() -> Result<(), AppError> {
+    use std::os::unix::fs::MetadataExt;
+
+    let helper = Path::new("/usr/libexec/bitnet/bitnet-credential-helper");
+    root_helper(helper).map_err(|error| {
+        err(
+            error.code,
+            "The BitNet credential helper is missing or unsafe",
+        )
+    })?;
+    let metadata = fs::metadata(helper).map_err(|_| {
+        err(
+            ErrorCode::Unavailable,
+            "Could not inspect the BitNet credential helper",
+        )
+    })?;
+    if metadata.gid() != 0 || metadata.mode() & 0o7777 != 0o755 {
+        return Err(err(
+            ErrorCode::PermissionDenied,
+            "The BitNet credential helper must be root:root with mode 0755",
+        ));
+    }
+    if let Some(path) = bitnet_platform::service::linux_unit_fragment()? {
+        return root_helper(linux_package_unit_path(&path)?);
+    }
     for path in [
         "/etc/systemd/system/bitnet.service",
         "/usr/lib/systemd/system/bitnet.service",
+        "/lib/systemd/system/bitnet.service",
     ] {
         let path = Path::new(path);
         if path.try_exists().map_err(|_| {
@@ -1035,9 +1076,7 @@ fn installed_linux_unit() -> Result<(), AppError> {
                 "Could not inspect the installed system unit",
             )
         })? {
-            // /lib is a symlink to /usr/lib on supported Debian/Ubuntu systems;
-            // use the canonical package path and verify all root-controlled parents.
-            return root_helper(path);
+            return root_helper(linux_package_unit_path(path)?);
         }
     }
     let target = Path::new("/etc/systemd/system/bitnet.service");
@@ -1046,6 +1085,27 @@ fn installed_linux_unit() -> Result<(), AppError> {
         target,
     )?;
     root_helper(target)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_package_unit_path(path: &Path) -> Result<&Path, AppError> {
+    if path == Path::new("/lib/systemd/system/bitnet.service") {
+        // Accept the merged-/usr alias while preserving checks on the actual
+        // unit and its ancestors. Ubuntu 18.04 also ships an unmerged /lib.
+        match fs::symlink_metadata("/lib") {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                if fs::canonicalize("/lib").ok().as_deref() == Some(Path::new("/usr/lib")) {
+                    return Ok(Path::new("/usr/lib/systemd/system/bitnet.service"));
+                }
+                return Err(err(
+                    ErrorCode::PermissionDenied,
+                    "Unexpected Linux unit path alias",
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(path)
 }
 
 #[cfg(windows)]
@@ -1649,7 +1709,7 @@ pub(super) fn reject_links(path: &Path) -> Result<(), AppError> {
                 return Err(err(
                     ErrorCode::Unavailable,
                     "Could not inspect maintenance path",
-                ))
+                ));
             }
         }
     }
@@ -1750,14 +1810,14 @@ impl Staging {
                         _lock: lock,
                         #[cfg(windows)]
                         retain: false,
-                    })
+                    });
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
                 Err(_) => {
                     return Err(err(
                         ErrorCode::Unavailable,
                         "Could not reserve protected staging",
-                    ))
+                    ));
                 }
             }
         }
@@ -2395,7 +2455,15 @@ async fn elevate(scope: Scope, action: MaintenanceAction) -> Result<MaintenanceR
             MaintenanceAction::ServiceRemove { purge: true } => " --purge".to_owned(),
             _ => String::new(),
         };
-        let script = format!("do shell script \"{HELPER} --scope {} --action {} --elevated{extra}\" with administrator privileges", if scope == Scope::System {"system"} else {"user"}, action_name(&action));
+        let script = format!(
+            "do shell script \"{HELPER} --scope {} --action {} --elevated{extra}\" with administrator privileges",
+            if scope == Scope::System {
+                "system"
+            } else {
+                "user"
+            },
+            action_name(&action)
+        );
         run(Plan {
             program: "/usr/bin/osascript".into(),
             args: vec!["-e".into(), script.into()],

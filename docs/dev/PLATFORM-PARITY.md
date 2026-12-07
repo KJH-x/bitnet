@@ -1,6 +1,6 @@
-# BitNet 0.2.6 平台与发行对照
+# BitNet 平台与发行对照
 
-核查日期 2026-12-06。功能以 Windows x64 的实现为基准。证据来自 0.2.6 源码、发布脚本、本机 Windows 产物与隔离模拟，以及 0.2.3–0.2.5 的对照记录。macOS 运行行为按源码分析，Intel 的既有交叉检查只覆盖 Rust 编译。本文件回答“现在支持什么”；时间序证据与未验证项在 [实现与验收状态](STATUS.md)。
+本表对应 0.2.7 源码，功能以 Windows x64 为基准。已有发行产物以 0.2.6 为基线，Linux Lite 与 legacy-system 是 0.2.7 的开发配置。实际构建、原生运行和隔离安装分别记入 [实现与验收状态](STATUS.md)。
 
 ## 开发工作树进展
 
@@ -25,12 +25,51 @@
 | 本机 IPv6 | 逐地址提供 DAD 状态、来源、生命周期和临时标志。0.2.4 接受常规与临时首选地址并存 | 通用清单提供地址与前缀。DAD 状态和来源为 Unknown，首页即使有公网地址仍可能显示待定 | 与 Linux 同一信息缺口 |
 | 公网检测与诊断 | HTTP 回显、固定 IPv6 直连、实际选路、DNS、接口信息和修复前后复测 | HTTP 探针共享。诊断的接口与路径证据依赖 `ip`、`ss` 等工具，GUI 在后台离线时禁用诊断 | HTTP 探针共享。使用部分系统命令采集，GUI 在后台离线时禁用诊断 |
 | IPv6 修复 | GUI 有启用、DHCPv6 续租、重绑、网卡重启、DNS 清理和条件式协议栈重置 | GUI 定向修复仅 Windows 开放。可迁移的目标是等效恢复与复测，系统命令按平台设计 | 同左 |
-| 服务安装和切换 | 三个 MSI：per-user `Client`、per-machine `ClientMachine`、per-machine `Service`；Setup 按安装模式（`/MODE` 取 `user` 或 `service`）选择，安装、启动、停止及个人后台交接有独立处理 | DEB 包含 systemd 单元和系统助手。GUI 走固定路径的 `pkexec` 与系统助手。AppImage、RPM、tar 和 Nix 未提供 DEB 同等的服务安装和提权链 | PKG 带 launchd 和特权助手。首次启用通过 Installer 交互完成，调用方收到的是已打开安装器。系统范围和个人范围交接待原生验证 |
+| 服务安装和切换 | 三个 MSI：per-user `Client`、per-machine `ClientMachine`、per-machine `Service`；Setup 按安装模式（`/MODE` 取 `user` 或 `service`）选择，安装、启动、停止及个人后台交接有独立处理 | Full DEB 最低 systemd 249。legacy-system 开发 DEB 最低 237，使用双路径凭据交付。GUI 通过 `pkexec` 调用固定的系统助手。[凭据交付](CREDENTIAL-DELIVERY.md) | PKG 带 launchd 和特权助手。首次启用通过 Installer 交互完成，调用方收到的是已打开安装器。系统范围和个人范围交接待原生验证 |
 | 后台运行与开机启动 | 运行与开机启动分开查询，停止会把启动类型改为手动 | systemd 可分开查询，手动停止保留启用状态。DEB 的 `postinst` 在 configure 时会启用并重启，升级前后的用户偏好需验证 | 当前使用 `launchctl print` 推断 `enabled`，混淆了加载状态和开机设置。服务已安装但被 bootout 时，GUI 可能仍将其当作首选系统后台 |
 | 凭据 | DPAPI 和独立的 Windows 服务身份 | 桌面依赖 Secret Service 与 `secret-tool`，系统依赖 systemd 的 LoadCredential。轻量环境缺会话密钥环时，账户保存能力受限 | 使用 Keychain 与系统 broker。Finder 初次运行、跨包升级后账户可用性及签名身份仍待原生验证 |
 | 更新 | 支持签名 MSI；全用户安装经发行页的已签名 Setup 更新，`ClientMachine.msi` 作为独立资产供安装与回退；满足条件的个人模式有无需提权的自动安装 | 应用内只识别 DEB 差分渠道，维护程序调用 `dpkg`。RPM、AppImage、Nix 和 tar 缺原渠道安装路径 | 应用内识别 PKG，需管理员。DMG 拖入或仅装客户端且没有特权助手时，应用内安装入口受限 |
 
 高级设置在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
+
+## 支持等级矩阵（按架构）
+
+标记与行为单向对应，数字只用于说明"为什么不是上一级"。
+
+| 标记 | 含义 | 本表默认证据 |
+| --- | --- | --- |
+| ✅ 完整 | 主线完整支持 | 已构建、`fmt`/`clippy`/测试门禁通过；**真实安装与实机运行未验证**（0.2.6 `installation_tested=false`） |
+| 🆗 可用 | 无法完整支持但应无问题 | 仅编译或交叉检查通过，未原生运行 |
+| ⚠️ 候选 | 兼容开发配置或尽力兼容 | 见各目标的脚注 |
+| ❌ 禁用 | 该配置不提供组件 | — |
+
+脚注：
+
+- **³** legacy-system 开发 DEB 已实现；237/245 隔离服务验证通过，DEB 安装与 OS 升级另验。[凭据交付](CREDENTIAL-DELIVERY.md)
+- **⁵** 需可用的 Secret Service（桌面密钥环），缺失时报错而不保存明文。
+- **⁶** 仅手动开发打包触发，没有正式发行产物。
+
+| 功能 | Win10/11 x64 | Win10 x86 | Win11 ARM64 | Linux amd64 22.04+ | Linux amd64 18.04/20.04 | Linux arm64 | Linux i386 | macOS 13+ | macOS 11–12 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 认证引擎（登录/注销/状态） | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| 自动认证与断线重连 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| 网络信任与规则 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| 诊断 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| CLI（`bitctl`） | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| TUI | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| Web 日志查看器 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| 原生 GUI | ✅ | 🆗 | 🆗 | ✅ | ❌ | 🆗 | ❌ | 🆗 | ⚠️ |
+| Tray 与桌面通知 | ✅ | 🆗 | 🆗 | ✅ | ❌ | ⚠️ | ❌ | 🆗 | ⚠️ |
+| MCP 图形自动化 | ✅ | 🆗 | 🆗 | ✅ | ❌ | 🆗 | ❌ | 🆗 | ⚠️ |
+| 系统服务（无人值守、登录前） | ✅ | 🆗 | 🆗 | ✅ | ⚠️³ | 🆗 | ❌ | 🆗 | ⚠️ |
+| 系统范围凭据加密 | ✅ | 🆗 | 🆗 | ✅ | ⚠️³ | 🆗 | ❌ | 🆗 | ⚠️ |
+| 用户范围凭据加密 | ✅ | 🆗 | 🆗 | ✅⁵ | 🆗⁵ | 🆗 | 🆗⁵ | 🆗 | ⚠️ |
+| 应用内检查更新 | ✅ | 🆗 | 🆗 | ✅ | 🆗 | 🆗 | 🆗 | 🆗 | ⚠️ |
+| 应用内安装更新 | ✅ | 🆗 | 🆗 | 🆗 | ❌ | 🆗 | ❌ | 🆗 | ⚠️ |
+| 原生安装包（MSI/DEB/PKG） | ✅ | 🆗 | 🆗 | ✅ | ⚠️³ | 🆗 | ❌ | 🆗 | ⚠️ |
+| 便携包（ZIP/TAR.GZ） | ✅ | 🆗 | 🆗 | ✅ | ⚠️⁶ | 🆗 | ⚠️⁶ | 🆗 | ⚠️ |
+
+Ubuntu 18.04/20.04 的 Lite 个人模式已构建并通过程序启动与模拟验证。Debian 11、RHEL/Rocky 9 按发行版补运行证据。i386 使用 Debian 12 的手动开发流程。旧系统 DEB 和 Lite 归档分别保有独立的发行状态。
 
 Linux 缺可见托盘宿主已用 0.2.4 用户归档在私有 D-Bus 复现。watcher 报告没有 SNI host 时，当前托盘仍宣布可用，`--hidden` 随即退出 GUI。需根据 host 状态保留可打开的窗口，覆盖宿主缺失和宿主重启。另在 Wayland 完成十轮窗口生命周期后，有一次退出托盘的请求没有收到确认，重跑时收到确认且退出码为 0。待补服务端发完确认后再终止监听的验收。 [托盘实现](../../crates/bitnet-desktop/src/tray.rs) · [激活实现](../../crates/bitnet-desktop/src/tray/resident.rs)
 
@@ -40,12 +79,12 @@ Linux 可用 rtnetlink 获取地址 flags 与 lifetime，通过内核目标选�
 
 | 项目 | 现状 | 需要的校验 |
 | --- | --- | --- |
-| CPU 与本机运行 | Windows CI 定义 x64、x86、ARM64，仅 x64 运行测试。Linux 定义 Ubuntu amd64、arm64 和 Debian 12 i386，i386 只在开发 CI。macOS 定义 Intel 和 Apple Silicon 原生 runner | 按每个发布目标验证最终二进制及包型，并在目标机器启动引擎、前端、托盘与维护入口 |
+| CPU 与本机运行 | Windows CI 在 Windows-2022 运行 x64/x86，在 Windows ARM 主机运行 ARM64。Linux Full 用 Jammy amd64/arm64，并检查 Bionic Lite；Debian 12 i386 走手动开发流程。macOS 用 Intel 与 Apple Silicon 的 macOS 15 runner | 按目标机型与系统版本记录安装和运行，单独核验 macOS 13 |
 | Windows 包 | Setup、便携 EXE、ZIP、Client MSI、ClientMachine MSI 与 Service MSI。已有静态 CRT 导入检查 | 隔离 VM 检查实际安装、拒绝提权、更新、保存数据卸载及重启。x86 与 ARM64 增加原生运行 |
-| Linux 包 | DEB 两件套、桌面 RPM、AppImage、用户 tar，另有 Nix 表达式。DEB 声明 glibc 与系统库依赖，Linux 打包依据宿主或 `GLIBC_MIN`，缺实际 ELF 核验 | 直接检查 ELF machine、GLIBC 符号上限、SONAME 和已打进包的库。AppImage 与 tar 在最低支持系统安装或解出后启动。Nix 增加实际构建和运行 |
+| Linux 包 | Full DEB、RPM、AppImage、个人归档，另有 Nix 表达式。Lite 个人归档与 legacy-system DEB 分开输出。打包检查 ELF 架构、glibc、动态库和应用集合 | 最低目标系统上的实际安装、回退和归档验证 |
 | macOS 包 | 脚本只接受 Darwin，生成 DMG 及 PKG。按 `ARCH` 命名，plist 填写最低 11.0。CI 没有检查 Mach-O 架构、实际最低部署版本与动态链接 | 校验全部 Mach-O 架构、`LC_BUILD_VERSION`、`otool -L`、签名、安装包元数据。在承诺支持的最低系统实际启动 |
-| Linux 链接 | Ubuntu 22.04 产物有 glibc 2.35 基线。读取 0.2.4 用户归档的七个 ELF，GUI 需要 glibc 2.35，其余最高所需符号版本为 2.34，全部动态依赖 OpenSSL 3 | 明确便携包的兼容前提。若选择静态链接，通过最终 ELF 证明其生效。为 DEB 补足实际采用的 polkit、诊断和浏览器入口依赖 |
-| 工具链与版本 | 工作区声明 Rust 1.88，桌面 `bitnet-gui`、`bitnet-desktop` 和 vendored renderer 最低 1.93。CI 跟随 stable，多条构建与测试命令未显式 `--locked`。Windows 支持预发布包号，Linux、macOS 和标签发行路径要求数字版本 | 对齐文档、MSRV 与 CI 工具链，固定 lockfile 门禁，统一预发布版本及各包管理器的版本映射 |
+| Linux 链接 | Full 以 Jammy glibc 2.35 为基线；Lite amd64 和 i386 分别以 2.27 和 2.36 为上限。Lite 与 legacy-system 使用静态 OpenSSL，最终 ELF 拒绝动态 OpenSSL 依赖 | 对照归档的 ELF、许可和依赖元数据 |
+| 工具链与版本 | CI 固定 Rust 1.98.1 并使用 `--locked`。Windows 支持预发布包号，Linux、macOS 和标签发行路径要求数字版本 | 版本提升时同步更新受支持工具链和安装包元数据 |
 | 来源与能力 | 应用指纹覆盖 Cargo 和 crates。打包脚本、安装器、工具链、目标 CPU、链接配置与最终文件字节不在同一个凭据中。Linux/macOS 构建信息缺 MCP、更新信任根和验收字段 | 为每个平台记录 target triple、SDK、Rust、链接依赖、打包输入、二进制哈希及功能清单 |
 | 发布与信任 | GitHub 发布校验目录数量和已有附件签名，缺各平台的预期产物清单。发布附件过滤构建信息，未生成更新清单。macOS CI 未传 Developer ID 或公证流程需要的配置 | 根据目标矩阵声明明确的产物清单，保留构建信息。自动更新启用时生成签名的更新清单。明确采用哪种 macOS 签名及公证渠道 |
 

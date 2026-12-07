@@ -2,7 +2,7 @@
 
 北京理工大学校园网认证与连接管理器。Rust 引擎为桌面界面、终端界面、命令行和系统后台提供同一套认证逻辑。
 
-**当前为开发版本。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
+**当前源码版本为 0.2.7。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
 
 公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
 
@@ -13,6 +13,23 @@ Windows 安装器提供两种模式：**为所有人安装**（随系统后台�
 BitNet 面向北京理工大学校园网，负责账号认证、连接监测和掉线恢复。项目优先追求低常驻开销和可靠安装，让用户可以通过桌面界面完成日常管理，也可以单独运行后台。Windows 是当前推进最快的平台，Linux 和 macOS 共用认证核心，分别接入各自的服务管理与凭据存储。
 
 认证、网卡选择和自动重连由 Rust 引擎统一处理。桌面界面、终端界面和命令行均使用同一个引擎。个人模式适合日常桌面使用，系统后台负责开机后的无人值守认证。自动认证只在已确认的网络上运行，网络健康与校园账号在线状态分别显示。
+
+## 支持范围
+
+| 目标平台 | 发行配置 | 定位 |
+| --- | --- | --- |
+| Windows 7 / 8 / 8.1 | — | ❌ 放弃 |
+| Windows 10 x86 | Full | 🆗 兼容（未原生验证） |
+| Windows 10 / 11 x64 | Full | ✅ 正式 |
+| Windows 11 ARM64 | Full | ✅ 正式目标（未原生验证） |
+| Ubuntu 18.04 / 20.04 amd64 | Lite | ⚠️ 个人模式开发候选。系统服务另有开发 DEB |
+| Ubuntu 22.04+ / Debian 12+ | Full 或 Lite | ✅ 正式 |
+| Debian 11、RHEL / Rocky 9 | Lite | ⚠️ 兼容 |
+| Debian 12 i386 | Lite | ⚠️ 个人模式，手动构建开发归档 |
+| macOS 13+ | Full | ✅ 正式目标（未原生验证） |
+| macOS 11 / 12 | Full | ⚠️ 未测试，不保证 |
+
+Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。Full 增加 GUI 与托盘。Linux 深入验证进度见 [实现与验收状态](docs/dev/STATUS.md)，平台矩阵见 [平台与发行对照](docs/dev/PLATFORM-PARITY.md)。
 
 ## 产品决策
 
