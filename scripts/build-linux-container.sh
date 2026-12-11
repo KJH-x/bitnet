@@ -23,12 +23,24 @@ apt-get -o Acquire::Retries=3 update -qq
 if [ "$profile" = full ]; then
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
         ca-certificates build-essential perl pkg-config libssl-dev libx11-dev libxkbcommon-dev libwayland-dev libfontconfig1-dev
+    # Explicit paths make openssl-sys select the packaged archives before pkg-config discovery.
+    OPENSSL_LIB_DIR="/usr/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)"
+    OPENSSL_INCLUDE_DIR=/usr/include
+    export OPENSSL_LIB_DIR OPENSSL_INCLUDE_DIR
+    if [ ! -r "$OPENSSL_LIB_DIR/libssl.a" ] || [ ! -r "$OPENSSL_LIB_DIR/libcrypto.a" ] ||
+        [ ! -r "$OPENSSL_INCLUDE_DIR/openssl/ssl.h" ]; then
+        echo 'Jammy libssl-dev static archives or headers are missing' >&2
+        exit 2
+    fi
     cp -L /usr/share/doc/libssl-dev/copyright /build/environment/OPENSSL-COPYRIGHT.txt
 else
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates build-essential perl pkg-config
 fi
 dpkg-query -W -f='${Package}\t${Version}\n' > /build/environment/packages.txt
 printf 'RUSTFLAGS=%s\nCFLAGS=%s\nOPENSSL_STATIC=%s\n' "$RUSTFLAGS" "$CFLAGS" "$OPENSSL_STATIC" > /build/environment/flags.txt
+if [ "$profile" = full ]; then
+    printf 'OPENSSL_LIB_DIR=%s\nOPENSSL_INCLUDE_DIR=%s\n' "$OPENSSL_LIB_DIR" "$OPENSSL_INCLUDE_DIR" >> /build/environment/flags.txt
+fi
 export PATH=/opt/rust/bin:$PATH HOME=/tmp
 rustc -vV > /build/environment/rustc.txt
 grep -Fx "host: $target" /build/environment/rustc.txt >/dev/null

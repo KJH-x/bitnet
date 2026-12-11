@@ -9,7 +9,7 @@
 | 工作流 | 用途 |
 | --- | --- |
 | Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
-| Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可沿用同一目标清单测试 Windows 2025、macOS 26 Intel/ARM。 |
+| Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可测试 Windows 2025、macOS 26 Intel/ARM。选择 `verify_release_payloads` 可从分支执行生产载荷打包，检查 Linux 完整包和 macOS 内嵌服务 PKG。该模式使用公开信任根，产物留在 Actions。 |
 | Publish signed BitNet release | 标签出自 `main` 的提交。0.2.8 使用标签 `0.2.8` 发布为 GitHub Pre-release。正常版本使用 `v<版本>`。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
 
 单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
@@ -50,7 +50,7 @@ Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿�
 | `lite` | 固定 Ubuntu 18.04 镜像，amd64/arm64/i386，glibc 2.27 | 引擎、维护工具、CLI、TUI、Web 日志查看器。个人归档 `bitnet-lite-<版本>-linux-<架构>.tar.gz`。 |
 | `legacy-system` | 与 Lite 相同 | 五个应用和系统凭据助手。DEB 文件名为 `bitnet-core_<版本>-legacy1_<架构>.deb`，控制字段版本为 `<版本>~legacy1`。 |
 
-Ubuntu 24.04 Runner 按 Profile 和架构调用 `scripts/build-linux.sh PROFILE ARCH RUST_TARGET IMAGE OUTPUT_DIRECTORY`，镜像、目标和 ABI 来自 `scripts/package_profile.py`。Full 静态链接 Jammy 的 OpenSSL，Lite 和 Legacy 静态链接 Cargo vendored OpenSSL。产物记录依赖版本、编译参数、解释器、ELF 和内部文件校验、许可证。运行检查使用相应 ABI 镜像和回环网络。Full DEB 从 0.2.8 起由 core 提供 TUI 和 Web 查看器，并用版本限定的包关系迁移旧 GUI 中的文件。
+Ubuntu 24.04 Runner 按 Profile 和架构调用 `scripts/build-linux.sh PROFILE ARCH RUST_TARGET IMAGE OUTPUT_DIRECTORY`，镜像、目标和 ABI 来自 `scripts/package_profile.py`。Full 显式链接 Jammy 目标架构的 OpenSSL 静态库和头文件，Lite 和 Legacy 静态链接 Cargo vendored OpenSSL。固定镜像构建在产物进入打包步骤前核验 OpenSSL 动态依赖。产物记录依赖版本、编译参数、解释器、ELF 和内部文件校验、许可证。运行检查使用相应 ABI 镜像和回环网络。Full DEB 从 0.2.8 起由 core 提供 TUI 和 Web 查看器，并用版本限定的包关系迁移旧 GUI 中的文件。
 
 正式签名和装配固定使用 Minisign 2.0.0。脚本检查官方归档的 SHA-256，正式密钥使用 SLH-DSA-SHA2-128s。Windows 本地开发打包仍可使用 0.12 的开发密钥。
 

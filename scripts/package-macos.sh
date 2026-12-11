@@ -68,7 +68,10 @@ fi
 app=$stage/payload/Applications/BitNet.app
 helpers=$stage/payload/Library/PrivilegedHelperTools
 mkdir -p "$app/Contents/MacOS" "$helpers/BitNetTemplates" "$stage/payload/Library/LaunchDaemons" "$stage/scripts" "$stage/dmg" "$out"
-target=$(case "$arch" in x86_64) printf x86_64-apple-darwin;; *) printf aarch64-apple-darwin;; esac)
+case "$arch" in
+    x86_64) target=x86_64-apple-darwin ;;
+    aarch64|arm64) target=aarch64-apple-darwin ;;
+esac
 licenses=$root/build/licenses/macos-$arch
 python3 "$root/scripts/generate-notices.py" --target "$target" --output-dir "$licenses" --strict
 for docs in "$app/Contents/Resources/licenses" "$helpers/BitNetLicenses"; do

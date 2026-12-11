@@ -137,6 +137,19 @@ class ProfileTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "unexpected dynamic dependency"):
                     self.inspect_lite(libraries=("libc.so.6", library))
 
+    def test_pinned_full_build_rejects_a_dynamic_openssl_dependency(self):
+        names = profile.programs("full")
+        for program in names:
+            self.write_header(self.bin / program, 2, 62)
+        headers = f"[Requesting program interpreter: {profile.ELF_INTERPRETERS['amd64']}]"
+        dynamic = "(NEEDED) Shared library: [libssl.so.3]"
+        with patch.object(PAYLOAD, "inspect", side_effect=[headers, "GLIBC_2.35", dynamic] * len(names)):
+            report = PAYLOAD.verify_payload("linux", "amd64", "2.35", self.bin, "full")
+        self.assertTrue(profile.uses_dynamic_openssl(report))
+        with patch.object(PAYLOAD, "inspect", side_effect=[headers, "GLIBC_2.35", dynamic]):
+            with self.assertRaisesRegex(ValueError, "unexpected dynamic dependency libssl.so.3"):
+                PAYLOAD.verify_payload("linux", "amd64", "2.35", self.bin, "full", require_static_tls=True)
+
     def test_packaging_inspects_and_records_the_staged_copy(self):
         snapshot = self.root / "staged"
         snapshot.mkdir()

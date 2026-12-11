@@ -62,7 +62,8 @@ docker run --rm --platform "$platform" \
 for name in $(python3 "$policy" "$profile" programs); do
     install -m 0755 "$build/target/$target/release/$name" "$output/$name"
 done
-python3 "$root/scripts/check-unix-payload.py" linux "$arch" "$baseline" "$output" --profile "$profile" >"$build/native.json"
+python3 "$root/scripts/check-unix-payload.py" linux "$arch" "$baseline" "$output" \
+    --profile "$profile" --require-static-tls >"$build/native.json"
 python3 "$root/scripts/fingerprint-source.py" --check "$build/source-before.json" --write "$output/bitnet-build-source.json" >/dev/null
 python3 - "$build/environment" "$build/native.json" "$output/bitnet-linux-build.json" "$profile" "$arch" "$target" "$image" "$baseline" "$cpu" <<'PY'
 import hashlib

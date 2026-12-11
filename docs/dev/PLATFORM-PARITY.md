@@ -83,7 +83,7 @@ Linux 可用 rtnetlink 获取地址 flags 与 lifetime，通过内核目标选�
 | Windows 包 | Setup、便携 EXE、ZIP、Client MSI、ClientMachine MSI 与 Service MSI。已有静态 CRT 导入检查 | 隔离 VM 检查实际安装、拒绝提权、更新、保存数据卸载及重启。x86 与 ARM64 增加原生运行 |
 | Linux 包 | Full DEB、RPM、AppImage、个人归档，另有 Nix 表达式。Lite 个人归档与 legacy-system DEB 分开输出。打包检查 ELF 架构、glibc、动态库和应用集合 | 最低目标系统上的实际安装、回退和归档验证 |
 | macOS 包 | Darwin 装配 DMG、PKG 和 App 归档。部署变量默认 11.0，Mach-O 校验 CPU、实际最低部署版本与动态依赖。Service PKG 签名在装配 App 之前验证 | Intel 和 Apple Silicon 的安装、授权、签名和最低支持系统启动 |
-| Linux 链接 | Full 以 Jammy glibc 2.35 为基线。Lite 与 Legacy 的包使用 glibc 2.27 和静态 OpenSSL，i386 的 Debian 12 运行检查另用 2.36。检查动态依赖、解释器、RPATH 和包内程序 | 仓库各架构工作流结果与最低系统中的真实安装、升级和回退 |
+| Linux 链接 | Full 以 Jammy glibc 2.35 为基线，静态链接 Jammy 的 OpenSSL。Lite 与 Legacy 使用 glibc 2.27 和 Cargo vendored OpenSSL，i386 的 Debian 12 运行检查另用 2.36。检查动态依赖、解释器、RPATH 和包内程序 | 仓库各架构工作流结果与最低系统中的真实安装、升级和回退 |
 | 工具链与版本 | CI 固定 Rust 1.98.1 并使用 `--locked`。Windows 支持预发布包号，Linux、macOS 和标签发行路径要求数字版本 | 版本提升时同步更新受支持工具链和安装包元数据 |
 | 来源与能力 | 应用指纹覆盖 Cargo 和 crates。打包脚本、安装器、工具链、目标 CPU、链接配置与最终文件字节不在同一个凭据中。Linux/macOS 构建信息缺 MCP、更新信任根和验收字段 | 为每个平台记录 target triple、SDK、Rust、链接依赖、打包输入、二进制哈希及功能清单 |
 | 发布与信任 | GitHub 发布校验目录数量和已有附件签名，缺各平台的预期产物清单。发布附件过滤构建信息，未生成更新清单。macOS CI 未传 Developer ID 或公证流程需要的配置 | 根据目标矩阵声明明确的产物清单，保留构建信息。自动更新启用时生成签名的更新清单。明确采用哪种 macOS 签名及公证渠道 |

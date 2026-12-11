@@ -139,9 +139,11 @@ def digest(file):
     return sha.hexdigest()
 
 
-def verify_payload(platform, arch, baseline, directory, profile, snapshot=None, *, portable=False):
+def verify_payload(platform, arch, baseline, directory, profile, snapshot=None, *, portable=False,
+                   require_static_tls=False):
     if platform == "linux":
         baseline = glibc_baseline(profile, arch, baseline)
+        require_static_tls = require_static_tls or static_tls(profile)
         selected = tuple(FULL_APPLICATIONS) if portable else programs(profile)
         forbidden = set((*FULL_APPLICATIONS, SERVICE_HELPER)) - set(selected)
         for program in sorted(forbidden):
@@ -162,7 +164,7 @@ def verify_payload(platform, arch, baseline, directory, profile, snapshot=None, 
             if snapshot:
                 file = Path(shutil.copyfile(file, snapshot / program))
             if platform == "linux":
-                evidence[program] = elf(file, arch, limit, static_tls(profile))
+                evidence[program] = elf(file, arch, limit, require_static_tls)
             else:
                 evidence[program] = mach(file, arch, limit)
             evidence[program]["unsigned_payload_sha256"] = digest(file)
@@ -180,6 +182,7 @@ def main():
     parser.add_argument("--profile", choices=PROFILES, default="full")
     parser.add_argument("--snapshot", type=Path, help="Inspect and record copies in this empty staging directory")
     parser.add_argument("--portable", action="store_true", help="Check only the seven applications in a Full Linux archive")
+    parser.add_argument("--require-static-tls", action="store_true", help="Reject dynamically linked OpenSSL in Linux binaries")
     parser.add_argument("--appimage-runtime", type=Path, help="Also check the outer static AppImage runtime")
     args = parser.parse_args()
     targets = ELF_TARGETS if args.platform == "linux" else MACH_TARGETS
@@ -187,12 +190,14 @@ def main():
         parser.error(f"unsupported {args.platform} architecture {args.arch}")
     if (args.portable or args.appimage_runtime) and (args.platform != "linux" or args.profile != "full"):
         parser.error("portable and AppImage checks require the Full Linux profile")
+    if args.require_static_tls and args.platform != "linux":
+        parser.error("the static OpenSSL check requires Linux")
     try:
         if args.snapshot and (not args.snapshot.is_dir() or any(args.snapshot.iterdir())):
             raise ValueError("Snapshot must be an existing empty directory")
         evidence = verify_payload(
             args.platform, args.arch, args.baseline, args.directory, args.profile,
-            args.snapshot, portable=args.portable,
+            args.snapshot, portable=args.portable, require_static_tls=args.require_static_tls,
         )
         if args.appimage_runtime:
             runtime = args.appimage_runtime

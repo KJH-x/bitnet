@@ -10,7 +10,9 @@
 | Windows | 0.2.8 的 x64 工作区通过 244 项测试，4 项按测试配置跳过，严格 Clippy 通过。0.2.8 的 WoW64 x86 通过 4 GiB 下载长度回归。WoW64 x86 全套单测、严格 Clippy 和两种架构各 41 项 Vello CPU 测试在版本提升前通过。 |
 | Linux amd64 | Jammy 里的 Full 和 Lite 引擎、CLI 测试通过。Lite 通过 11 项模拟端到端用例，以及 TUI、Web 日志、GNOME Keyring 用例。合成 DEB 完成成对升级、回退、单独移除 GUI，账号密文与主密钥哈希保持一致。合成 Full 包验证了 TUI/Web 文件归属、RPM 和 AppImage 内层载荷。 |
 | Linux i386 | 0.2.8 在 Ubuntu 18.04/glibc 2.27 的 32 位环境通过平台和运行库的 118 项测试，包括密钥替换、2038 年后的 SQLite 时间戳、超过 4 GiB 的文件偏移和下载长度。0.2.7 源码阶段在同一环境及 Debian 12/glibc 2.36 通过五个程序的 ELF 校验、11 项模拟端到端用例、TUI、Web 和 GNOME Keyring 验证。 |
-| 发行验证 | GitHub 签名和发布环境已设定 0.2.8 标签限制和审批。公开草稿需核对全部资产名称、状态和 SHA-256 后发布。0.2.8 推送、打包及发行验收待确认。 |
+| 发行验证 | 标签 `0.2.8` 指向已签名提交 `c2528d7`。该提交的分支检查通过。标签工作流的 Windows 构建通过，Linux Full 在 OpenSSL 链接校验失败，macOS 在内嵌服务 PKG 的脚本解析失败，签名和发布未执行。[分支检查](https://github.com/KJH-x/bitnet/actions/runs/48709858032) · [标签发布记录](https://github.com/KJH-x/bitnet/actions/runs/48710803444) |
+
+后续提交修复 Full 的 OpenSSL 静态链接和 macOS 系统 shell 的脚本语法。分支检查覆盖 Linux ELF 和 macOS 打包脚本语法。生产载荷打包可从指定分支用 [Development packages](https://github.com/KJH-x/bitnet/actions/workflows/development-packages.yml) 的 `verify_release_payloads` 模式验证，签名与发布仍由标签触发。
 
 ## 发布门禁
 

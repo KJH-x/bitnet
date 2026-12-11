@@ -188,6 +188,7 @@ jobs:
         if: matrix.platform == 'macos'
         shell: bash
         run: |
+          /bin/sh -n scripts/package-macos.sh
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets -- -D warnings
           cargo test --locked --workspace
