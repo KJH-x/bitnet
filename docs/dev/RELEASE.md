@@ -95,7 +95,7 @@ python scripts/release-manifest.py --spec release-assets.json --version 0.1.0 --
 
 分发可使用 GitHub Releases 供人工下载，并用自有域名提供固定 HTTPS 更新清单及安装包。更新客户端拒绝重定向，GitHub 常见下载跳转不能直接作为自动更新源；Pages 放小清单、R2 自定义域名放大文件是合适的静态方案。配置最终 feed、允许的镜像 origin 与公钥后重新编译，当前没有部署任何站点或桶。
 
-GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，必要时配置 `BITNET_UPDATE_FEED` 为 Full v1 清单的直返 HTTPS 地址。受保护的 `release-signing` 环境单独保存 `BITNET_RELEASE_SIGNING_KEY`。为签名和发布环境限制发行标签并设置审批人。独立的 `release-publish` 环境管理发布审批。
+GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，必要时配置 `BITNET_UPDATE_FEED` 为 Full v1 清单的直返 HTTPS 地址。`release.yml` 向各可复用签名任务显式传递 `BITNET_RELEASE_SIGNING_KEY` 的名称，密钥值由受保护的 `release-signing` 环境在审批后提供。签名和发布环境各自限制发行标签并设置审批人。[GitHub 可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)
 
 0.2.9 预发布的签名环境与发布环境均使用精确标签 `v0.2.9`。源码提交通过分支检查后，由标签启动预发布。稳定更新通道由独立的 v1 签名清单控制。
 

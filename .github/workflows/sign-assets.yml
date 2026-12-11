@@ -11,6 +11,9 @@ on:
       revision:
         type: string
         required: true
+    secrets:
+      BITNET_RELEASE_SIGNING_KEY:
+        required: true
 
 permissions:
   contents: read

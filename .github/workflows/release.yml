@@ -45,6 +45,8 @@ jobs:
   sign-service:
     needs: [validate, build]
     uses: ./.github/workflows/sign-assets.yml
+    secrets:
+      BITNET_RELEASE_SIGNING_KEY: ${{ secrets.BITNET_RELEASE_SIGNING_KEY }}
     with:
       stage: service
       version: ${{ needs.validate.outputs.version }}
@@ -59,6 +61,8 @@ jobs:
   sign-clients:
     needs: [validate, assemble-clients]
     uses: ./.github/workflows/sign-assets.yml
+    secrets:
+      BITNET_RELEASE_SIGNING_KEY: ${{ secrets.BITNET_RELEASE_SIGNING_KEY }}
     with:
       stage: clients
       version: ${{ needs.validate.outputs.version }}
@@ -73,6 +77,8 @@ jobs:
   sign-final:
     needs: [validate, assemble-final]
     uses: ./.github/workflows/sign-assets.yml
+    secrets:
+      BITNET_RELEASE_SIGNING_KEY: ${{ secrets.BITNET_RELEASE_SIGNING_KEY }}
     with:
       stage: final
       version: ${{ needs.validate.outputs.version }}

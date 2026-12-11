@@ -6,6 +6,8 @@
 
 Windows x64 工作区测试为 244 项通过、4 项按配置跳过。发布与打包规则的 37 项脚本测试以及 actionlint 检查通过。
 
+0.2.9 的七目标构建通过，服务包签名返回 `Missing protected release signing key`。该错误对应可复用签名任务缺少调用方的密钥名称映射。[0.2.9 构建与签名记录](https://github.com/KJH-x/bitnet/actions/runs/48827015600)
+
 0.2.8 修补提交的生产载荷验收包括两个 Linux Full 目标和两个 macOS 内嵌服务 PKG。[Linux 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814708998) · [macOS 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814710784)
 
 ## 0.2.8 预发布准备
