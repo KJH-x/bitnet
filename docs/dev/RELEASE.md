@@ -101,7 +101,7 @@ GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，
 
 构建先交付 Windows Service MSI 和 macOS Service PKG。签名后装配 Windows 两个 Client MSI，再签客户端 MSI。最终装配接收已验签的内嵌包，产出 Windows Setup、ZIP、Portable 及 macOS PKG、DMG 和归档。Linux 交付完成格式校验的包。签名任务按当前标签、提交、工作流 run、目标和 SHA-256 核验输入。公开资产共用 `SHA256SUMS` 和 `SHA256SUMS.minisig2`，清单覆盖安装包、构建记录和 CycloneDX SBOM。内嵌服务包保留供安装时校验的签名。GitHub attestation 使用独立权限生成，发布任务复核后上传草稿并公开。
 
-生产签名使用 `bootstrap-minisign2.py` 固定摘要的上游 Minisign 2.0.0 二进制，以 SLH-DSA-SHA2-128s 签名。Linux 开发包使用 APT 提供的 Minisign。发布前从 GitHub 草稿读取实际资产名称、上传状态和 SHA-256，逐项核对已验签的本地文件，发现差异时保留草稿。[Minisign 2.0.0](https://github.com/jedisct1/minisign/releases/tag/2.0.0)
+生产签名使用 `bootstrap-minisign2.py` 固定摘要的上游 Minisign 2.0.0 二进制，以 SLH-DSA-SHA2-128s 签名。macOS 开发包使用同一工具和独立密钥，Linux 开发包使用 APT 提供的 Minisign。发布前从 GitHub 草稿读取实际资产名称、上传状态和 SHA-256，逐项核对已验签的本地文件，发现差异时保留草稿。[Minisign 2.0.0](https://github.com/jedisct1/minisign/releases/tag/2.0.0)
 
 从签名提交获取 [项目公钥](../bitnet-release.minisign2.pub)，用 Minisign 2.0.0 验证清单后核对下载文件的 SHA-256。
 

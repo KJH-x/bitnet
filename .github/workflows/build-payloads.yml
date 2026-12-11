@@ -119,7 +119,10 @@ jobs:
         run: |
           case "$PLATFORM" in
             linux) sudo apt-get update && sudo apt-get install -y minisign ;;
-            macos) brew install minisign ;;
+            macos)
+              MINISIGN=$(python3 scripts/bootstrap-minisign2.py)
+              export MINISIGN
+              ;;
           esac
           sh scripts/prepare-signing.sh --development
           cat .local/release-keys/public.env >> "$GITHUB_ENV"
