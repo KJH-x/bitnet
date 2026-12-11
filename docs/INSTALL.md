@@ -1,6 +1,6 @@
 # 安装与维护
 
-0.2.8 的 GitHub Release 资产使用 `SHA256SUMS` 和 `SHA256SUMS.minisig2` 统一验签。先用 Minisign 2.0.0 与 [项目公钥](bitnet-release.minisign2.pub) 验证清单，再比对下载文件的 SHA-256。
+0.2.9 的 GitHub Release 资产使用 `SHA256SUMS` 和 `SHA256SUMS.minisig2` 统一验签。先用 Minisign 2.0.0 与 [项目公钥](bitnet-release.minisign2.pub) 验证清单，再比对下载文件的 SHA-256。
 
 已有开发包与各平台的隔离安装记录见 [实现与验收状态](dev/STATUS.md)。
 

@@ -1,5 +1,13 @@
 # 实现与验收状态
 
+## 0.2.9 预发布
+
+标签为 `v0.2.9`。矩阵包括 Windows x64、x86、ARM64，Linux Full amd64、arm64，以及 macOS Intel、Apple Silicon。Linux 的 OpenSSL 静态链接和 macOS 的系统 shell、许可审计由分支检查覆盖。
+
+Windows x64 工作区测试为 244 项通过、4 项按配置跳过。发布与打包规则的 37 项脚本测试以及 actionlint 检查通过。
+
+0.2.8 修补提交的生产载荷验收包括两个 Linux Full 目标和两个 macOS 内嵌服务 PKG。[Linux 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814708998) · [macOS 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814710784)
+
 ## 0.2.8 预发布准备
 
 工作区版本为 0.2.8，发布标签为 `0.2.8`，目标为 GitHub Pre-release。Full DEB 的 TUI/Web 文件迁移从这一版起生效。发行矩阵保留七个 Full 目标，另有 amd64、arm64、i386 各自的 Lite 和 Legacy 候选。Legacy DEB 采用人工升级和回退。

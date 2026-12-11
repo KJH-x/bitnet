@@ -1,8 +1,8 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.8。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.9。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.2.8-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.2.9-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
@@ -10,7 +10,7 @@
 | --- | --- |
 | Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
 | Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可测试 Windows 2025、macOS 26 Intel/ARM。选择 `verify_release_payloads` 可从分支执行生产载荷打包，检查 Linux 完整包和 macOS 内嵌服务 PKG。该模式使用公开信任根，产物留在 Actions。 |
-| Publish signed BitNet release | 标签出自 `main` 的提交。0.2.8 使用标签 `0.2.8` 发布为 GitHub Pre-release。正常版本使用 `v<版本>`。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
+| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
 
 单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
 
@@ -97,7 +97,7 @@ python scripts/release-manifest.py --spec release-assets.json --version 0.1.0 --
 
 GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，必要时配置 `BITNET_UPDATE_FEED` 为 Full v1 清单的直返 HTTPS 地址。受保护的 `release-signing` 环境单独保存 `BITNET_RELEASE_SIGNING_KEY`。为签名和发布环境限制发行标签并设置审批人。独立的 `release-publish` 环境管理发布审批。
 
-0.2.8 预发布前，两个环境的标签规则均须允许精确标签 `0.2.8`。先推送已签名的源码提交并核对分支检查，再推送该提交上的 `0.2.8` 标签。发布页标记为 Pre-release。稳定更新通道由独立的 v1 签名清单控制。
+0.2.9 预发布的签名环境与发布环境均使用精确标签 `v0.2.9`。源码提交通过分支检查后，由标签启动预发布。稳定更新通道由独立的 v1 签名清单控制。
 
 构建先交付 Windows Service MSI 和 macOS Service PKG。签名后装配 Windows 两个 Client MSI，再签客户端 MSI。最终装配接收已验签的内嵌包，产出 Windows Setup、ZIP、Portable 及 macOS PKG、DMG 和归档。Linux 交付完成格式校验的包。签名任务按当前标签、提交、工作流 run、目标和 SHA-256 核验输入。公开资产共用 `SHA256SUMS` 和 `SHA256SUMS.minisig2`，清单覆盖安装包、构建记录和 CycloneDX SBOM。内嵌服务包保留供安装时校验的签名。GitHub attestation 使用独立权限生成，发布任务复核后上传草稿并公开。
 

@@ -2,7 +2,9 @@
 
 北京理工大学校园网认证与连接管理器。Rust 引擎为桌面界面、终端界面、命令行和系统后台提供同一套认证逻辑。
 
-**当前源码版本为 0.2.8。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
+**当前源码版本为 0.2.9。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
+
+*0.3.0 预告：将重构界面设计与交互。*
 
 公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
 

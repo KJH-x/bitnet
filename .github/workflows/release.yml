@@ -29,10 +29,10 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           tag="v$version"
           prerelease=false
-          if [[ "$version" == 0.2.8 ]]; then
-            tag="$version"
-            prerelease=true
-          fi
+          case "$version" in
+            0.2.8) tag="$version"; prerelease=true ;;
+            0.2.9) prerelease=true ;;
+          esac
           test "$GITHUB_REF" = "refs/tags/$tag"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main
           printf 'version=%s\nrevision=%s\nprerelease=%s\n' \
