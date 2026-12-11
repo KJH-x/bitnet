@@ -196,6 +196,9 @@ jobs:
           python3 scripts/fingerprint-source.py --write .local/build-source-before.json
           cargo build --locked --release --workspace --bins
           python3 tests/e2e.py --bin-dir target/release
+          if [ "$BUILD_MODE" = check ]; then
+            python3 scripts/generate-notices.py --target "$RUST_TARGET" --output-dir .local/macos-notices --strict
+          fi
           python3 scripts/fingerprint-source.py --check .local/build-source-before.json \
             --write target/release/bitnet-build-source.json
       - name: Build Windows release payload

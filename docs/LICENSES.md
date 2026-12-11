@@ -21,6 +21,8 @@ python scripts/generate-notices.py --target x86_64-pc-windows-msvc --output-dir 
 
 若原 crate 包未带原文，人工读取官方仓库对应完整提交的许可文本，可保留在 `docs/licenses/`，在 `upstream-provenance.json` 登记依赖名称/版本、仓库、提交、准确原文 URL、文件名和 SHA256。生成器始终离线，只在这些字段与当前 Cargo 依赖逐项一致且本地文件哈希相符时使用；不匹配便保留缺项。不得用默认分支或仅同名协议冒充该版本的许可。
 
+macOS 包收录 `objc2` 系列各锁定提交的根许可文件，以及 `mac-notification-sys` 的 MIT 和 Apache-2.0 原文。`dispatch` 0.2.0 以锁定提交的 Cargo 清单作为 MIT 授权声明。包内另附 SPDX 的 MIT 标准文本供查阅。[上游 Cargo 清单](https://github.com/SSheldon/rust-dispatch/blob/82d6c7a5b75dc0c71c3f46f87bb6c16a476f7748/Cargo.toml) · [SPDX MIT 文本](https://github.com/spdx/license-list-data/blob/v3.27.0/text/MIT.txt)
+
 ## 桌面字体
 
 GUI 内嵌 Adobe Source Han Sans SC 2.001 的 Regular 与 Medium 子集，原始文件来自上游 `2.001R`，提交为 `a69eda09a2fb57836e055bddb0a9a61b162ad1e6`。字体采用 SIL OFL 1.1，并保留原作者版权。子集的主名称改为 `BitNet Han Sans SC` 和 `BitNet Han Sans SC Medium`，遵守上游对 `Source` 的保留名称要求。

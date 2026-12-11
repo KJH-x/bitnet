@@ -73,7 +73,8 @@ case "$arch" in
     aarch64|arm64) target=aarch64-apple-darwin ;;
 esac
 licenses=$root/build/licenses/macos-$arch
-python3 "$root/scripts/generate-notices.py" --target "$target" --output-dir "$licenses" --strict
+python3 "$root/scripts/generate-notices.py" --target "$target" --output-dir "$licenses" --strict \
+    --extra-license "SPDX MIT reference=$root/docs/licenses/SPDX-MIT-3.27.0.txt"
 for docs in "$app/Contents/Resources/licenses" "$helpers/BitNetLicenses"; do
     mkdir -p "$docs"
     install -m 0644 "$root/LICENSE" "$docs/LICENSE"

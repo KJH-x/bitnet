@@ -240,7 +240,8 @@ def complete_root_licenses(entries: list[dict[str, Any]], documents: dict[str, d
             item = read_document(path, manifest.parent.resolve(), documents)
             if item["sha256"] != supplied["sha256"]:
                 raise ValueError(f"Supplemental license SHA256 mismatch for {entry['name']}")
-            expected_prefix = entry["repository"].replace("https://github.com/", "https://raw.githubusercontent.com/").removesuffix(".git") + "/" + entry["vcs"]["commit"] + "/"
+            upstream = re.sub(r"^https?://github\.com/", "https://raw.githubusercontent.com/", entry["repository"])
+            expected_prefix = upstream.removesuffix(".git") + "/" + entry["vcs"]["commit"] + "/"
             if not supplied["url"].startswith(expected_prefix):
                 raise ValueError(f"Supplemental license URL does not identify the exact source commit for {entry['name']}")
             item["path"] = "recorded-upstream:" + item["path"]

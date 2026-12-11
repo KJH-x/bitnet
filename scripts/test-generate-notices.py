@@ -197,7 +197,7 @@ class NoticeTests(unittest.TestCase):
             folder.mkdir(parents=True)
             text = b"Copyright upstream\nOriginal permission text\n"
             (folder / "LICENSE.txt").write_bytes(text)
-            entry = {"name": "example", "version": "1.0", "repository": "https://github.com/test/example", "spdx": "MIT", "vcs": {"commit": "c" * 40, "path_in_vcs": ""}, "license_files": []}
+            entry = {"name": "example", "version": "1.0", "repository": "http://github.com/test/example", "spdx": "MIT", "vcs": {"commit": "c" * 40, "path_in_vcs": ""}, "license_files": []}
             provenance = {"name": "example", "version": "1.0", "repository": entry["repository"], "commit": "c" * 40, "url": "https://raw.githubusercontent.com/test/example/" + "c" * 40 + "/LICENSE", "file": "LICENSE.txt", "sha256": "0" * 64}
             manifest = folder / "upstream-provenance.json"
             manifest.write_text(json.dumps([provenance]), encoding="utf-8")

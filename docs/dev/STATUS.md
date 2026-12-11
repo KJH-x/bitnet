@@ -12,7 +12,7 @@
 | Linux i386 | 0.2.8 在 Ubuntu 18.04/glibc 2.27 的 32 位环境通过平台和运行库的 118 项测试，包括密钥替换、2038 年后的 SQLite 时间戳、超过 4 GiB 的文件偏移和下载长度。0.2.7 源码阶段在同一环境及 Debian 12/glibc 2.36 通过五个程序的 ELF 校验、11 项模拟端到端用例、TUI、Web 和 GNOME Keyring 验证。 |
 | 发行验证 | 标签 `0.2.8` 指向已签名提交 `c2528d7`。该提交的分支检查通过。标签工作流的 Windows 构建通过，Linux Full 在 OpenSSL 链接校验失败，macOS 在内嵌服务 PKG 的脚本解析失败，签名和发布未执行。[分支检查](https://github.com/KJH-x/bitnet/actions/runs/48709858032) · [标签发布记录](https://github.com/KJH-x/bitnet/actions/runs/48710803444) |
 
-后续提交修复 Full 的 OpenSSL 静态链接和 macOS 系统 shell 的脚本语法。分支检查覆盖 Linux ELF 和 macOS 打包脚本语法。生产载荷打包可从指定分支用 [Development packages](https://github.com/KJH-x/bitnet/actions/workflows/development-packages.yml) 的 `verify_release_payloads` 模式验证，签名与发布仍由标签触发。
+分支检查覆盖 Linux ELF 依赖、macOS 系统 shell 语法及严格许可审计。Linux amd64、arm64 的生产载荷打包通过。macOS ARM64 和 Intel 的离线严格许可审计分别覆盖 357、358 个依赖，缺项均为 0。生产载荷验证入口为 `verify_release_payloads`，签名与发布由标签触发。[Linux 生产载荷验证](https://github.com/KJH-x/bitnet/actions/runs/48803273124) · [Development packages](https://github.com/KJH-x/bitnet/actions/workflows/development-packages.yml)
 
 ## 发布门禁
 
