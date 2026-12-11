@@ -173,6 +173,7 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/build-windows-actions.ps1 -Arch $env:ARCH
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --target $env:RUST_TARGET -- -D warnings
       - name: Test Windows x64 and WoW64

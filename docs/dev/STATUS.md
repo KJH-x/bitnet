@@ -8,6 +8,8 @@ Windows x64 工作区测试为 244 项通过、4 项按配置跳过。发布与�
 
 0.2.9 的七目标构建通过，服务包签名返回 `Missing protected release signing key`。该错误对应可复用签名任务缺少调用方的密钥名称映射。[0.2.9 构建与签名记录](https://github.com/KJH-x/bitnet/actions/runs/48827015600)
 
+Windows x64、x86、ARM64 的服务包、客户端和最终装配均有实包回放记录。验证覆盖 SDK 中的 `wdf` 目录、卸载动作 DLL 导出、三份 MSI 的只读审计、Setup 与便携包生成、ZIP 内层载荷、SHA-256、签名交接和 SBOM。x64、x86 使用独立验收密钥。ARM64 回放采用发行工作流的原始载荷和已签名服务包。macOS 两个架构的实际服务 PKG 均通过发布公钥验签。
+
 0.2.8 修补提交的生产载荷验收包括两个 Linux Full 目标和两个 macOS 内嵌服务 PKG。[Linux 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814708998) · [macOS 生产载荷](https://github.com/KJH-x/bitnet/actions/runs/48814710784)
 
 ## 0.2.8 预发布准备

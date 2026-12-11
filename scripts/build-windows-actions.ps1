@@ -10,7 +10,9 @@ $version=(Get-Content (Join-Path $VisualStudio 'VC\Auxiliary\Build\Microsoft.VCT
 $linker=Join-Path $VisualStudio "VC\Tools\MSVC\$version\bin\Hostx64\x64\link.exe"
 $dumpbin=Join-Path $VisualStudio "VC\Tools\MSVC\$version\bin\Hostx64\x64\dumpbin.exe"
 $sdkRoot=Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\Lib'
-$sdk=Get-ChildItem -LiteralPath $sdkRoot -Directory | Sort-Object {[version]$_.Name} -Descending | Where-Object {Test-Path (Join-Path $_.FullName "um\$Arch\advapi32.lib")} | Select-Object -First 1
+$sdk=Get-ChildItem -LiteralPath $sdkRoot -Directory | Where-Object {
+    ($_.Name -as [version]) -and (Test-Path -LiteralPath (Join-Path $_.FullName "um\$Arch\advapi32.lib") -PathType Leaf)
+} | Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1
 if(-not $sdk -or -not (Test-Path $linker)) {throw 'Windows SDK import libraries and an x64 MSVC linker are required'}
 $out=Join-Path $root "build\windows-actions-$Arch"
 New-Item -ItemType Directory -Force $out | Out-Null
