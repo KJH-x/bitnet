@@ -1,5 +1,9 @@
 %global debug_package %{nil}
 %global _build_id_links none
+# The Cargo release ELF files have already been stripped and attested.
+%global __brp_strip %{nil}
+%global __brp_strip_comment_note %{nil}
+%global __brp_strip_static_archive %{nil}
 Name: bitnet
 Version: %{bitnet_version}
 Release: 1%{?dist}

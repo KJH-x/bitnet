@@ -30,6 +30,7 @@ futures-util = "0.3"
 hyper-util = { version = "0.1", features = ["client-legacy"] }
 minisign-verify = "0.3"
 semver = "1"
+slh-dsa = { version = "0.2.0", default-features = false }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 openssl = { version = "0.10", features = ["vendored"], optional = true }

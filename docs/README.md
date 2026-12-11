@@ -41,6 +41,7 @@
 | `DESIGN-AND-PROGRESS.md` | 项目介绍初稿（本地未跟踪文件）；目标与产品决策已并入根 `README.md`，排障设计已并入 `dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md` |
 | `COMPATIBILITY-FINDINGS.md` | 2026-12-06 本地调查初稿，相关结论并入平台矩阵、凭据交付和验收状态 |
 | `CREDENTIAL-DELIVERY-before-implementation.md` | Linux 双路径凭据交付实现前的设计稿 |
+| [0.2.7 及更早的验收状态](https://github.com/KJH-x/bitnet/blob/1ac08a2e3298c2212d1b5e4ad870205518cbdb1e/docs/dev/STATUS.md) | 当前版本的验收状态集中在 `dev/STATUS.md`。旧版记录另存于本机 `.local/docs-archive-20261211/`。 |
 
 ## 每轮发包前的文档同步清单
 

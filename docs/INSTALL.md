@@ -1,6 +1,8 @@
 # 安装与维护
 
-当前产物使用开发签名密钥，供验收。Windows x64 已实际构建三个 MSI（per-user 客户端、per-machine 客户端、per-machine 系统后台）、NSIS 安装器和免安装 ZIP，Ubuntu 24.04 amd64 已构建 DEB 与个人压缩包，并验证项目签名。没有在开发者主机安装、注册服务或执行校园网认证。Ubuntu 22.04、其他架构及 macOS 的实际支持仍以 CI、隔离虚拟机和真机验收为准。
+0.2.8 的 GitHub Release 资产使用 `SHA256SUMS` 和 `SHA256SUMS.minisig2` 统一验签。先用 Minisign 2.0.0 与 [项目公钥](bitnet-release.minisign2.pub) 验证清单，再比对下载文件的 SHA-256。
+
+已有开发包与各平台的隔离安装记录见 [实现与验收状态](dev/STATUS.md)。
 
 ## Windows
 
@@ -58,7 +60,7 @@ bitmaint --scope system --action service-remove --interactive
 
 ## Linux
 
-Full 的 DEB 基线为 Ubuntu 22.04 amd64/arm64（systemd 249）。`bitnet-core` 提供后台、CLI 与维护工具，`bitnet-gui` 提供桌面界面、托盘、TUI 和 Web 日志查看器，依赖同版本 core。
+Full 的 DEB 基线为 Ubuntu 22.04 amd64/arm64（systemd 249）。`bitnet-core` 提供后台、CLI 和维护工具，0.2.8 起同时提供 TUI 和 Web 日志查看器。`bitnet-gui` 提供桌面界面和托盘，依赖同版本 core。已安装两个包的机器请一并升级或回退。
 
 ```sh
 sudo apt install ./bitnet-core_<版本>_<架构>.deb ./bitnet-gui_<版本>_<架构>.deb
@@ -66,7 +68,7 @@ sudo apt install ./bitnet-core_<版本>_<架构>.deb ./bitnet-gui_<版本>_<架�
 
 core 首装时生成 32 字节 `/etc/bitnet/masterkey`（root:root、0600），修复与升级保留原密钥。系统服务以 DynamicUser 运行，使用 AES-256-GCM 加密账号库。服务成功打开账号库、解密现有记录并建立控制连接后进入就绪状态。
 
-开发工作流提供单独的 `bitnet-core_<版本>~legacy1_amd64.deb` 路径，面向 systemd 237 起的隔离安装验证。Ubuntu 18.04 和 20.04 由特权助手暂存主密钥，停服时 systemd 清理；支持 `LoadCredential=` 的环境走原生交付。该开发 DEB 与 Full 的 `bitnet-gui` 冲突。详细验证状态见 [凭据交付](dev/CREDENTIAL-DELIVERY.md)。
+开发工作流提供 `bitnet-core_<版本>-legacy1_<架构>.deb`，可选 amd64、arm64、i386，用于 systemd 237 起的隔离验证。Ubuntu 18.04 和 20.04 由特权助手暂存主密钥，停服时 systemd 清理。支持 `LoadCredential=` 的环境走原生交付。Legacy DEB 由用户手动升级，与 Full 的 `bitnet-gui` 冲突。详细验证状态见 [凭据交付](dev/CREDENTIAL-DELIVERY.md)。
 
 systemd 创建 `/run/bitnet` 为 0755；引擎创建 `control.sock` 为 0666，并按对端身份授权命令。目录不可由普通用户写入。此处没有 socket activation，避免与引擎重复绑定。
 
@@ -74,7 +76,7 @@ systemd 创建 `/run/bitnet` 为 0755；引擎创建 `control.sock` 为 0666，�
 
 Ubuntu 24.04 等支持 `LoadCredentialEncrypted=` 的系统可用 `systemd-creds --with-key=host encrypt` 生成加密文件，并通过 drop-in 为同一 `masterkey` 标识配置原生交付。保留离线恢复副本。包升级时会检查并按默认安装路径补齐缺失的主密钥文件。
 
-个人模式解压后可在同一目录运行 `./bitnet-tui` 或 `./bitctl`；Full 用户归档也提供 `./bitnet-gui`。Lite 开发归档使用 `bitnet-lite-<版本>-linux-<架构>.tar.gz`，基线为 Ubuntu 18.04 amd64（glibc 2.27）与 Debian 12 i386（glibc 2.36，i686/SSE2）。Lite 以静态 OpenSSL 提供 TLS。
+个人模式解压后可在同一目录运行 `./bitnet-tui` 或 `./bitctl`，Full 用户归档也提供 `./bitnet-gui`。Lite 开发归档名为 `bitnet-lite-<版本>-linux-<架构>.tar.gz`。目标为 glibc 2.27 的 amd64、arm64、i386（Pentium 4/SSE2）；i386 另在 Debian 12/glibc 2.36 测试。Lite 以静态 OpenSSL 提供 TLS。
 
 保存个人账号需要 `libsecret-tools` 和已解锁的 Secret Service 提供程序，例如 GNOME Keyring 或启用 Secret Service 的 KeePassXC。缺少密钥环时，保存账号和依赖已保存账号的自动重连不可用。
 

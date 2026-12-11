@@ -15,6 +15,10 @@ fn main() {
     };
     let system = options.system;
     let simulation = options.simulation;
+    if system && !bitnet_runtime::maintenance::system_service_supported() {
+        eprintln!("BitNet Lite 不提供系统后台");
+        std::process::exit(ErrorCode::Unavailable.exit_code());
+    }
     if let Some(path) = options.data_dir {
         std::env::set_var("BITNET_DATA_DIR", path);
     }

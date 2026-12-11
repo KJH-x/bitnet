@@ -24,8 +24,9 @@ def read_terminal(master: int, expected: str, test: Harness) -> None:
     marker = expected.encode()
     deadline = time.monotonic() + test.timeout(8)
     frame = bytearray()
-    while (remaining := deadline - time.monotonic()) > 0:
-        if not select.select([master], [], [], remaining)[0]:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
             break
         frame.extend(os.read(master, 32768))
         if marker in re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", frame):

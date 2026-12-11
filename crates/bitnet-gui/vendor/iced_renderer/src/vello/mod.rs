@@ -30,7 +30,7 @@ use crate::graphics::text::{Editor, Paragraph};
 use crate::graphics::{Shell, Text, Viewport};
 
 use std::collections::VecDeque;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU16, NonZeroU32};
 
 const ACCURACY: f64 = 0.1;
 // Vello CPU 0.4 clips the Gaussian to 2.5 standard deviations.
@@ -722,8 +722,45 @@ impl Frame {
     }
 }
 
+// A frame may occupy up to 128 MiB of RGBA8 pixels (enough for 7680 × 4320).
+// Vello 0.4 rounds its u16 coordinates up to tile boundaries.
+const MAX_FRAME_EDGE: u32 = 16_384;
+const MAX_FRAME_BYTES: usize = 128 * 1024 * 1024;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FrameSize {
+    width: NonZeroU16,
+    height: NonZeroU16,
+    bytes: usize,
+}
+
+impl FrameSize {
+    fn new(size: Size<u32>) -> Option<Self> {
+        if size.width > MAX_FRAME_EDGE || size.height > MAX_FRAME_EDGE {
+            return None;
+        }
+
+        let width = NonZeroU16::new(u16::try_from(size.width).ok()?)?;
+        let height = NonZeroU16::new(u16::try_from(size.height).ok()?)?;
+        let bytes = usize::from(width.get())
+            .checked_mul(usize::from(height.get()))?
+            .checked_mul(4)?;
+
+        (bytes <= MAX_FRAME_BYTES).then_some(Self {
+            width,
+            height,
+            bytes,
+        })
+    }
+
+    fn pixmap(self, buffer: &mut [u8]) -> Option<vello_cpu::PixmapMut<'_>> {
+        vello_cpu::PixmapMut::new(self.width.get(), self.height.get(), buffer)
+    }
+}
+
 pub struct Surface {
     window: softbuffer::Surface<Box<dyn compositor::Display>, Box<dyn compositor::Window>>,
+    size: Option<FrameSize>,
     renderer: vello_cpu::RenderContext,
     resources: vello_cpu::Resources,
     /// The frames drawn into the back buffers, indexed by buffer age.
@@ -773,33 +810,33 @@ impl graphics::Compositor for Compositor {
 
         let mut surface = Surface {
             window,
+            size: None,
             renderer: vello_cpu::RenderContext::new(1, 1),
             resources: vello_cpu::Resources::new(),
             frames: VecDeque::new(),
             max_age: 0,
         };
 
-        if width > 0 && height > 0 {
-            self.configure_surface(&mut surface, width, height);
-        }
-
+        self.configure_surface(&mut surface, width, height);
         surface
     }
 
     fn configure_surface(&mut self, surface: &mut Self::Surface, width: u32, height: u32) {
-        surface
-            .window
-            .resize(
-                NonZeroU32::new(width).expect("Non-zero width"),
-                NonZeroU32::new(height).expect("Non-zero height"),
-            )
-            .expect("Resize surface");
-
-        surface.renderer = vello_cpu::RenderContext::new(width as u16, height as u16);
+        let Some(size) = FrameSize::new(Size::new(width, height)) else {
+            return;
+        };
 
         // The back buffers are reallocated, so all frame history is invalid.
         surface.frames.clear();
         surface.max_age = 0;
+        surface.size = None;
+        if let Err(error) = surface.window.resize(size.width.into(), size.height.into()) {
+            log::warn!("Could not resize the Vello surface: {error}");
+            return;
+        }
+
+        surface.renderer = vello_cpu::RenderContext::new(size.width.get(), size.height.get());
+        surface.size = Some(size);
     }
 
     fn information(&self) -> compositor::Information {
@@ -817,10 +854,22 @@ impl graphics::Compositor for Compositor {
         background_color: core::Color,
         on_pre_present: impl FnOnce(),
     ) -> Result<(), compositor::SurfaceError> {
+        let Some(size) = FrameSize::new(viewport.physical_size()) else {
+            // Iced waits for the next window event instead of retrying an unusable size.
+            return Err(compositor::SurfaceError::Occluded);
+        };
+        if surface.size != Some(size) {
+            return Err(compositor::SurfaceError::Outdated);
+        }
+
         let mut buffer = surface
             .window
             .buffer_mut()
             .map_err(|_| compositor::SurfaceError::Lost)?;
+        let age = buffer.age();
+        let pixmap = size
+            .pixmap(bytemuck::cast_slice_mut(&mut buffer))
+            .ok_or(compositor::SurfaceError::Outdated)?;
 
         if background_color.a < 1.0 {
             // Transparent window: incremental rendering can't preserve
@@ -833,15 +882,13 @@ impl graphics::Compositor for Compositor {
                 &mut surface.resources,
                 viewport,
                 background_color,
-                bytemuck::cast_slice_mut(&mut buffer),
+                pixmap,
                 &[],
             );
 
             on_pre_present();
             return buffer.present().map_err(|_| compositor::SurfaceError::Lost);
         }
-
-        let age = buffer.age();
 
         let old_frame = {
             surface.max_age = surface.max_age.max(age);
@@ -903,7 +950,7 @@ impl graphics::Compositor for Compositor {
                 &mut surface.resources,
                 viewport,
                 background_color,
-                bytemuck::cast_slice_mut(&mut buffer),
+                pixmap,
                 &buffer_damage,
             );
         }
@@ -950,6 +997,9 @@ impl renderer::Headless for Renderer {
         scale_factor: f32,
         background_color: core::Color,
     ) -> Vec<u8> {
+        if size.width == 0 || size.height == 0 {
+            return Vec::new();
+        }
         screenshot(
             self,
             &Viewport::with_physical_size(
@@ -972,7 +1022,7 @@ fn draw_to_buffer(
     resources: &mut vello_cpu::Resources,
     viewport: &Viewport,
     background_color: Color,
-    buffer: &mut [u8],
+    pixmap: vello_cpu::PixmapMut<'_>,
     damage: &[softbuffer::Rect],
 ) {
     use vello_cpu::kurbo::Shape;
@@ -1006,13 +1056,6 @@ fn draw_to_buffer(
         vello.pop_clip();
     }
     vello.flush();
-
-    let pixmap = vello_cpu::PixmapMut::new(
-        viewport.physical_width() as u16,
-        viewport.physical_height() as u16,
-        buffer,
-    )
-    .expect("Buffer size matches renderer dimensions");
 
     // Renderer::draw paints the opaque background inside the integer damage
     // clip before painting shadows. SrcOver preserves the pixels outside it.
@@ -1057,31 +1100,81 @@ fn physical_damage(
 }
 
 fn screenshot(renderer: &mut Renderer, viewport: &Viewport, background_color: Color) -> Vec<u8> {
-    let mut vello = vello_cpu::RenderContext::new(
-        viewport.physical_width() as u16,
-        viewport.physical_height() as u16,
+    // Iced returns pixels only, so an empty buffer signals an unavailable capture.
+    let Some(size) = FrameSize::new(viewport.physical_size()) else {
+        return Vec::new();
+    };
+    let mut screenshot = Vec::new();
+    if screenshot.try_reserve_exact(size.bytes).is_err() {
+        return screenshot;
+    }
+    screenshot.resize(size.bytes, 0);
+    let Some(pixmap) = size.pixmap(&mut screenshot) else {
+        return Vec::new();
+    };
+
+    let mut vello = vello_cpu::RenderContext::new(size.width.get(), size.height.get());
+    draw_to_buffer(
+        renderer,
+        &mut vello,
+        &mut vello_cpu::Resources::new(),
+        viewport,
+        background_color,
+        pixmap,
+        &[],
     );
 
-    renderer.draw(&mut vello, viewport, background_color);
-    vello.flush();
-
-    let mut screenshot =
-        vec![0; (viewport.physical_width() * viewport.physical_height()) as usize * 4];
-
-    let pixmap = vello_cpu::PixmapMut::new(
-        viewport.physical_width() as u16,
-        viewport.physical_height() as u16,
-        &mut screenshot,
-    )
-    .expect("Screenshot buffer size matches viewport dimensions");
-
-    vello.render(pixmap, &mut vello_cpu::Resources::new());
-
-    for i in 0..screenshot.len() / 4 {
-        screenshot.swap(i * 4, i * 4 + 2);
+    for pixel in screenshot.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
     }
 
     screenshot
+}
+
+#[cfg(test)]
+mod frame_size {
+    use super::*;
+
+    #[test]
+    fn limits_allow_8k_and_reject_frames_above_the_byte_budget() {
+        assert_eq!(
+            FrameSize::new(Size::new(7680, 4320)).unwrap().bytes,
+            132_710_400
+        );
+        assert_eq!(
+            FrameSize::new(Size::new(8192, 4096)).unwrap().bytes,
+            MAX_FRAME_BYTES
+        );
+        assert!(FrameSize::new(Size::new(8192, 4097)).is_none());
+        assert!(FrameSize::new(Size::new(MAX_FRAME_EDGE, MAX_FRAME_EDGE)).is_none());
+    }
+
+    #[test]
+    fn headless_screenshot_skips_zero_and_oversized_frames() {
+        use renderer::Headless;
+
+        let mut renderer = Renderer::new(renderer::Settings::default());
+        for (width, height) in [
+            (0, 100),
+            (100, 0),
+            (MAX_FRAME_EDGE + 1, 1),
+            (1, u32::from(u16::MAX)),
+            (1 + u32::from(u16::MAX), 1),
+            (32_768, 32_768),
+            (u32::MAX, u32::MAX),
+        ] {
+            assert!(
+                renderer
+                    .screenshot(Size::new(width, height), 1.0, Color::BLACK)
+                    .is_empty(),
+                "unexpected pixels for {width} × {height}"
+            );
+        }
+        assert_eq!(
+            renderer.screenshot(Size::new(2, 2), 1.0, Color::BLACK),
+            [0, 0, 0, 255].repeat(4)
+        );
+    }
 }
 
 #[cfg(test)]
@@ -1148,22 +1241,23 @@ mod damage_clip {
         );
         let background = Color::from_rgb(0.1, 0.1, 0.1);
 
-        let mut vello = vello_cpu::RenderContext::new(physical as u16, physical as u16);
+        let size = FrameSize::new(viewport.physical_size()).unwrap();
+        let mut vello = vello_cpu::RenderContext::new(size.width.get(), size.height.get());
 
         // Full render (ground truth).
-        let mut full = vec![0; (physical * physical) as usize * 4];
+        let mut full = vec![0; size.bytes];
         draw_to_buffer(
             &mut scene(),
             &mut vello,
             &mut vello_cpu::Resources::new(),
             &viewport,
             background,
-            &mut full,
+            size.pixmap(&mut full).unwrap(),
             &[],
         );
 
         // Back buffer holding a distinct previous frame.
-        let mut back = vec![0; (physical * physical) as usize * 4];
+        let mut back = vec![0; size.bytes];
         for chunk in back.as_chunks_mut::<4>().0 {
             *chunk = [0, 0, 255, 255];
         }
@@ -1185,7 +1279,7 @@ mod damage_clip {
             &mut vello_cpu::Resources::new(),
             &viewport,
             background,
-            &mut back,
+            size.pixmap(&mut back).unwrap(),
             &regions,
         );
 
@@ -1227,12 +1321,12 @@ mod damage_clip {
             },
         );
         let width = viewport.physical_width();
-        let height = viewport.physical_height();
         let background = Color::from_rgb(0.7, 0.72, 0.75);
-        let mut vello = vello_cpu::RenderContext::new(width as u16, height as u16);
+        let size = FrameSize::new(viewport.physical_size()).unwrap();
+        let mut vello = vello_cpu::RenderContext::new(size.width.get(), size.height.get());
         let mut resources = vello_cpu::Resources::new();
         let mut renderer = Renderer::new(renderer::Settings::default());
-        let mut back = vec![0; (width * height * 4) as usize];
+        let mut back = vec![0; size.bytes];
         let mut full = back.clone();
         let mut last_frame: Option<Frame> = None;
         let hover_damage: Vec<_> = physical_damage(
@@ -1292,7 +1386,7 @@ mod damage_clip {
                 &mut resources,
                 &viewport,
                 background,
-                &mut back,
+                size.pixmap(&mut back).unwrap(),
                 &damage,
             );
             for _ in 0..8 {
@@ -1302,7 +1396,7 @@ mod damage_clip {
                     &mut resources,
                     &viewport,
                     background,
-                    &mut back,
+                    size.pixmap(&mut back).unwrap(),
                     &hover_damage,
                 );
             }
@@ -1312,7 +1406,7 @@ mod damage_clip {
                 &mut resources,
                 &viewport,
                 background,
-                &mut full,
+                size.pixmap(&mut full).unwrap(),
                 &[],
             );
 

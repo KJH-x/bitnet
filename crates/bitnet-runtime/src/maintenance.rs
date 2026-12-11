@@ -1,6 +1,8 @@
 //! The only installation/startup/update entry point shared by GUI and CLI.
 #[path = "ipv6_maintenance.rs"]
 mod ipv6;
+#[cfg(target_os = "linux")]
+mod linux_deb;
 #[path = "updates.rs"]
 pub mod updates;
 #[cfg(windows)]
@@ -85,16 +87,32 @@ pub struct CheckedUpdate {
 
 /// Fetch and authenticate the current release without downloading any installers.
 pub async fn check_installable_update(scope: Scope) -> Result<Option<CheckedUpdate>, AppError> {
+    #[cfg(target_os = "linux")]
+    require_signed_updates(crate::linux_package::PROFILE)?;
     let config = updates::UpdateConfig::embedded()?;
     let Some(release) = config.check_available_release().await? else {
         return Ok(None);
     };
-    let _ = release.manifest.assets_for_install(scope)?;
+    let _ = release
+        .manifest
+        .assets_for_install(installer_scope(scope).await?)?;
     Ok(Some(CheckedUpdate {
         version: release.manifest.version,
         scope,
         manifest_sha256: UpdateManifestId::for_payload(&release.raw_manifest),
     }))
+}
+
+pub(crate) async fn installer_scope(scope: Scope) -> Result<Scope, AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        let _ = scope;
+        linux_deb::installed_scope().await
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        Ok(scope)
+    }
 }
 
 pub fn can_flush_dns_cache() -> bool {
@@ -295,6 +313,8 @@ pub async fn execute(
     action: MaintenanceAction,
     interactive: bool,
 ) -> Result<MaintenanceResult, AppError> {
+    #[cfg(target_os = "linux")]
+    require_profile_action(crate::linux_package::PROFILE, scope, &action)?;
     #[cfg(windows)]
     if scope == Scope::System
         && matches!(
@@ -425,6 +445,8 @@ pub async fn execute_elevated(
             "A real administrator token is required",
         ));
     }
+    #[cfg(target_os = "linux")]
+    require_profile_action(crate::linux_package::PROFILE, scope, &action)?;
     execute_inner(scope, action, false).await
 }
 
@@ -533,6 +555,18 @@ async fn execute_inner(
         let _ = updates::UpdateConfig::embedded()?;
     }
     if matches!(action, MaintenanceAction::CheckUpdate) {
+        #[cfg(target_os = "linux")]
+        if !crate::linux_package::PROFILE.signed_updates() {
+            use crate::update_policy::UpdateOutcome;
+            let version = match crate::update_policy::check_desktop(scope, false).await? {
+                UpdateOutcome::PublicRelease { version } => Some(version),
+                _ => None,
+            };
+            return Ok(manual_linux_release(
+                version,
+                updates::UpdateConfig::configured(),
+            ));
+        }
         let config = updates::UpdateConfig::embedded()?;
         let Some(manifest) = config.check_available().await? else {
             return Ok(MaintenanceResult {
@@ -540,7 +574,12 @@ async fn execute_inner(
                 details: json!({"available":false,"signature_verified":true}),
             });
         };
-        let assets = manifest.assets_for_install(scope)?;
+        let target = installer_scope(scope).await;
+        #[cfg(target_os = "linux")]
+        if target.is_err() {
+            return Ok(manual_linux_release(Some(manifest.version), true));
+        }
+        let assets = manifest.assets_for_install(target?)?;
         return Ok(MaintenanceResult {
             message: format!("Verified update {} is available", manifest.version),
             details: json!({"available":true,"version":manifest.version,"assets":assets,"signature_verified":true}),
@@ -552,6 +591,15 @@ async fn execute_inner(
                 ErrorCode::PermissionDenied,
                 "Administrator authorization is required; noninteractive maintenance cannot elevate",
             ));
+        }
+        #[cfg(target_os = "linux")]
+        if matches!(
+            action,
+            MaintenanceAction::InstallUpdate
+                | MaintenanceAction::InstallCheckedUpdate { .. }
+                | MaintenanceAction::RollbackUpdate
+        ) {
+            linux_deb::installed_scope().await?;
         }
         return elevate(scope, action).await;
     }
@@ -588,20 +636,26 @@ async fn execute_inner(
         if let MaintenanceAction::InstallCheckedUpdate { manifest_sha256 } = &action {
             manifest_sha256.verify(&release.raw_manifest)?;
         }
-        let assets = release.manifest.assets_for_install(scope)?;
         // Native Debian/PKG installers modify the machine even when invoked by
         // the personal client. Their payload must stay in root-owned staging.
         #[cfg(windows)]
         let stage = Staging::new(scope)?;
         #[cfg(not(windows))]
         let stage = Staging::new(Scope::System)?;
+        let target = installer_scope(scope).await?;
+        let assets = release.manifest.assets_for_install(target)?;
         let mut packages = Vec::new();
-        for asset in assets {
+        for asset in &assets {
             let package = config.download(asset, &stage.directory).await?;
             updates::verify_asset(&package, asset)?;
             packages.push(package);
         }
-        let reboot = run(packages_plan(&packages, scope)?).await?;
+        let installer =
+            verified_update_plan(&packages, &assets, &release.manifest.version, scope, false)
+                .await?;
+        #[cfg(target_os = "linux")]
+        linux_deb::recheck_scope(target).await?;
+        let reboot = run(installer).await?;
         #[cfg(windows)]
         if scope == Scope::System {
             configure_windows_recovery()?;
@@ -636,6 +690,7 @@ async fn execute_inner(
         let stage = Staging::new(scope)?;
         #[cfg(not(windows))]
         let stage = Staging::new(Scope::System)?;
+        let target = installer_scope(scope).await?;
         let cache = updates::cache::Cache::open(
             &stage.root,
             scope,
@@ -662,9 +717,19 @@ async fn execute_inner(
                 ));
             }
         }
-        let assets = previous.release.manifest.assets_for_install(scope)?;
+        let assets = previous.release.manifest.assets_for_install(target)?;
         let mut packages = Vec::new();
-        for (asset, source) in assets.iter().zip(&previous.packages) {
+        for asset in &assets {
+            let source = previous
+                .packages
+                .iter()
+                .find(|path| path.file_name() == Some(OsStr::new(&asset.filename)))
+                .ok_or_else(|| {
+                    err(
+                        ErrorCode::Unavailable,
+                        "The rollback cache lacks a verified installer for an installed component",
+                    )
+                })?;
             let destination = stage.directory.join(&asset.filename);
             copy_bounded(source, &destination)?;
             updates::verify_asset(&destination, asset)?;
@@ -674,7 +739,17 @@ async fn execute_inner(
         // are accepted only by this explicit, already-authorized rollback path.
         config
             .verify_cached_release(&previous.release.raw_manifest, &previous.release.signature)?;
-        let reboot = run(rollback_packages_plan(&packages, scope)?).await?;
+        let installer = verified_update_plan(
+            &packages,
+            &assets,
+            &previous.release.manifest.version,
+            scope,
+            true,
+        )
+        .await?;
+        #[cfg(target_os = "linux")]
+        linux_deb::recheck_scope(target).await?;
+        let reboot = run(installer).await?;
         #[cfg(windows)]
         if scope == Scope::System {
             configure_windows_recovery()?;
@@ -831,6 +906,66 @@ fn requires_admin(scope: Scope, action: &MaintenanceAction) -> bool {
     scope == Scope::System
 }
 
+pub const fn system_service_supported() -> bool {
+    #[cfg(target_os = "linux")]
+    {
+        crate::linux_package::PROFILE.system_service()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        true
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_signed_updates(profile: crate::linux_package::Profile) -> Result<(), AppError> {
+    if !profile.signed_updates() {
+        return Err(err(
+            ErrorCode::Unavailable,
+            "This Linux package profile uses manual updates and rollback",
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn manual_linux_release(version: Option<String>, signature_verified: bool) -> MaintenanceResult {
+    let downloads = crate::update_policy::RELEASE_DOWNLOADS;
+    let message = match &version {
+        Some(version) => format!("BitNet {version} is available for manual download. {downloads}"),
+        None => "No newer stable release is available".into(),
+    };
+    MaintenanceResult {
+        message,
+        details: json!({
+            "available": version.is_some(),
+            "version": version,
+            "profile": crate::linux_package::PROFILE.name(),
+            "installable": false,
+            "downloads_url": downloads,
+            "signature_verified": signature_verified,
+        }),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn require_profile_action(
+    profile: crate::linux_package::Profile,
+    scope: Scope,
+    action: &MaintenanceAction,
+) -> Result<(), AppError> {
+    match action {
+        MaintenanceAction::InstallUpdate
+        | MaintenanceAction::InstallCheckedUpdate { .. }
+        | MaintenanceAction::RollbackUpdate => require_signed_updates(profile),
+        _ if requires_admin(scope, action) && !profile.system_service() => Err(err(
+            ErrorCode::Unavailable,
+            "BitNet Lite does not provide privileged system maintenance",
+        )),
+        _ => Ok(()),
+    }
+}
+
 async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, AppError> {
     #[cfg(windows)]
     let mut reboot_required = false;
@@ -844,7 +979,10 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
             let stage = Staging::new(Scope::System)?;
             let target = stage.directory.join("Service.msi");
             copy_bounded(&source, &target)?;
-            let signature = updates::read_small_file(&source.with_extension("msi.minisig"), 8192)?;
+            let signature = updates::read_small_file(
+                &source.with_extension("msi.minisig"),
+                updates::MAX_SIGNATURE_BYTES,
+            )?;
             let mut output = updates::create_file(&target.with_extension("msi.minisig"))?;
             output
                 .write_all(&signature)
@@ -1645,6 +1783,7 @@ fn packages_plan(packages: &[PathBuf], scope: Scope) -> Result<Plan, AppError> {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 fn rollback_packages_plan(packages: &[PathBuf], scope: Scope) -> Result<Plan, AppError> {
     let base = packages_plan(packages, scope)?;
     #[cfg(windows)]
@@ -1656,6 +1795,34 @@ fn rollback_packages_plan(packages: &[PathBuf], scope: Scope) -> Result<Plan, Ap
     #[cfg(not(windows))]
     {
         Ok(base)
+    }
+}
+
+async fn verified_update_plan(
+    packages: &[PathBuf],
+    assets: &[&updates::Asset],
+    version: &str,
+    scope: Scope,
+    rollback: bool,
+) -> Result<Plan, AppError> {
+    #[cfg(target_os = "linux")]
+    {
+        linux_deb::verify_transaction(packages, assets, version).await?;
+        let mut plan = packages_plan(packages, scope)?;
+        if packages.len() == 2 {
+            plan.args.insert(0, "--auto-deconfigure".into());
+        }
+        let _ = rollback;
+        Ok(plan)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (assets, version);
+        if rollback {
+            rollback_packages_plan(packages, scope)
+        } else {
+            packages_plan(packages, scope)
+        }
     }
 }
 fn sibling(relative: &str) -> Result<PathBuf, AppError> {
@@ -2629,6 +2796,33 @@ mod tests {
             !cfg!(windows)
         );
     }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_profiles_keep_install_and_elevation_independent() {
+        use crate::linux_package::Profile::*;
+        let service = MaintenanceAction::ServiceInstall;
+        let update = MaintenanceAction::InstallUpdate;
+        let rollback = MaintenanceAction::RollbackUpdate;
+        for scope in [Scope::User, Scope::System] {
+            for profile in [Lite, LegacySystem] {
+                assert!(require_profile_action(profile, scope, &update).is_err());
+                assert!(require_profile_action(profile, scope, &rollback).is_err());
+                assert!(
+                    require_profile_action(profile, scope, &MaintenanceAction::CheckUpdate).is_ok()
+                );
+            }
+            assert!(require_profile_action(Full, scope, &update).is_ok());
+        }
+        assert!(require_profile_action(Lite, Scope::System, &service).is_err());
+        assert!(require_profile_action(LegacySystem, Scope::System, &service).is_ok());
+        assert!(require_profile_action(
+            Lite,
+            Scope::User,
+            &MaintenanceAction::SetAutostart { enabled: true }
+        )
+        .is_ok());
+    }
     #[test]
     fn service_pending_states_are_never_mistaken_for_a_confirmed_stop() {
         assert!(windows_target_reached(1, false));
@@ -2725,6 +2919,11 @@ mod tests {
     }
     #[tokio::test]
     async fn unconfigured_updates_do_not_claim_success() {
+        #[cfg(target_os = "linux")]
+        if !crate::linux_package::PROFILE.signed_updates() {
+            // These profiles deliberately query public release metadata.
+            return;
+        }
         if option_env!("BITNET_UPDATE_FEED").is_none()
             || option_env!("BITNET_RELEASE_PUBLIC_KEY").is_none()
         {

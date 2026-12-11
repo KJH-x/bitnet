@@ -10,6 +10,18 @@ pub(crate) fn encode(shot: &Shot, params: &ScreenshotParams) -> Result<Screensho
     let scale = shot.scale_factor.max(0.01);
     let full_w = shot.size.width;
     let full_h = shot.size.height;
+    let rgba = shot.rgba.as_ref();
+    let stride = usize::try_from(full_w)
+        .ok()
+        .and_then(|width| width.checked_mul(4))
+        .unwrap_or(0);
+    let expected_bytes = usize::try_from(full_h)
+        .ok()
+        .and_then(|height| stride.checked_mul(height));
+    if rgba.is_empty() || expected_bytes != Some(rgba.len()) {
+        return Err("the renderer could not capture the window at its current size".into());
+    }
+
     let logical_w = full_w as f32 / scale;
     let logical_h = full_h as f32 / scale;
 
@@ -44,8 +56,6 @@ pub(crate) fn encode(shot: &Shot, params: &ScreenshotParams) -> Result<Screensho
     let out_w = src_w.min(max_width);
     let out_h = ((src_h as u64 * out_w as u64) / src_w as u64).max(1) as u32;
 
-    let rgba = shot.rgba.as_ref();
-    let stride = full_w as usize * 4;
     let mut out = vec![0_u8; out_w as usize * out_h as usize * 4];
     let fx = src_w as f32 / out_w as f32;
     let fy = src_h as f32 / out_h as f32;
@@ -96,4 +106,25 @@ pub(crate) fn encode(shot: &Shot, params: &ScreenshotParams) -> Result<Screensho
         logical_per_pixel: region.width / out_w as f32,
         region,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use iced::Size;
+
+    #[test]
+    fn rejected_or_incomplete_capture_is_reported_before_encoding() {
+        let params = ScreenshotParams::default();
+        let expected = "the renderer could not capture the window at its current size";
+        let oversized = Shot::new(Vec::new(), Size::new(u32::MAX, u32::MAX), 1.0);
+        let incomplete = Shot::new(vec![0; 4], Size::new(2, 2), 1.0);
+
+        assert_eq!(encode(&oversized, &params).unwrap_err(), expected);
+        assert_eq!(encode(&incomplete, &params).unwrap_err(), expected);
+
+        let complete = Shot::new([0, 0, 0, 255].repeat(4), Size::new(2, 2), 1.0);
+        let image = encode(&complete, &params).unwrap();
+        assert_eq!((image.width, image.height), (2, 2));
+    }
 }

@@ -2427,6 +2427,12 @@ fn ignored_network(settings: &Settings, interface: Option<&NetworkInterface>) ->
 }
 
 pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
+    if scope == Scope::System && !crate::maintenance::system_service_supported() {
+        return Err(AppError::new(
+            ErrorCode::Unavailable,
+            "BitNet Lite 不提供系统后台",
+        ));
+    }
     let paths = bitnet_platform::paths(scope)?;
     let _instance = InstanceLock::acquire(&paths.data_dir)?;
     let (tx, mut requests) = mpsc::channel::<Envelope>(24);
@@ -3053,6 +3059,38 @@ mod tests {
         assert_eq!(engine.snapshot.session.username.as_deref(), Some("once"));
         assert_eq!(engine.snapshot.settings, before);
         assert_eq!(engine.accounts.len(), count);
+    }
+
+    #[tokio::test]
+    async fn one_time_login_checks_network_and_credentials_without_requiring_a_vault() {
+        let (mut engine, _) = isolated("one-time-no-vault");
+        engine.check(false).await.unwrap();
+        engine.vault = None;
+        let before = engine.snapshot.settings.clone();
+        let expected_network = network_fingerprint(&engine.snapshot).unwrap();
+        let login = |expected_network: String, password: &str| Command::LoginOnce {
+            username: "fixture".into(),
+            password: Secret::new(password),
+            expected_network,
+        };
+        let changed = engine
+            .execute(login("previous-network".into(), "synthetic"), &owner())
+            .await
+            .unwrap_err();
+        assert_eq!(changed.code, verification_network_changed().code);
+        let rejected = engine
+            .execute(login(expected_network.clone(), "wrong"), &owner())
+            .await
+            .unwrap_err();
+        assert_eq!(rejected.code, ErrorCode::Credentials);
+        assert_eq!(engine.snapshot.session.auth, AuthState::Unauthenticated);
+        engine
+            .execute(login(expected_network, "synthetic"), &owner())
+            .await
+            .unwrap();
+        assert_eq!(engine.snapshot.session.username.as_deref(), Some("fixture"));
+        assert_eq!(engine.snapshot.settings, before);
+        assert!(engine.vault.is_none());
     }
 
     #[tokio::test]

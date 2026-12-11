@@ -1,10 +1,12 @@
 //! Project-authenticated updates. No configured feed/key means no update I/O.
+use base64::{engine::general_purpose::STANDARD, Engine};
 use bitnet_core::{AppError, ErrorCode, Scope, APP_VERSION};
 use futures_util::StreamExt;
 use minisign_verify::{PublicKey, Signature};
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use slh_dsa::{Sha2_128s, Signature as SlhSignature, VerifyingKey};
 use std::{
     fs::{File, OpenOptions},
     io::{Read, Write},
@@ -18,7 +20,7 @@ pub(super) mod cache;
 
 pub const MAX_PACKAGE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: usize = 256 * 1024;
-const MAX_SIGNATURE_BYTES: usize = 8192;
+pub(super) const MAX_SIGNATURE_BYTES: usize = 16 * 1024;
 const BYTES_PER_SECOND: u64 = 6 * 1024 * 1024;
 
 fn fail(code: ErrorCode, message: &str) -> AppError {
@@ -48,7 +50,7 @@ pub struct Asset {
 
 pub struct UpdateConfig {
     feed: Url,
-    key: PublicKey,
+    key: ReleaseKey,
     allowed_origins: Vec<String>,
 }
 
@@ -142,13 +144,7 @@ impl UpdateConfig {
                 "Update metadata exceeds its size limit",
             ));
         }
-        let signature = Signature::decode(signature).map_err(|_| {
-            fail(
-                ErrorCode::PermissionDenied,
-                "Update manifest signature is invalid",
-            )
-        })?;
-        self.key.verify(bytes, &signature, false).map_err(|_| {
+        self.key.verify(bytes, signature).ok_or_else(|| {
             fail(
                 ErrorCode::PermissionDenied,
                 "Update manifest signature verification failed",
@@ -256,7 +252,7 @@ impl UpdateConfig {
         let client = http_client(Duration::from_secs(20))?;
         let manifest = fetch_small(&client, self.feed.clone(), MAX_MANIFEST_BYTES).await?;
         let mut signature_url = self.feed.clone();
-        signature_url.set_path(&format!("{}.minisig", self.feed.path()));
+        signature_url.set_path(&format!("{}.{}", self.feed.path(), self.key.extension()));
         let signature = fetch_small(&client, signature_url, MAX_SIGNATURE_BYTES).await?;
         let signature = std::str::from_utf8(&signature).map_err(|_| {
             fail(
@@ -471,13 +467,76 @@ fn valid_asset(asset: &Asset) -> bool {
         && !asset.urls.is_empty()
         && asset.urls.len() <= 3
 }
-fn decode_key(value: &str) -> Result<PublicKey, AppError> {
-    let result = if value.trim().contains('\n') {
-        PublicKey::decode(value.trim())
-    } else {
-        PublicKey::from_base64(value.trim())
-    };
-    result.map_err(|_| {
+enum ReleaseKey {
+    Ed25519(PublicKey),
+    SlhDsa {
+        key: VerifyingKey<Sha2_128s>,
+        id: [u8; 8],
+    },
+}
+
+impl ReleaseKey {
+    fn decode(value: &str) -> Option<Self> {
+        let mut lines = value.trim().lines();
+        let first = lines.next()?;
+        let encoded = if first.starts_with("untrusted comment: ") {
+            lines.next()?
+        } else {
+            first
+        };
+        if lines.next().is_some() {
+            return None;
+        }
+        let packet = STANDARD.decode(encoded).ok()?;
+        match packet.get(..2)? {
+            b"Ed" => PublicKey::from_base64(encoded).ok().map(Self::Ed25519),
+            b"SL" if packet.len() == 42 => Some(Self::SlhDsa {
+                key: VerifyingKey::try_from(&packet[10..]).ok()?,
+                id: packet[2..10].try_into().ok()?,
+            }),
+            _ => None,
+        }
+    }
+
+    fn extension(&self) -> &'static str {
+        match self {
+            Self::Ed25519(_) => "minisig",
+            Self::SlhDsa { .. } => "minisig2",
+        }
+    }
+
+    fn verify(&self, bytes: &[u8], signature: &str) -> Option<()> {
+        match self {
+            Self::Ed25519(key) => key
+                .verify(bytes, &Signature::decode(signature).ok()?, false)
+                .ok(),
+            Self::SlhDsa { key, id } => verify_slh(key, id, &Sha256::digest(bytes), signature),
+        }
+    }
+}
+
+fn verify_slh(
+    key: &VerifyingKey<Sha2_128s>,
+    id: &[u8; 8],
+    digest: &[u8],
+    signature: &str,
+) -> Option<()> {
+    let mut lines = signature.lines();
+    lines.next()?.strip_prefix("untrusted comment: ")?;
+    let packet = STANDARD.decode(lines.next()?).ok()?;
+    let comment = lines.next()?.strip_prefix("trusted comment: ")?;
+    if lines.next().is_some() || packet.get(..2)? != b"SL" || packet.get(2..10)? != id {
+        return None;
+    }
+    let signature = SlhSignature::<Sha2_128s>::try_from(packet.get(10..)?).ok()?;
+    // Minisign 2 signs the file digest and comment together under this FIPS 205 context.
+    let message = [digest, comment.as_bytes()].concat();
+    key.try_verify_with_context(&message, b"minisign", &signature)
+        .ok()
+}
+
+fn decode_key(value: &str) -> Result<ReleaseKey, AppError> {
+    ReleaseKey::decode(value).ok_or_else(|| {
         fail(
             ErrorCode::Unavailable,
             "The compiled release verification key is invalid",
@@ -648,19 +707,39 @@ pub(super) fn verify_package_signature(
             "Offline package signature encoding is invalid",
         )
     })?;
-    let key = decode_key(key)?;
-    let signature = Signature::decode(signature_text).map_err(|_| {
+    let verified = match decode_key(key)? {
+        ReleaseKey::Ed25519(key) => {
+            let signature = Signature::decode(signature_text).map_err(|_| {
+                fail(
+                    ErrorCode::PermissionDenied,
+                    "Offline package signature is invalid",
+                )
+            })?;
+            let mut verifier = key.verify_stream(&signature).map_err(|_| {
+                fail(
+                    ErrorCode::PermissionDenied,
+                    "Offline package must use a valid prehashed Minisign signature",
+                )
+            })?;
+            read_offline_package(path, |bytes| verifier.update(bytes))?;
+            verifier.finalize().ok()
+        }
+        ReleaseKey::SlhDsa { key, id } => {
+            let mut hash = Sha256::new();
+            read_offline_package(path, |bytes| hash.update(bytes))?;
+            verify_slh(&key, &id, &hash.finalize(), signature_text)
+        }
+    };
+    verified.ok_or_else(|| {
         fail(
             ErrorCode::PermissionDenied,
-            "Offline package signature is invalid",
+            "Offline installer signature verification failed",
         )
-    })?;
-    let mut verifier = key.verify_stream(&signature).map_err(|_| {
-        fail(
-            ErrorCode::PermissionDenied,
-            "Offline package must use a valid prehashed Minisign signature",
-        )
-    })?;
+    })
+}
+
+#[cfg(any(windows, target_os = "macos", test))]
+fn read_offline_package(path: &Path, mut visit: impl FnMut(&[u8])) -> Result<(), AppError> {
     let mut file = open_read(path)?;
     let mut buffer = [0; 64 * 1024];
     let mut total = 0_u64;
@@ -681,17 +760,12 @@ pub(super) fn verify_package_signature(
                 "Offline installer is too large",
             ));
         }
-        verifier.update(&buffer[..count]);
+        visit(&buffer[..count]);
     }
     if total == 0 {
         return Err(fail(ErrorCode::InvalidInput, "Offline installer is empty"));
     }
-    verifier.finalize().map_err(|_| {
-        fail(
-            ErrorCode::PermissionDenied,
-            "Offline installer signature verification failed",
-        )
-    })
+    Ok(())
 }
 
 pub(super) fn hash_file(path: &Path) -> Result<(u64, String), AppError> {
@@ -1018,6 +1092,52 @@ mod tests {
     }
 
     #[test]
+    fn accepts_the_minisign_0_11_release_signature_format() {
+        let key = "RWTQWLHVH0PZeY/+UrLkfQpYqL8DL9REqFHvlewPaHTE1iUd39P/GHkS";
+        let signature = concat!(
+            "untrusted comment: signature from minisign secret key\n",
+            "RUTQWLHVH0PZeXZJTyOgAD+G+/sBk8MD2dE+kJy8tcVc154jJtSQ1HWLntSHbxvrV9TVI9ARTfHIji8SZp6HntrmH/7AGSOWCA4=\n",
+            "trusted comment: BitNet package interoperability fixture\n",
+            "NLxONQckngqMKwYFH6vDMnPHnejfeGKVjV8YdVW1sgKJg+AoYm7caz7uuvdu5BEp72kZ79FwC24kHSj3EI96Aw==\n",
+        );
+        let directory = super::super::tests::directory();
+        let payload = directory.0.join("payload");
+        let signature_path = directory.0.join("payload.minisig");
+        std::fs::write(&payload, b"BitNet Minisign 0.11 interoperability\n").unwrap();
+        std::fs::write(&signature_path, signature).unwrap();
+        verify_package_signature(&payload, &signature_path, key).unwrap();
+    }
+
+    #[test]
+    fn verifies_minisign_2_release_signatures_and_checks_the_trusted_comment() {
+        let key = include_str!("../tests/fixtures/minisign2-fixture.pub");
+        let signature = include_str!("../tests/fixtures/minisign2-fixture.minisig2");
+        let bytes = b"BitNet Minisign 2 interoperability fixture\n";
+        let pq = decode_key(key).unwrap();
+        assert_eq!(pq.extension(), "minisig2");
+        assert!(pq.verify(bytes, signature).is_some());
+        assert!(pq.verify(b"changed", signature).is_none());
+        let changed_comment =
+            signature.replace("BitNet release interoperability", "different release");
+        assert!(pq.verify(bytes, &changed_comment).is_none());
+        let (ed_key, ed_signature) = sign(bytes);
+        assert!(pq.verify(bytes, &ed_signature).is_none());
+        assert!(decode_key(&ed_key)
+            .unwrap()
+            .verify(bytes, signature)
+            .is_none());
+
+        let directory = super::super::tests::directory();
+        let payload = directory.0.join("Service.msi");
+        let signature_path = directory.0.join("Service.msi.minisig");
+        std::fs::write(&payload, bytes).unwrap();
+        std::fs::write(&signature_path, signature).unwrap();
+        verify_package_signature(&payload, &signature_path, key).unwrap();
+        std::fs::write(&payload, b"changed").unwrap();
+        assert!(verify_package_signature(&payload, &signature_path, key).is_err());
+    }
+
+    #[test]
     fn signature_identity_and_metadata_size_are_not_optional() {
         let bytes = manifest("0.2.0");
         let (key, signature) = sign(&bytes);
@@ -1090,6 +1210,34 @@ mod tests {
             b"test"
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn update_lengths_above_four_gibibytes_never_wrap_to_the_expected_size() {
+        // 4 GiB + 4 would equal the fixture's expected length after a u32 truncation.
+        let response =
+            b"HTTP/1.1 200 OK\r\nContent-Length: 4294967300\r\nConnection: close\r\n\r\ntest";
+        let (url, server) = fixture_server(response).await;
+        let error = fetch_small(&fixture_client(), url, 4).await.unwrap_err();
+        assert_eq!(error.code, ErrorCode::InvalidInput);
+        server.await.unwrap();
+
+        let directory = super::super::tests::directory();
+        let mut asset = serde_json::from_slice::<Manifest>(&manifest("1.2.3"))
+            .unwrap()
+            .assets
+            .remove(0);
+        let target = directory.0.join(&asset.filename);
+        let (url, server) = fixture_server(response).await;
+        let error = download_one(&fixture_client(), url, &asset, &target)
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::PermissionDenied);
+        assert!(!target.exists());
+        server.await.unwrap();
+
+        asset.bytes = u64::from(u32::MAX) + 5;
+        assert!(!valid_asset(&asset));
     }
 
     #[tokio::test]

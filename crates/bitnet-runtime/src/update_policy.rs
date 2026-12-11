@@ -6,6 +6,7 @@ use std::time::Duration;
 pub const STARTUP_DELAY_SECS: u64 = 30;
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const FAILURE_BACKOFF_SECS: u64 = 60 * 60;
+pub(crate) const RELEASE_DOWNLOADS: &str = "https://github.com/KJH-x/bitnet/releases";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {
@@ -38,6 +39,9 @@ pub fn desktop_update_path() -> DesktopUpdatePath {
     #[cfg(target_os = "linux")]
     {
         use std::path::Path;
+        if !crate::linux_package::PROFILE.signed_updates() {
+            return ReleaseDownloads;
+        }
         if std::env::var_os("APPIMAGE").is_some() {
             return DesktopUpdatePath::AppImage;
         }
@@ -95,16 +99,16 @@ pub fn automatic_personal_update_available(scope: Scope, service: bool) -> bool 
 }
 
 pub async fn open_release_downloads() -> Result<(), AppError> {
-    const DOWNLOADS: &str = "https://github.com/KJH-x/bitnet/releases";
     let fail = || {
         AppError::new(
             ErrorCode::Unavailable,
             "Could not open BitNet release downloads",
         )
     };
-    let opened = tokio::task::spawn_blocking(|| crate::diagnostics::launch_browser(DOWNLOADS))
-        .await
-        .map_err(|_| fail())?;
+    let opened =
+        tokio::task::spawn_blocking(|| crate::diagnostics::launch_browser(RELEASE_DOWNLOADS))
+            .await
+            .map_err(|_| fail())?;
     if opened {
         Ok(())
     } else {
@@ -179,8 +183,14 @@ pub async fn check(scope: Scope, auto_update: bool) -> Result<UpdateOutcome, App
     let Some(manifest) = config.check_available().await? else {
         return Ok(UpdateOutcome::NoUpdate);
     };
+    #[cfg(target_os = "linux")]
+    if !crate::linux_package::PROFILE.signed_updates() {
+        return Ok(UpdateOutcome::PublicRelease {
+            version: manifest.version,
+        });
+    }
     // Make sure a complete set of installers exists before notifying or acting.
-    let _ = manifest.assets_for_install(scope)?;
+    let _ = manifest.assets_for_install(crate::maintenance::installer_scope(scope).await?)?;
     #[cfg(windows)]
     let service_registered = bitnet_platform::service::status().installed;
     #[cfg(not(windows))]

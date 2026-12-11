@@ -1,140 +1,152 @@
 name: Publish signed BitNet release
 on:
   push:
-    tags: ['v*']
+    tags: ['v*', '0.2.8']
   workflow_dispatch:
 
 permissions:
   contents: read
 
+concurrency:
+  group: bitnet-release-${{ github.ref_name }}
+  cancel-in-progress: false
+
 jobs:
   validate:
     runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.identity.outputs.version }}
+      revision: ${{ steps.identity.outputs.revision }}
+      prerelease: ${{ steps.identity.outputs.prerelease }}
     steps:
-      - uses: actions/checkout@v4
-      - run: |
-          python3 - <<'PY'
-          import os
-          import re
-          import tomllib
-          with open("Cargo.toml", "rb") as file:
-              version = tomllib.load(file)["workspace"]["package"]["version"]
-          if os.environ["GITHUB_REF"] != f"refs/tags/v{version}" or not re.fullmatch(r"\d+\.\d+\.\d+", version):
-              raise SystemExit("Select the exact v<workspace version> tag")
-          PY
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: identity
+        run: |
+          version=$(python3 scripts/package-version.py --for-package)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          prerelease=false
+          if [[ "$version" == 0.2.8 ]]; then
+            tag="$version"
+            prerelease=true
+          fi
+          test "$GITHUB_REF" = "refs/tags/$tag"
+          git merge-base --is-ancestor HEAD refs/remotes/origin/main
+          printf 'version=%s\nrevision=%s\nprerelease=%s\n' \
+            "$version" "$(git rev-parse HEAD)" "$prerelease" >> "$GITHUB_OUTPUT"
   build:
     needs: validate
-    uses: ./.github/workflows/build.yml
+    uses: ./.github/workflows/build-payloads.yml
     with:
-      production: true
-    secrets: inherit
-  publish:
+      mode: production
+  sign-service:
     needs: [validate, build]
+    uses: ./.github/workflows/sign-assets.yml
+    with:
+      stage: service
+      version: ${{ needs.validate.outputs.version }}
+      revision: ${{ needs.validate.outputs.revision }}
+  assemble-clients:
+    needs: [validate, sign-service]
+    uses: ./.github/workflows/assemble-native.yml
+    with:
+      stage: clients
+      version: ${{ needs.validate.outputs.version }}
+      revision: ${{ needs.validate.outputs.revision }}
+  sign-clients:
+    needs: [validate, assemble-clients]
+    uses: ./.github/workflows/sign-assets.yml
+    with:
+      stage: clients
+      version: ${{ needs.validate.outputs.version }}
+      revision: ${{ needs.validate.outputs.revision }}
+  assemble-final:
+    needs: [validate, sign-clients]
+    uses: ./.github/workflows/assemble-native.yml
+    with:
+      stage: final
+      version: ${{ needs.validate.outputs.version }}
+      revision: ${{ needs.validate.outputs.revision }}
+  sign-final:
+    needs: [validate, assemble-final]
+    uses: ./.github/workflows/sign-assets.yml
+    with:
+      stage: final
+      version: ${{ needs.validate.outputs.version }}
+      revision: ${{ needs.validate.outputs.revision }}
+  attest:
+    needs: [validate, sign-final]
     runs-on: ubuntu-24.04
-    environment: release
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-final
+          path: release
+          digest-mismatch: error
+      - run: python3 scripts/bootstrap-minisign2.py
+      - env:
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+        run: python3 scripts/release_artifacts.py verify --directory release --version "$VERSION" --revision "$REVISION"
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: release/*
+  publish:
+    needs: [validate, attest]
+    runs-on: ubuntu-24.04
+    environment: release-publish
     permissions:
       contents: write
-    concurrency:
-      group: bitnet-release-${{ github.ref_name }}
-      cancel-in-progress: false
-    env:
-      GH_TOKEN: ${{ github.token }}
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          pattern: '*-production'
-          path: packages
-      - run: sudo apt-get update && sudo apt-get install -y minisign
-      - name: Collect signed files
-        env:
+          ref: ${{ needs.validate.outputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-final
+          path: release
+          digest-mismatch: error
+      - run: python3 scripts/bootstrap-minisign2.py
+      - env:
           BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REVISION: ${{ needs.validate.outputs.revision }}
+        run: python3 scripts/release_artifacts.py verify --directory release --version "$VERSION" --revision "$REVISION"
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          REVISION: ${{ needs.validate.outputs.revision }}
         run: |
-          python3 - <<'PY'
-          import hashlib
-          import json
-          import os
-          import re
-          import shutil
-          from pathlib import Path
-          kinds = (".rpm", ".deb", ".AppImage", ".tar.gz", ".dmg", ".pkg", ".msi", ".exe", ".zip")
-          target = Path("release")
-          target.mkdir()
-          version = os.environ["GITHUB_REF_NAME"].removeprefix("v")
-          packages = Path("packages")
-          expected = {"windows-x64", "windows-x86", "windows-arm64",
-                      "linux-amd64", "linux-arm64", "macos-x86_64", "macos-arm64"}
-          def files_for(target):
-              system, arch = target.split("-", 1)
-              stem = f"BitNet-{version}-{target}"
-              if system == "windows":
-                  return {f"{stem}-Client.msi", f"{stem}-ClientMachine.msi", f"{stem}-Service.msi", f"{stem}.zip",
-                          f"BitNetSetup-{version}-{target}.exe",
-                          f"BitNetPortable-{version}-{target}.exe"}
-              if system == "linux":
-                  rpm_arch = {"amd64": "x86_64", "arm64": "aarch64"}[arch]
-                  return {f"bitnet-core_{version}_{arch}.deb", f"bitnet-gui_{version}_{arch}.deb",
-                          f"bitnet-user-{version}-{target}.tar.gz", f"{stem}.AppImage",
-                          f"bitnet-{version}-1.{rpm_arch}.rpm"}
-              return {f"{stem}-Client.pkg", f"{stem}-Service.pkg", f"{stem}.pkg",
-                      f"{stem}.dmg", f"{stem}.app.tar.gz"}
-
-          if {path.name for path in packages.iterdir()} != {name + "-production" for name in expected}:
-              raise SystemExit("Incomplete production build matrix")
-          fingerprints = set()
-          for directory in sorted(packages.iterdir()):
-              if not directory.is_dir() or not re.fullmatch(r"(windows|linux|macos)-[a-z0-9_]+-production", directory.name):
-                  raise SystemExit("Unexpected build artifact")
-              platform = directory.name.removesuffix("-production")
-              expected_files = files_for(platform)
-              actual_files = {path.name for path in directory.iterdir()
-                              if path.is_file() and path.name.endswith(kinds)}
-              if actual_files != expected_files:
-                  raise SystemExit(f"{platform}: missing {expected_files - actual_files}, unexpected {actual_files - expected_files}")
-              info_file = directory / "build-info.json"
-              source_file = directory / "build-source.json"
-              info = json.loads(info_file.read_text(encoding="utf-8-sig"))
-              source = json.loads(source_file.read_text(encoding="utf-8-sig"))
-              fingerprint = info.get("source_sha256", "")
-              if (info.get("version") != version or info.get("arch") != platform.split("-", 1)[1]
-                      or not re.fullmatch(r"[0-9a-f]{64}", fingerprint)
-                      or source.get("source_sha256") != fingerprint):
-                  raise SystemExit(f"{platform}: invalid build metadata")
-              fingerprints.add(fingerprint)
-              for file in (info_file, source_file):
-                  shutil.copyfile(file, target / f"BitNet-{version}-{platform}-{file.name}")
-              for package in sorted(directory.iterdir()):
-                  if not package.is_file() or not package.name.endswith(kinds):
-                      continue
-                  signed = package.with_name(package.name + ".minisig")
-                  if not signed.is_file():
-                      raise SystemExit(f"Signature missing for {package}")
-                  name = package.name
-                  for source, filename in ((package, name), (signed, name + ".minisig")):
-                      dest = target / filename
-                      if dest.exists():
-                          raise SystemExit(f"Artifact name collision: {filename}")
-                      shutil.copyfile(source, dest)
-          if len(fingerprints) != 1:
-              raise SystemExit("Production packages disagree on the application source")
-          lines = [line.strip() for line in os.environ["BITNET_SIGNING_PUBLIC"].splitlines()
-                   if line.strip() and not line.startswith("untrusted comment:")]
-          if len(lines) != 1 or not re.fullmatch(r"[A-Za-z0-9+/=]{56}", lines[0]):
-              raise SystemExit("Missing release public key")
-          if not any(target.iterdir()):
-              raise SystemExit("No signed artifacts to publish")
-          (target / "bitnet-public.minisign.pub").write_text(
-              "untrusted comment: BitNet release public key\n" + lines[0] + "\n", encoding="ascii"
-          )
-          with (target / "SHA256SUMS").open("w", encoding="ascii") as sums:
-              for file in sorted(target.iterdir()):
-                  if file.name != "SHA256SUMS":
-                      with file.open("rb") as data:
-                          sums.write(f"{hashlib.file_digest(data, 'sha256').hexdigest()}  {file.name}\n")
-          PY
-      - name: Verify signatures
-        run: |
-          for signature in release/*.minisig; do
-            minisign -Vm "${signature%.minisig}" -x "$signature" -p release/bitnet-public.minisign.pub
-          done
-      - name: Publish
-        run: gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes release/*
+          flags=()
+          case "$PRERELEASE" in
+            true) flags=(--prerelease --latest=false) ;;
+            false) ;;
+            *) exit 1 ;;
+          esac
+          notes=$(printf 'Verify SHA256SUMS with SHA256SUMS.minisig2 and the [BitNet release public key](%s/%s/blob/%s/docs/bitnet-release.minisign2.pub) using Minisign 2.0.0.\n' \
+            "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$REVISION")
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft --verify-tag --generate-notes --notes "$notes" "${flags[@]}" release/*
+          state=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --json isDraft,isPrerelease --jq '"\(.isDraft)/\(.isPrerelease)"')
+          test "$state" = "true/$PRERELEASE"
+          release_id=$(gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --json databaseId --jq .databaseId)
+          gh api --paginate "repos/$GITHUB_REPOSITORY/releases/$release_id/assets" \
+            --jq '.[] | [.name, .digest, .state] | @tsv' > published-assets.tsv
+          python3 scripts/release_artifacts.py verify --directory release --inventory published-assets.tsv \
+            --version "$VERSION" --revision "$REVISION"
+          gh release edit "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --draft=false

@@ -139,9 +139,33 @@ impl Cache {
             )
         })?;
         let release = config.verify_cached_release(&raw, signature)?;
+        #[cfg(not(target_os = "linux"))]
+        let scope = self.scope;
+        #[cfg(target_os = "linux")]
+        let scope = if let Some(gui) = release
+            .manifest
+            .assets_for_install(Scope::User)
+            .ok()
+            .and_then(|assets| assets.into_iter().find(|asset| asset.kind == "gui-deb"))
+        {
+            // Existing v1 generations may contain core alone, even if the
+            // signed manifest also listed the GUI archive.
+            if directory.join(&gui.filename).try_exists().map_err(|_| {
+                error(
+                    ErrorCode::Unavailable,
+                    "Could not inspect cached GUI installer",
+                )
+            })? {
+                Scope::User
+            } else {
+                Scope::System
+            }
+        } else {
+            Scope::System
+        };
         let packages = release
             .manifest
-            .assets_for_install(self.scope)?
+            .assets_for_install(scope)?
             .into_iter()
             .map(|asset| {
                 let package = directory.join(&asset.filename);
@@ -217,7 +241,15 @@ impl Cache {
                 "Normal update cache requires a newer release",
             ));
         }
-        let assets = verified.manifest.assets_for_install(self.scope)?;
+        #[cfg(not(target_os = "linux"))]
+        let scope = self.scope;
+        #[cfg(target_os = "linux")]
+        let scope = if packages.len() == 2 {
+            Scope::User
+        } else {
+            Scope::System
+        };
+        let assets = verified.manifest.assets_for_install(scope)?;
         if assets.len() != packages.len() {
             return Err(error(
                 ErrorCode::InvalidInput,
@@ -580,6 +612,28 @@ mod tests {
             target,
             scope,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn v1_system_cache_retains_a_core_only_generation_before_a_paired_update() {
+        let directory = super::super::super::tests::directory();
+        let cache = cache_for(&directory.0, Scope::System);
+        let (config, old, old_packages) = fixture(&directory.0, "1.2.3");
+        let (_, new, new_packages) = fixture(&directory.0, "1.2.4");
+        cache
+            .record_update(&config, &old, &old_packages[..1], "1.2.2")
+            .unwrap();
+        cache
+            .record_update(&config, &new, &new_packages, "1.2.3")
+            .unwrap();
+        let previous = cache.previous(&config, "1.2.4").unwrap();
+        assert_eq!(previous.packages.len(), 1);
+        let index = cache.read_index("1.2.4").unwrap();
+        let active = cache
+            .load_generation(&config, &index.active.unwrap())
+            .unwrap();
+        assert_eq!(active.packages.len(), 2);
     }
 
     #[test]

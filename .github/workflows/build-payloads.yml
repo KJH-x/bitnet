@@ -1,0 +1,309 @@
+name: Build BitNet payloads
+on:
+  workflow_call:
+    inputs:
+      mode:
+        type: string
+        required: true
+      platform:
+        type: string
+        default: all
+      architecture:
+        type: string
+        default: all
+      profile:
+        type: string
+        default: all
+      canary:
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BITNET_RUST_VERSION: '1.98.1'
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: matrix
+        env:
+          MODE: ${{ inputs.mode }}
+          PLATFORM: ${{ inputs.platform }}
+          ARCHITECTURE: ${{ inputs.architecture }}
+          PROFILE: ${{ inputs.profile }}
+          CANARY: ${{ inputs.canary }}
+        run: |
+          flag=()
+          if [ "$CANARY" = true ]; then flag=(--canary); fi
+          matrix=$(python3 scripts/release_targets.py "$MODE" --platform "$PLATFORM" \
+            --arch "$ARCHITECTURE" --profile "$PROFILE" "${flag[@]}")
+          printf 'include=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+      - name: Check packaging and release contracts
+        run: |
+          python3 scripts/test-linux-package-profile.py
+          python3 scripts/test-generate-notices.py
+          python3 scripts/test-fingerprint-source.py
+          python3 scripts/test-release-artifacts.py
+          python3 scripts/test-native-package-payload.py
+      - name: Verify Debian package ownership migration
+        run: |
+          image=$(python3 scripts/package_profile.py full image amd64)
+          docker run --rm --network none \
+            --mount "type=bind,source=$PWD/scripts/test-linux-deb-transition.sh,target=/test.sh,readonly" \
+            --mount "type=bind,source=$PWD/installers/linux,target=/installer,readonly" \
+            "$image" sh /test.sh
+
+  payload:
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    name: ${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      BUILD_MODE: ${{ inputs.mode }}
+      TARGET_ID: ${{ matrix.id }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      PACKAGE_PROFILE: ${{ matrix.profile }}
+      ARCH: ${{ matrix.arch }}
+      GLIBC_MIN: ${{ matrix.abi }}
+      BITNET_UPDATE_FEED: ${{ inputs.mode == 'production' && matrix.profile == 'full' && vars.BITNET_UPDATE_FEED || '' }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.BITNET_RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+          components: rustfmt, clippy
+      - name: Select Linux build image
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          image=$(python3 scripts/package_profile.py "$PACKAGE_PROFILE" image "$ARCH" "$GLIBC_MIN")
+          printf 'BITNET_LINUX_IMAGE=%s\n' "$image" >> "$GITHUB_ENV"
+      - name: Restore Cargo download cache
+        id: cargo-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-downloads-v2-${{ matrix.runner }}-${{ matrix.rust_target }}-${{ matrix.profile }}-${{ matrix.abi }}-${{ env.BITNET_RUST_VERSION }}-${{ hashFiles('Cargo.lock', 'scripts/package_profile.py', 'scripts/build-linux.sh', 'scripts/build-linux-container.sh') }}
+      - name: Set workspace version
+        shell: bash
+        run: |
+          VERSION=$(python scripts/package-version.py)
+          printf 'BITNET_VERSION=%s\n' "$VERSION" >> "$GITHUB_ENV"
+          printf 'BITNET_REVISION=%s\n' "$(git rev-parse HEAD)" >> "$GITHUB_ENV"
+      - name: Prepare public release key
+        if: inputs.mode == 'production'
+        env:
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+        run: python scripts/release_artifacts.py public --directory .local/ci-public
+      - name: Prepare isolated development key
+        if: inputs.mode == 'development' && matrix.platform != 'windows'
+        env:
+          PLATFORM: ${{ matrix.platform }}
+        shell: bash
+        run: |
+          case "$PLATFORM" in
+            linux) sudo apt-get update && sudo apt-get install -y minisign ;;
+            macos) brew install minisign ;;
+          esac
+          sh scripts/prepare-signing.sh --development
+          cat .local/release-keys/public.env >> "$GITHUB_ENV"
+      - name: Check and build Linux
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          BUILD_CHECKS=1 bash scripts/build-linux.sh "$PACKAGE_PROFILE" "$ARCH" "$RUST_TARGET" \
+            "$BITNET_LINUX_IMAGE" "$PWD/.local/ci-linux-bin"
+      - name: Run Linux payload tests in the pinned ABI environment
+        if: matrix.platform == 'linux'
+        shell: bash
+        run: |
+          bash scripts/test-linux-runtime.sh "$PACKAGE_PROFILE" "$ARCH" "$BITNET_LINUX_IMAGE" "$PWD/.local/ci-linux-bin"
+      - name: Package Linux with development or detached signing
+        if: matrix.platform == 'linux' && inputs.mode != 'check'
+        env:
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+        shell: bash
+        run: |
+          packages=()
+          if [ "$PACKAGE_PROFILE" = full ]; then
+            packages+=(rpm cpio squashfs-tools)
+            export EXTRA_FORMATS=1
+            runtime=$(sh scripts/bootstrap-appimage.sh)
+            APPIMAGE_RUNTIME=${runtime#APPIMAGE_RUNTIME=}
+            export APPIMAGE_RUNTIME
+          fi
+          if [ "${#packages[@]}" -ne 0 ]; then
+            sudo apt-get update
+            sudo apt-get install -y "${packages[@]}"
+          fi
+          if [ "$BUILD_MODE" = development ]; then
+            export DEVELOPMENT=1
+          else
+            export PACKAGE_SIGNING=deferred
+          fi
+          host=$(rustc -vV | sed -n 's/^host: //p')
+          targets=(--target "$RUST_TARGET")
+          if [ "$host" != "$RUST_TARGET" ]; then targets+=(--target "$host"); fi
+          cargo fetch --locked "${targets[@]}"
+          bin="$PWD/.local/ci-linux-bin"
+          PACKAGE_NOTICES_DIR="$PWD/.local/ci-linux-licenses" BIN_DIR="$bin" sh scripts/package-linux.sh
+          if [ "$BUILD_MODE" = production ]; then
+            python3 scripts/release_artifacts.py stamp --directory "dist/BitNet-$BITNET_VERSION-$TARGET_ID" \
+              --target "$TARGET_ID" --version "$BITNET_VERSION" --revision "$BITNET_REVISION" --image "$BITNET_LINUX_IMAGE" \
+              --notices .local/ci-linux-licenses/THIRD-PARTY-NOTICES.json
+          fi
+      - name: Check Windows
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets --target $env:RUST_TARGET -- -D warnings
+      - name: Test Windows x64 and WoW64
+        if: matrix.windows_runtime
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --target $env:RUST_TARGET
+          cargo test --locked -p iced_renderer --lib --target $env:RUST_TARGET
+          cargo build --locked -p bitnet-runtime -p bitnet-cli --bins --target $env:RUST_TARGET
+          python tests/e2e.py --bin-dir "target/$env:RUST_TARGET/debug"
+      - name: Check and build macOS
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cargo fmt --all -- --check
+          cargo clippy --locked --workspace --all-targets -- -D warnings
+          cargo test --locked --workspace
+          cargo test --locked -p iced_renderer --lib
+          python3 scripts/fingerprint-source.py --write .local/build-source-before.json
+          cargo build --locked --release --workspace --bins
+          python3 tests/e2e.py --bin-dir target/release
+          python3 scripts/fingerprint-source.py --check .local/build-source-before.json \
+            --write target/release/bitnet-build-source.json
+      - name: Build Windows release payload
+        if: matrix.platform == 'windows' && inputs.mode == 'production'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          python scripts/fingerprint-source.py --write .local/build-source-before.json
+          cargo build --locked --release --target $env:RUST_TARGET -p bitnet-runtime -p bitnet-cli -p bitnet-gui -p bitnet-desktop -p bitnet-tui -p bitnet-web --bins
+          $binaries = "target/$env:RUST_TARGET/release"
+          python scripts/fingerprint-source.py --check .local/build-source-before.json --write "$binaries/bitnet-build-source.json"
+          python scripts/native-package-payload.py stage --platform windows --arch $env:ARCH --source $binaries --output .local/native-payload
+      - name: Record macOS release payload
+        if: matrix.platform == 'macos' && inputs.mode == 'production'
+        shell: bash
+        run: |
+          python3 scripts/native-package-payload.py stage --platform macos --arch "$ARCH" \
+            --source target/release --output .local/native-payload
+      - name: Build Windows embedded service
+        if: matrix.platform == 'windows' && inputs.mode == 'production'
+        shell: pwsh
+        env:
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/bootstrap-tools.ps1
+          ./scripts/build-wix-source.ps1 -PlatformToolset v143
+          cargo fetch --locked --target $env:RUST_TARGET --target x86_64-pc-windows-msvc
+          ./scripts/package-windows.ps1 -Arch $env:ARCH -Phase Service -OutputDirectory .local/service -SkipBuild -PayloadDir .local/native-payload
+          python scripts/release_artifacts.py stamp --stage service --directory .local/service --target $env:TARGET_ID --version $env:BITNET_VERSION --revision $env:BITNET_REVISION
+      - name: Build macOS embedded service
+        if: matrix.platform == 'macos' && inputs.mode == 'production'
+        env:
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+        shell: bash
+        run: |
+          cargo fetch --locked --target "$RUST_TARGET"
+          PACKAGE_PHASE=service OUTPUT_DIR="$PWD/.local/service" BIN_DIR="$PWD/.local/native-payload" sh scripts/package-macos.sh
+          python3 scripts/release_artifacts.py stamp --stage service --directory .local/service \
+            --target "$TARGET_ID" --version "$BITNET_VERSION" --revision "$BITNET_REVISION"
+      - name: Build Windows development packages
+        if: matrix.platform == 'windows' && inputs.mode == 'development'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/bootstrap-tools.ps1
+          ./scripts/build-wix-source.ps1 -PlatformToolset v143
+          ./scripts/package-windows.ps1 -Arch $env:ARCH -Development
+      - name: Build macOS development packages
+        if: matrix.platform == 'macos' && inputs.mode == 'development'
+        shell: bash
+        run: |
+          cargo fetch --locked --target "$RUST_TARGET"
+          DEVELOPMENT=1 sh scripts/package-macos.sh
+      - name: Verify development asset set
+        if: inputs.mode == 'development'
+        shell: bash
+        run: |
+          python scripts/release_artifacts.py verify-development \
+            --directory "dist/BitNet-$BITNET_VERSION-$TARGET_ID" \
+            --version "$BITNET_VERSION" --target "$TARGET_ID"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.mode == 'development'
+        with:
+          name: ${{ matrix.id }}-development
+          path: dist/BitNet-${{ env.BITNET_VERSION }}-${{ matrix.id }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.mode == 'production' && matrix.platform == 'linux'
+        with:
+          name: final-${{ matrix.id }}
+          path: dist/BitNet-${{ env.BITNET_VERSION }}-${{ matrix.id }}/
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.mode == 'production' && matrix.platform != 'linux'
+        with:
+          name: raw-${{ matrix.id }}
+          path: .local/native-payload/
+          include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.mode == 'production' && matrix.platform != 'linux'
+        with:
+          name: service-${{ matrix.id }}
+          path: .local/service/
+          include-hidden-files: true
+          if-no-files-found: error
+      - uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        if: inputs.mode == 'check' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  windows-arm64-runtime:
+    if: inputs.mode != 'development' && (inputs.platform == 'all' || inputs.platform == 'windows') && (inputs.architecture == 'all' || inputs.architecture == 'arm64') && (inputs.profile == 'all' || inputs.profile == 'full')
+    runs-on: windows-11-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.BITNET_RUST_VERSION }}
+          targets: aarch64-pc-windows-msvc
+      - run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          cargo test --locked --workspace --target aarch64-pc-windows-msvc
+          cargo test --locked -p iced_renderer --lib --target aarch64-pc-windows-msvc
+          cargo build --locked -p bitnet-runtime -p bitnet-cli --bins --target aarch64-pc-windows-msvc
+          python tests/e2e.py --bin-dir target/aarch64-pc-windows-msvc/debug

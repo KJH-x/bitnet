@@ -1,6 +1,6 @@
 # Linux 系统凭据与服务就绪
 
-Full DEB 以 systemd 249 为最低版本。用于隔离验证的 `bitnet-core_<版本>~legacy1_amd64.deb` 以 systemd 237、glibc 2.27 为最低版本，静态链接 OpenSSL。两种 DEB 共用同一 unit。个人 Lite 归档使用桌面 Secret Service。
+Full DEB 以 systemd 249 为最低版本。Legacy 候选包 `bitnet-core_<版本>-legacy1_<架构>.deb` 以 systemd 237、glibc 2.27 为最低版本，静态链接 OpenSSL。它使用 Debian 版本 `<版本>~legacy1`，可选 amd64、arm64、i386。两种 DEB 共用同一 unit。个人 Lite 归档使用桌面 Secret Service。
 
 ## 交付路径
 
@@ -28,7 +28,7 @@ unit 使用 `ExecStartPre=!/usr/libexec/bitnet/bitnet-credential-helper`。`!` �
 
 Linux 系统服务依次读取主密钥、解密并验证已有账号库、启动控制 IPC，然后向 systemd 发送 `READY=1`。首次安装的空库可就绪。密钥错误、账号库损坏或 IPC 无法监听会结束进程。unit 设有失败重启上限。
 
-维护工具检查实际加载的 unit 路径和包内可信模板，兼容合并和未合并的 `/usr` 布局。DEB 升级仅重启正在运行的服务，沿用原有开机启动和手动停服状态。
+DEB 配置先核验引擎、凭据助手、unit 和模板的文件类型、属主、权限及链接数，再比对 unit 与模板内容。通过预检后，清理中断配置留下的私有密钥暂存文件，沿用或生成主密钥，最后通知 systemd。安装与维护兼容合并和未合并的 `/usr` 布局。DEB 升级仅重启正在运行的服务，沿用原有开机启动和手动停服状态。
 
 [凭据实现](../../crates/bitnet-platform/src/linux_credentials.rs) · [服务定义](../../installers/linux/bitnet.service) · [DEB 配置](../../installers/linux/postinst)
 
@@ -38,4 +38,4 @@ Linux 系统服务依次读取主密钥、解密并验证已有账号库、启�
 
 Ubuntu 22.04（249）验证了原生凭据交付、停启后的账号解密和同组故障用例。以 drop-in 改用其他原生密钥文件、移除默认源后，服务仍可用原生路径启动。
 
-开发 DEB 的首装与回退、重启和 Ubuntu 20.04→22.04 系统升级记录纳入发行验收。[实现与验收状态](STATUS.md)
+Linux 单测覆盖暂存密钥的原子替换与替换失败后的清理。隔离的 DEB 脚本测试覆盖拒绝缺失组件或不一致的 unit、清理中断遗留的密钥文件，以及沿用原密钥。实际发行包的首装、回退与系统重启在独立虚拟机验收。[实现与验收状态](STATUS.md)

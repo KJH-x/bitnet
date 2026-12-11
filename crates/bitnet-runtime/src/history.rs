@@ -35,10 +35,20 @@ impl History {
         account: Option<&str>,
         duration_ms: Option<u64>,
     ) -> Result<(), AppError> {
+        self.record_at(now_secs(), kind, message, account, duration_ms)
+    }
+    fn record_at(
+        &self,
+        at: u64,
+        kind: &str,
+        message: &str,
+        account: Option<&str>,
+        duration_ms: Option<u64>,
+    ) -> Result<(), AppError> {
         self.db
             .execute(
                 "INSERT INTO events(at,kind,message,account,duration_ms) VALUES(?1,?2,?3,?4,?5)",
-                params![now_secs(), kind, message, account, duration_ms],
+                params![at, kind, message, account, duration_ms],
             )
             .map_err(db_error)?;
         Ok(())
@@ -92,6 +102,48 @@ fn db_error(_: rusqlite::Error) -> AppError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sqlite_preserves_timestamps_after_2038() {
+        let history = History::open(Path::new(":memory:")).unwrap();
+        let future = (i32::MAX as u64) + 3600;
+        history
+            .record_at(future, "login_success", "fixture", None, Some(future))
+            .unwrap();
+        let event = &history.recent(1).unwrap()[0];
+        assert_eq!(event.at, future);
+        assert_eq!(event.duration_ms, Some(future));
+        assert_eq!(history.statistics().unwrap().last_success_at, Some(future));
+    }
+
+    #[cfg(all(target_os = "linux", target_pointer_width = "32"))]
+    #[test]
+    fn sparse_file_io_preserves_offsets_beyond_four_gibibytes() {
+        use std::{
+            fs::File,
+            io::{Read, Seek, SeekFrom, Write},
+            os::fd::FromRawFd,
+        };
+        // Anonymous sparse backing avoids allocating four GiB or modifying the host FS.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_memfd_create,
+                c"bitnet-32bit-offset".as_ptr(),
+                libc::MFD_CLOEXEC,
+            )
+        };
+        assert!(fd >= 0, "could not create a sparse file fixture");
+        let mut file = unsafe { File::from_raw_fd(fd as libc::c_int) };
+        let location = u64::from(u32::MAX) + 4096;
+        assert_eq!(file.seek(SeekFrom::Start(location)).unwrap(), location);
+        file.write_all(b"v").unwrap();
+        assert_eq!(file.metadata().unwrap().len(), location + 1);
+        file.seek(SeekFrom::Start(location)).unwrap();
+        let mut value = [0];
+        file.read_exact(&mut value).unwrap();
+        assert_eq!(&value, b"v");
+    }
+
     #[test]
     fn counts_only_recorded_outcomes() {
         let history = History::open(Path::new(":memory:")).unwrap();

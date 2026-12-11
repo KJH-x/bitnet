@@ -11,7 +11,7 @@ import struct
 import subprocess
 
 from package_profile import (
-    FULL_APPLICATIONS, OPENSSL_LIBRARIES, PROFILES, SERVICE_HELPER,
+    ELF_INTERPRETERS, FULL_APPLICATIONS, OPENSSL_LIBRARIES, PROFILES, SERVICE_HELPER,
     glibc_baseline, programs, static_tls,
 )
 
@@ -36,14 +36,21 @@ def display(value):
     return ".".join(map(str, value[:2] if value[2] == 0 else value))
 
 
-def elf(file, arch, baseline, require_static_tls=False):
+def elf(file, arch, baseline, require_static_tls=False, *, static_runtime=False):
     with file.open("rb") as binary:
         header = binary.read(20)
     if (len(header) != 20 or header[:4] != b"\x7fELF" or header[5] != 1
             or (header[4], int.from_bytes(header[18:20], "little")) != ELF_TARGETS[arch]
             or int.from_bytes(header[16:18], "little") not in (2, 3)):
         raise ValueError(f"not an ELF executable for {arch}")
+    headers = inspect("readelf", "--program-headers", "--wide", file)
+    interpreters = re.findall(r"\[Requesting program interpreter: ([^\]]+)\]", headers)
+    expected = [] if static_runtime else [ELF_INTERPRETERS[arch]]
+    if interpreters != expected:
+        raise ValueError(f"unexpected ELF interpreter: {', '.join(interpreters) or 'none'}")
     symbols = inspect("readelf", "--version-info", "--wide", file)
+    if re.search(r"\bGLIBC_PRIVATE\b", symbols):
+        raise ValueError("requires GLIBC_PRIVATE")
     required = max(
         (version(match) for match in re.findall(r"\bGLIBC_(\d+\.\d+(?:\.\d+)?)\b", symbols)),
         default=None,
@@ -52,6 +59,8 @@ def elf(file, arch, baseline, require_static_tls=False):
         raise ValueError(f"requires glibc {display(required)} (packaging baseline {display(baseline)})")
     dynamic = inspect("readelf", "--dynamic", "--wide", file)
     libraries = re.findall(r"\(NEEDED\).*?\[([^\]]+)\]", dynamic)
+    if static_runtime and libraries:
+        raise ValueError("the AppImage runtime must have no shared-library dependencies")
     for name in libraries:
         if "/" in name:
             raise ValueError(f"unexpected dynamic dependency {name}")
@@ -59,9 +68,13 @@ def elf(file, arch, baseline, require_static_tls=False):
             require_static_tls or name not in {"libssl.so.3", "libcrypto.so.3"}
         ):
             raise ValueError(f"unexpected dynamic dependency {name}")
-    if require_static_tls and re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
+    if re.search(r"\((?:RPATH|RUNPATH)\)", dynamic):
         raise ValueError("unexpected dynamic library search path")
-    return {"minimum_glibc": display(required) if required else None, "libraries": libraries}
+    return {
+        "minimum_glibc": display(required) if required else None,
+        "interpreter": interpreters[0] if interpreters else None,
+        "libraries": libraries,
+    }
 
 
 def mach_minimum(file, arch):
@@ -126,16 +139,15 @@ def digest(file):
     return sha.hexdigest()
 
 
-def verify_payload(platform, arch, baseline, directory, profile, snapshot=None):
+def verify_payload(platform, arch, baseline, directory, profile, snapshot=None, *, portable=False):
     if platform == "linux":
         baseline = glibc_baseline(profile, arch, baseline)
-        selected = programs(profile)
-        if profile != "full":
-            forbidden = set((*FULL_APPLICATIONS, SERVICE_HELPER)) - set(selected)
-            for program in sorted(forbidden):
-                candidate = directory / program
-                if candidate.exists() or candidate.is_symlink():
-                    raise ValueError(f"{candidate}: unexpected program for the {profile} profile")
+        selected = tuple(FULL_APPLICATIONS) if portable else programs(profile)
+        forbidden = set((*FULL_APPLICATIONS, SERVICE_HELPER)) - set(selected)
+        for program in sorted(forbidden):
+            candidate = directory / program
+            if candidate.exists() or candidate.is_symlink():
+                raise ValueError(f"{candidate}: unexpected program for the {profile} profile")
     else:
         if profile != "full":
             raise ValueError(f"the {profile} profile is only supported on Linux")
@@ -145,6 +157,8 @@ def verify_payload(platform, arch, baseline, directory, profile, snapshot=None):
     for program in selected:
         file = directory / program
         try:
+            if file.is_symlink() or not file.is_file():
+                raise ValueError("expected a regular executable file")
             if snapshot:
                 file = Path(shutil.copyfile(file, snapshot / program))
             if platform == "linux":
@@ -165,15 +179,28 @@ def main():
     parser.add_argument("directory", type=Path)
     parser.add_argument("--profile", choices=PROFILES, default="full")
     parser.add_argument("--snapshot", type=Path, help="Inspect and record copies in this empty staging directory")
+    parser.add_argument("--portable", action="store_true", help="Check only the seven applications in a Full Linux archive")
+    parser.add_argument("--appimage-runtime", type=Path, help="Also check the outer static AppImage runtime")
     args = parser.parse_args()
     targets = ELF_TARGETS if args.platform == "linux" else MACH_TARGETS
     if args.arch not in targets:
         parser.error(f"unsupported {args.platform} architecture {args.arch}")
+    if (args.portable or args.appimage_runtime) and (args.platform != "linux" or args.profile != "full"):
+        parser.error("portable and AppImage checks require the Full Linux profile")
     try:
         if args.snapshot and (not args.snapshot.is_dir() or any(args.snapshot.iterdir())):
             raise ValueError("Snapshot must be an existing empty directory")
-        evidence = verify_payload(args.platform, args.arch, args.baseline, args.directory, args.profile, args.snapshot)
-    except (OSError, ValueError) as error:
+        evidence = verify_payload(
+            args.platform, args.arch, args.baseline, args.directory, args.profile,
+            args.snapshot, portable=args.portable,
+        )
+        if args.appimage_runtime:
+            runtime = args.appimage_runtime
+            evidence["appimage_runtime"] = {
+                **elf(runtime, args.arch, version(evidence["baseline"]), static_runtime=True),
+                "unsigned_payload_sha256": digest(runtime),
+            }
+    except (OSError, ValueError, subprocess.CalledProcessError) as error:
         parser.error(str(error))
     print(json.dumps(evidence, sort_keys=True))
 

@@ -1,0 +1,53 @@
+name: Sign BitNet assets
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: ubuntu-24.04
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: ${{ inputs.stage }}-*
+          path: .local/to-sign
+          merge-multiple: false
+          digest-mismatch: error
+      - run: python3 scripts/bootstrap-minisign2.py
+      - name: Sign only the validated assets
+        env:
+          STAGE: ${{ inputs.stage }}
+          VERSION: ${{ inputs.version }}
+          REVISION: ${{ inputs.revision }}
+          BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+          BITNET_RELEASE_SIGNING_KEY: ${{ secrets.BITNET_RELEASE_SIGNING_KEY }}
+        run: |
+          python3 scripts/release_artifacts.py sign --directory .local/to-sign --output .local/signed \
+            --version "$VERSION" --revision "$REVISION" --stage "$STAGE"
+          if [ "$STAGE" = final ]; then
+            python3 scripts/release_artifacts.py collect --directory .local/signed --output .local/distribute \
+              --version "$VERSION" --revision "$REVISION"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: signed-${{ inputs.stage }}
+          path: ${{ inputs.stage == 'final' && '.local/distribute/' || '.local/signed/' }}
+          include-hidden-files: true
+          if-no-files-found: error

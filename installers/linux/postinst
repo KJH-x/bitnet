@@ -1,6 +1,27 @@
 #!/bin/sh
 set -eu
+
+require_install_file() {
+    if [ -L "$1" ] || [ ! -f "$1" ] || [ "$(stat -c '%u:%g:%a:%h' "$1")" != "0:0:$2:1" ]; then
+        echo "BitNet installation file is missing or unsafe: $1" >&2
+        exit 1
+    fi
+}
+
 if [ "${1:-}" = configure ]; then
+    template=/usr/lib/bitnet/templates/bitnet.service
+    unit=/lib/systemd/system/bitnet.service
+    if [ ! -e "$unit" ] && [ ! -L "$unit" ]; then
+        unit=/usr/lib/systemd/system/bitnet.service
+    fi
+    require_install_file "$template" 644
+    require_install_file "$unit" 644
+    require_install_file /usr/libexec/bitnet/bitnet-credential-helper 755
+    require_install_file /usr/bin/bitengine 755
+    if ! cmp -s "$template" "$unit"; then
+        echo 'BitNet packaged unit differs from its installed template' >&2
+        exit 1
+    fi
     if [ ! -e /etc/bitnet ] && [ ! -L /etc/bitnet ]; then
         install -d -m 0700 -o root -g root /etc/bitnet
     fi
@@ -13,6 +34,9 @@ if [ "${1:-}" = configure ]; then
         echo 'Refusing symlink masterkey' >&2
         exit 1
     fi
+    # dpkg serializes configure. Remove scratch files from interrupted runs,
+    # including the extra name left by a crash after publishing the masterkey.
+    find /etc/bitnet -maxdepth 1 -name '.masterkey.????????' -type f -uid 0 -gid 0 -perm 0600 -delete
     if [ ! -e /etc/bitnet/masterkey ]; then
         umask 077
         key_tmp=$(mktemp /etc/bitnet/.masterkey.XXXXXXXX)

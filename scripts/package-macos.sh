@@ -5,10 +5,26 @@ test "$(uname -s)" = Darwin || { echo 'macOS packaging requires a macOS build ho
 root=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 source_version=$(python3 "$root/scripts/package-version.py" --for-package)
 version=${VERSION:-$source_version}; arch=${ARCH:-$(uname -m)}
-minimum_macos=11.0
+minimum_macos=${MACOSX_DEPLOYMENT_TARGET:-11.0}
+export MACOSX_DEPLOYMENT_TARGET="$minimum_macos"
 case "$arch" in x86_64|aarch64|arm64) ;; *) exit 2;; esac
-bin=${BIN_DIR:-$root/target/release}; stage=$root/build/macos-$arch; out=$root/dist/BitNet-$version-macos-$arch
+phase=${PACKAGE_PHASE:-all}
+case "$phase" in all|service|final) ;; *) echo 'Unknown macOS package phase' >&2; exit 2;; esac
+bin=${BIN_DIR:-$root/target/release}
+stage=$root/build/macos-$arch
+out=${OUTPUT_DIR:-$root/dist/BitNet-$version-macos-$arch}
 test ! -f "$out/SHA256SUMS" || { echo "Packages already exist for $version; increment the version before packaging again" >&2; exit 2; }
+if [ "$phase" != all ]; then
+    if [ "${DEVELOPMENT:-0}" = 1 ] || [ -n "${BITNET_RELEASE_SECRET_KEY_FILE:-}" ] ||
+       [ -n "${BITNET_SIGNING_SECRET:-}" ] || [ -n "${BITNET_RELEASE_SIGNING_KEY:-}" ]; then
+        echo 'Detached macOS assembly must not receive signing secrets' >&2
+        exit 2
+    fi
+    : "${OUTPUT_DIR:?Detached macOS assembly requires OUTPUT_DIR}"
+    if [ "$phase" = final ]; then : "${SIGNED_INPUTS_DIR:?This macOS assembly phase requires SIGNED_INPUTS_DIR}"; fi
+    python3 "$root/scripts/native-package-payload.py" init-output --output "$out"
+    python3 "$root/scripts/native-package-payload.py" verify --platform macos --arch "$arch" --source "$bin"
+fi
 python3 "$root/scripts/fingerprint-source.py" --check "$bin/bitnet-build-source.json" >/dev/null
 python3 - "$root/Cargo.toml" "$version" <<'PY'
 import re, sys
@@ -18,18 +34,37 @@ if not match or not re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", sys.argv[2]) or matc
     raise SystemExit('Package version must match workspace.package.version')
 PY
 minisign=${MINISIGN:-minisign}
-if [ "${DEVELOPMENT:-0}" = 1 ]; then
+if [ "$phase" != all ]; then
+    public=${BITNET_RELEASE_PUBLIC_KEY_FILE:?External public key required}
+    test -f "$public"
+    BITNET_RELEASE_PUBLIC_KEY=$(python3 - "$public" <<'PY'
+import re, sys
+from pathlib import Path
+lines = [line.strip() for line in Path(sys.argv[1]).read_text(encoding="ascii").splitlines()
+         if line.strip() and not line.startswith("untrusted comment:")]
+if len(lines) != 1 or not re.fullmatch(r"[A-Za-z0-9+/=]{56}", lines[0]):
+    raise SystemExit("Expected a Minisign public-key file")
+print(lines[0])
+PY
+    )
+elif [ "${DEVELOPMENT:-0}" = 1 ]; then
     secret=$root/.local/release-keys/development.key; public=$root/.local/release-keys/development.pub
 else
     secret=${BITNET_RELEASE_SECRET_KEY_FILE:?External signing key required, or explicit DEVELOPMENT=1}
     public=${BITNET_RELEASE_PUBLIC_KEY_FILE:?External public key required}
 fi
-test -n "${BITNET_RELEASE_PUBLIC_KEY:-}"; test -f "$secret"; test -f "$public"
-if [ -n "${BITNET_UPDATE_FEED:-}" ]; then
+test -n "${BITNET_RELEASE_PUBLIC_KEY:-}"; test -f "$public"
+if [ "$phase" = all ]; then test -f "$secret"; fi
+if [ "$phase" != all ] || [ -n "${BITNET_UPDATE_FEED:-}" ]; then
     grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitmaint" >/dev/null || { echo 'Rebuild bitmaint with this public key' >&2; exit 2; }
 fi
 native=$(python3 "$root/scripts/check-unix-payload.py" macos "$arch" "$minimum_macos" "$bin")
-test ! -e "$stage" || { echo "Stage already exists: $stage" >&2; exit 2; }
+if [ "$phase" = all ]; then
+    test ! -e "$stage" || { echo "Stage already exists: $stage" >&2; exit 2; }
+else
+    mkdir -p "$root/build"
+    stage=$(mktemp -d "$root/build/macos-$arch-$phase.XXXXXXXX")
+fi
 app=$stage/payload/Applications/BitNet.app
 helpers=$stage/payload/Library/PrivilegedHelperTools
 mkdir -p "$app/Contents/MacOS" "$helpers/BitNetTemplates" "$stage/payload/Library/LaunchDaemons" "$stage/scripts" "$stage/dmg" "$out"
@@ -67,13 +102,23 @@ EOF
 if [ -n "${CODESIGN_IDENTITY:-}" ]; then
     for binary in "$app"/Contents/MacOS/* "$helpers"/top.nsapi.bitnet.*; do codesign --force --options runtime --timestamp --sign "$CODESIGN_IDENTITY" "$binary"; done
 fi
-mkdir -p "$stage/service-payload"
-cp -R "$stage/payload/Library" "$stage/service-payload/Library"
 service=$out/BitNet-$version-macos-$arch-Service.pkg
-pkgbuild --root "$stage/service-payload" --scripts "$stage/scripts" --identifier top.nsapi.bitnet.service --version "$version" --install-location / --ownership recommended "$service"
-if [ -n "${INSTALLER_SIGN_IDENTITY:-}" ]; then productsign --sign "$INSTALLER_SIGN_IDENTITY" "$service" "$out/Service-signed.pkg"; mv "$out/Service-signed.pkg" "$service"; fi
-"$minisign" -S -s "$secret" -m "$service" -x "$service.minisig" >/dev/null 2>&1
-"$minisign" -V -p "$public" -m "$service" -x "$service.minisig" >/dev/null 2>&1
+if [ "$phase" = final ]; then
+    python3 "$root/scripts/native-package-payload.py" import-signed --platform macos --arch "$arch" \
+        --version "$version" --phase final --source "$SIGNED_INPUTS_DIR" --output "$out" \
+        --minisign "$minisign" --public-key "$public"
+else
+    mkdir -p "$stage/service-payload"
+    cp -R "$stage/payload/Library" "$stage/service-payload/Library"
+    pkgbuild --root "$stage/service-payload" --scripts "$stage/scripts" --identifier top.nsapi.bitnet.service --version "$version" --install-location / --ownership recommended "$service"
+    if [ -n "${INSTALLER_SIGN_IDENTITY:-}" ]; then productsign --sign "$INSTALLER_SIGN_IDENTITY" "$service" "$out/Service-signed.pkg"; mv "$out/Service-signed.pkg" "$service"; fi
+    if [ "$phase" = service ]; then
+        printf 'Staged macOS Service package for detached signing: %s\n' "$service"
+        exit 0
+    fi
+    "$minisign" -S -s "$secret" -m "$service" -x "$service.minisig" >/dev/null 2>&1
+    "$minisign" -V -p "$public" -m "$service" -x "$service.minisig" >/dev/null 2>&1
+fi
 mkdir -p "$app/Contents/Resources/packages"
 cp "$service" "$app/Contents/Resources/packages/Service.pkg"
 cp "$service.minisig" "$app/Contents/Resources/packages/Service.pkg.minisig"
@@ -94,22 +139,33 @@ ln -s /Applications "$stage/dmg/Applications"
 hdiutil create -quiet -volname BitNet -srcfolder "$stage/dmg" -format UDZO "$out/BitNet-$version-macos-$arch.dmg"
 app_archive=$out/BitNet-$version-macos-$arch.app.tar.gz
 tar -czf "$app_archive" -C "$stage/payload/Applications" BitNet.app
-for asset in "$client" "$pkg" "$out/BitNet-$version-macos-$arch.dmg" "$app_archive"; do
-    "$minisign" -S -s "$secret" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
-    "$minisign" -V -p "$public" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
-done
-(cd "$out" && shasum -a 256 ./*.pkg ./*.dmg ./*.app.tar.gz > SHA256SUMS)
+if [ "$phase" = all ]; then
+    for asset in "$client" "$pkg" "$out/BitNet-$version-macos-$arch.dmg" "$app_archive"; do
+        "$minisign" -S -s "$secret" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
+        "$minisign" -V -p "$public" -m "$asset" -x "$asset.minisig" >/dev/null 2>&1
+    done
+fi
+(cd "$out" && shasum -a 256 BitNet-*.pkg BitNet-*.dmg BitNet-*.app.tar.gz > SHA256SUMS)
 if [ -f "$bin/bitnet-build-source.json" ]; then cp "$bin/bitnet-build-source.json" "$out/build-source.json"; fi
-python3 - "$out" "$version" "$arch" "$target" "$bin/bitnet-build-source.json" "$native" <<'PY'
+python3 - "$out" "$version" "$arch" "$target" "$bin/bitnet-build-source.json" "$native" "$phase" "${DEVELOPMENT:-0}" <<'PY'
+import hashlib
 import json, sys
 import subprocess
 from pathlib import Path
-out, version, arch, target, record, native = sys.argv[1:]
-source_sha256 = json.loads(Path(record).read_text(encoding='utf-8'))['source_sha256']
-info = dict(version=version, arch=arch, target=target, renderer='vello-cpu',
-            mcp_bridge_included=True, source_sha256=source_sha256,
+out, version, arch, target, record, native, phase, development = sys.argv[1:]
+record = Path(record)
+source_sha256 = json.loads(record.read_text(encoding='utf-8'))['source_sha256']
+info = dict(version=version, os='macos', arch=arch, profile='full', target=target,
+            renderer='vello-cpu', mcp_bridge_included=True, source_sha256=source_sha256,
+            development=development == '1', installation_tested=False,
             rustc=subprocess.check_output(['rustc', '--version', '--verbose'], text=True).strip(),
             native=json.loads(native))
+if phase != 'all':
+    info['native_payload_sha256'] = hashlib.sha256(record.with_name('native-payload.json').read_bytes()).hexdigest()
 Path(out, 'build-info.json').write_text(json.dumps(info, indent=2) + '\n', encoding='utf-8')
 PY
-printf 'Built and project-signature-checked %s. Apple Gatekeeper may require manual approval.\n' "$out"
+if [ "$phase" = final ]; then
+    printf 'Assembled macOS packages for detached final signing: %s\n' "$out"
+else
+    printf 'Built and project-signature-checked %s. Apple Gatekeeper may require manual approval.\n' "$out"
+fi

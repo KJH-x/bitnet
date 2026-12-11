@@ -132,13 +132,22 @@ fn stage_in(runtime: &File, uid: u32, gid: u32, key: &[u8; 32]) -> Result<(), &'
         Err(error) if error.kind() == io::ErrorKind::NotFound => {}
         Err(_) => return Err("staged_key_unsafe"),
     }
+    publish_staged_key(&directory, uid, gid, key, created)
+}
 
+fn publish_staged_key(
+    directory: &File,
+    uid: u32,
+    gid: u32,
+    key: &[u8; 32],
+    created: bool,
+) -> Result<(), &'static str> {
     let mut nonce = [0; 8];
     getrandom::getrandom(&mut nonce).map_err(|_| "staging_nonce_unavailable")?;
     let name = CString::new(format!(".masterkey.{:016x}", u64::from_ne_bytes(nonce)))
         .map_err(|_| "staged_key_create")?;
     let mut temporary = open_at(
-        &directory,
+        directory,
         &name,
         libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL,
         0o600,
@@ -328,5 +337,50 @@ mod tests {
             Err("staging_dir_unsafe")
         );
         assert_eq!(std::fs::read(outside).unwrap(), [9; 32]);
+    }
+
+    #[test]
+    fn staging_replaces_the_key_atomically_and_removes_the_temporary_name() {
+        let runtime = tempfile::tempdir().unwrap();
+        let credentials = runtime.path().join("credentials");
+        fs::create_dir(&credentials).unwrap();
+        fs::set_permissions(&credentials, fs::Permissions::from_mode(0o700)).unwrap();
+        let runtime = open_directory(runtime.path()).unwrap();
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        stage_in(&runtime, uid, gid, &[3; 32]).unwrap();
+
+        let key = credentials.join("masterkey");
+        let mut previous = File::open(&key).unwrap();
+        stage_in(&runtime, uid, gid, &[5; 32]).unwrap();
+        let mut unchanged = [0; 32];
+        previous.read_exact(&mut unchanged).unwrap();
+        assert_eq!(unchanged, [3; 32]);
+        assert_eq!(fs::read(&key).unwrap(), [5; 32]);
+        let metadata = fs::metadata(&key).unwrap();
+        assert_eq!(
+            (
+                metadata.uid(),
+                metadata.gid(),
+                mode(&metadata),
+                metadata.nlink()
+            ),
+            (uid, gid, 0o400, 1)
+        );
+        assert_eq!(fs::read_dir(credentials).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn failed_key_publication_removes_the_owned_temporary_file() {
+        let credentials = tempfile::tempdir().unwrap();
+        let destination = credentials.path().join("masterkey");
+        fs::create_dir(&destination).unwrap();
+        let dir = open_directory(credentials.path()).unwrap();
+        let (uid, gid) = unsafe { (libc::geteuid(), libc::getegid()) };
+        assert_eq!(
+            publish_staged_key(&dir, uid, gid, &[3; 32], false),
+            Err("staged_key_publish")
+        );
+        assert!(destination.is_dir());
+        assert_eq!(fs::read_dir(credentials.path()).unwrap().count(), 1);
     }
 }

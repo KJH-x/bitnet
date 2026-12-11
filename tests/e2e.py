@@ -5,8 +5,6 @@ Uses only the Python standard library. Build bitengine and bitctl first. Nothing
 installs a service, modifies login items, or contacts the campus gateway. Fixture
 passwords are supplied over stdin and never printed, even on assertion failure.
 """
-from __future__ import annotations
-
 import argparse
 import ctypes
 import hashlib
@@ -19,6 +17,7 @@ import subprocess
 import sys
 import time
 import uuid
+from typing import List, Optional
 
 
 PROJECT = Path(__file__).resolve().parents[1]
@@ -154,7 +153,7 @@ class Harness:
         self.data_dir = base / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:10])
         self.data_dir.mkdir()
         self.data_dir = self.data_dir.resolve()
-        require(self.data_dir.is_relative_to(base.resolve()), "E2E data escaped its project directory")
+        require(base.resolve() in self.data_dir.parents, "E2E data escaped its project directory")
         self.env = os.environ.copy()
         self.env["BITNET_DATA_DIR"] = str(self.data_dir)
         self.env["BITNET_SIMULATE_ONLY"] = "1"
@@ -171,18 +170,18 @@ class Harness:
         self.env["XDG_RUNTIME_DIR"] = str(runtime_dir.resolve())
         self.env["PYTHONIOENCODING"] = "utf-8"
         Path(self.env["XDG_RUNTIME_DIR"]).mkdir(mode=0o700)
-        self.process: subprocess.Popen | None = None
+        self.process: Optional[subprocess.Popen] = None
         self.engine_output = []
-        self.outputs: list[bytes] = []
+        self.outputs: List[bytes] = []
         self.secrets = ["simulation-only", "wrong", "e2e-secret-" + uuid.uuid4().hex, "e2e-secret-" + uuid.uuid4().hex]
-        self.passed: list[str] = []
+        self.passed: List[str] = []
 
     def timeout(self, maximum: float = 12) -> float:
         remaining = self.deadline - time.monotonic()
         require(remaining > 0, "E2E total time limit reached")
         return min(maximum, remaining)
 
-    def run(self, executable: Path, arguments: list[str], input_data: bytes | None = None, maximum: float = 12) -> subprocess.CompletedProcess:
+    def run(self, executable: Path, arguments: List[str], input_data: Optional[bytes] = None, maximum: float = 12) -> subprocess.CompletedProcess:
         timeout = self.timeout(maximum)
         options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
         child = subprocess.Popen([str(executable), *arguments], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=self.env, cwd=PROJECT, **options)
@@ -199,7 +198,7 @@ class Harness:
         self.outputs.extend([output, errors])
         return subprocess.CompletedProcess(arguments, child.returncode, output, errors)
 
-    def cli(self, *arguments: str, secret: str | None = None, code: int = 0, require_engine: bool = True):
+    def cli(self, *arguments: str, secret: Optional[str] = None, code: int = 0, require_engine: bool = True):
         if require_engine:
             require(self.process is not None, "No owned engine")
             verify_child(self.process, self.engine_exe)
@@ -338,6 +337,22 @@ class Harness:
         require([a["id"] for a in snapshot["accounts"]] == ["demo"], "Simulation unexpectedly persisted fixture credentials")
         self.pass_case("confirmation, logout pause and restart persistence")
 
+        login_once = ("login-once", "--username", "e2e-one-time", "--password-stdin")
+        declined = self.cli(*login_once, code=7)
+        require(declined["error"]["code"] == "confirmation_required", "One-time login skipped confirmation")
+        rejected = self.cli(*login_once, "--yes", secret=self.secrets[1], code=6)
+        require(rejected["error"]["code"] == "credentials", "One-time login accepted the wrong password")
+        self.cli(*login_once, "--yes", secret=self.secrets[2])
+        connected = self.status()
+        require(connected["session"]["username"] == "e2e-one-time", "One-time login did not connect")
+        require(connected["settings"] == snapshot["settings"] and connected["accounts"] == snapshot["accounts"],
+                "One-time login changed saved settings or accounts")
+        self.cli("login-once", "--username", "e2e-replacement", "--password-stdin", "--yes",
+                 secret=self.secrets[3], code=7)
+        require(self.status()["session"]["username"] == "e2e-one-time", "One-time login replaced an active session")
+        self.cli("disconnect", "--yes")
+        self.pass_case("one-time login requires confirmation and leaves saved credentials and sessions protected")
+
         self.cli("account", "add", "--id", "campus", "--username", "e2e-campus", "--password-stdin", secret=self.secrets[1])
         self.cli("account", "select", "campus")
         before_failures = self.statistics()["login_failures"]
@@ -417,7 +432,7 @@ def main() -> int:
     if args.raw_settings:
         try:
             data_dir = Path(args.raw_settings[0]).resolve()
-            require(data_dir.is_relative_to((PROJECT / ".local" / "e2e").resolve()), "Raw IPC requires a private e2e directory")
+            require((PROJECT / ".local" / "e2e").resolve() in data_dir.parents, "Raw IPC requires a private e2e directory")
             require(os.environ.get("BITNET_SIMULATE_ONLY") == "1" and os.environ.get("BITNET_DATA_DIR") == str(data_dir), "Raw IPC requires simulation-only isolation")
             request = json.load(sys.stdin)
             print(json.dumps(raw_settings_request(data_dir, int(args.raw_settings[1]), request)))

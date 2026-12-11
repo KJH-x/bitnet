@@ -102,6 +102,15 @@ impl Client {
             return super::ipc::request(Scope::User, command).await;
         }
         let effective = self.effective_scope();
+        if effective == Scope::System
+            && matches!(command, Command::Shutdown)
+            && !crate::maintenance::system_service_supported()
+        {
+            return Err(AppError::new(
+                ErrorCode::Unavailable,
+                "BitNet Lite 无法停止系统后台",
+            ));
+        }
         let personal = self.frontend || (self.scope == Scope::User && effective == Scope::System);
         let mut requested_preferences = None;
         if personal {

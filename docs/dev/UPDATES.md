@@ -100,9 +100,13 @@ macOS 使用以下 root 持有的模板，ServiceInstall/Repair 恢复两份 Lau
 
 Linux/macOS 在线更新的 DEB/PKG 是系统安装，即使由个人 GUI 发起也必须管理员授权，并使用 root 暂存目录。保留数据是默认行为；`--purge` 只清除固定系统应用数据目录。平台凭据主密钥的生命周期由平台安全存储实现管理。
 
+Linux Full 沿用 v1 签名清单。已安装 GUI 时，验证、安装和回退使用同版本、同架构的 core/gui DEB；只装 core 的机器维持单包更新。Lite 提供发行页入口。Legacy 系统 DEB 使用人工安装和回退，独立的签名更新渠道待兼容验证。
+
+GitHub 标签 `0.2.8` 的资产通过 Pre-release 页面手动获取。稳定通道继续由独立的 v1 签名清单控制。
+
 ## 签名 manifest 契约
 
-`latest.json` 的原始 UTF-8 字节签名放在 `latest.json.minisig`；签名后不要格式化或改换行。签名采用 Minisign 默认的 prehashed 模式。示例结构如下，大小与散列必须替换为最终分发文件的真实值：
+`latest.json` 的原始 UTF-8 字节按编译公钥类型验签。SLH-DSA 公钥使用 `latest.json.minisig2`，旧 Ed25519 公钥使用 `latest.json.minisig`。签名采用 Minisign 的预哈希模式。示例大小与散列须替换为最终分发文件的真实值。
 
 ```json
 {
@@ -129,7 +133,7 @@ Linux/macOS 在线更新的 DEB/PKG 是系统安装，即使由个人 GUI 发起
 
 ```
 minisign -S -s <private-key-file> -m Service.msi -x Service.msi.minisig
-minisign -S -s <private-key-file> -m latest.json -x latest.json.minisig
+minisign -S -s <private-key-file> -m latest.json -x latest.json.minisig2
 ```
 
 验证顺序为：HTTPS 获取有限大小元数据 → 验证 manifest 原始字节签名及 trusted comment → 严格解析 schema → 校验稳定 SemVer 必须高于当前编译版本 → 选择平台包 → 流式下载并核验字节数与 SHA-256 → 重新打开受保护暂存文件核验 → 固定系统安装器。较旧、相同版本与预发布版本不能经更新入口替换当前版本；无更新时明确返回没有更新的稳定版本。当前没有独立的“历史上见过的最高 feed 版本”记录，防降级以已安装运行版本为界；它不保证服务器提供的是历史最新 release。
@@ -146,7 +150,7 @@ manifest 上限 256 KiB、签名 8 KiB、包 512 MiB、下载限速 6 MiB/s；�
 
 `RollbackUpdate` 只从本机已保留的前版缓存恢复，不联网寻找旧版本，不自动触发故障回滚。User/System 使用不同缓存索引，按照各自签名资产集合恢复；不能通过选择 User 作用域绕过系统包授权。System 每次单独请求授权，Linux/macOS 的 User 包安装也影响系统并要求授权。
 
-成功更新后保存 manifest 的原始字节、`.minisig` 与实际使用的安装包。下次升级只把缓存中与当前运行版本完全匹配的 active 版本记为 previous；当前编译版本、索引记录版本不匹配时不回退。初始源码/首次安装的版本没有历史签名包，或历史缓存已丢失、被篡改、不完整时，明确返回不可用，不合成旧包或宣称支持回退。
+成功更新后缓存清单的原始字节、签名和实际使用的安装包。下次升级把与当前运行版本完全匹配的 active 版本记为 previous。回退要求上一代缓存完整、验签通过且与当前版本关系匹配。
 
 每个作用域最多 active/previous 两个版本；同一维护暂存根下所有作用域的 manifest、签名和资产合计预算为 1 GiB。达到预算不保存新版本，并在安装结果中说明；有条件时保留原 active 作为可恢复前版。失效和多余 generation 只在验证固定缓存根、父子关系及无链接后清理，其他作用域的缓存不被静默驱逐。缓存写入失败不会把已完成的安装误报失败，但结果明确说明回退可能不可用。
 

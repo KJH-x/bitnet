@@ -1,0 +1,122 @@
+name: Assemble native installers without private keys
+on:
+  workflow_call:
+    inputs:
+      stage:
+        type: string
+        required: true
+      version:
+        type: string
+        required: true
+      revision:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+env:
+  BITNET_RUST_VERSION: '1.98.1'
+  MACOSX_DEPLOYMENT_TARGET: '11.0'
+
+jobs:
+  targets:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.include }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - id: matrix
+        env:
+          STAGE: ${{ inputs.stage }}
+        run: |
+          matrix=$(python3 scripts/release_targets.py production --assembly "$STAGE")
+          printf 'include=%s\n' "$matrix" >> "$GITHUB_OUTPUT"
+
+  assemble:
+    needs: targets
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.targets.outputs.matrix) }}
+    name: ${{ inputs.stage }}-${{ matrix.id }}
+    runs-on: ${{ matrix.runner }}
+    env:
+      STAGE: ${{ inputs.stage }}
+      TARGET_ID: ${{ matrix.id }}
+      ARCH: ${{ matrix.arch }}
+      RUST_TARGET: ${{ matrix.rust_target }}
+      VERSION: ${{ inputs.version }}
+      REVISION: ${{ inputs.revision }}
+      BITNET_UPDATE_FEED: ${{ vars.BITNET_UPDATE_FEED }}
+      BITNET_SIGNING_PUBLIC: ${{ vars.BITNET_SIGNING_PUBLIC }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.revision }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc
+        with:
+          toolchain: ${{ env.BITNET_RUST_VERSION }}
+          targets: ${{ matrix.rust_target }}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: raw-${{ matrix.id }}
+          path: .local/native-payload
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: signed-service
+          path: .local/signed-service
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: inputs.stage == 'final' && matrix.platform == 'windows'
+        with:
+          name: signed-clients
+          path: .local/signed-clients
+          digest-mismatch: error
+      - run: python scripts/release_artifacts.py public --directory .local/ci-public
+      - run: python scripts/bootstrap-minisign2.py
+      - name: Assemble Windows packages
+        if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/bootstrap-tools.ps1
+          cargo fetch --locked --target $env:RUST_TARGET --target x86_64-pc-windows-msvc
+          $approved = New-Item -ItemType Directory -Path .local/approved
+          $name = "BitNet-$env:VERSION-$env:TARGET_ID"
+          foreach ($suffix in @('Service.msi', 'Service.msi.minisig')) {
+            Copy-Item -LiteralPath ".local/signed-service/$env:TARGET_ID/$name-$suffix" $approved.FullName
+          }
+          if ($env:STAGE -eq 'clients') {
+            ./scripts/build-wix-source.ps1 -PlatformToolset v143
+          } else {
+            foreach ($suffix in @('Client.msi', 'Client.msi.minisig', 'ClientMachine.msi', 'ClientMachine.msi.minisig')) {
+              Copy-Item -LiteralPath ".local/signed-clients/$env:TARGET_ID/$name-$suffix" $approved.FullName
+            }
+          }
+          ./scripts/package-windows.ps1 -Arch $env:ARCH -Phase $env:STAGE -OutputDirectory .local/phase-out -SignedInputsDir $approved.FullName -SkipBuild -PayloadDir .local/native-payload
+          if ($env:STAGE -eq 'final') {
+            python scripts/release_artifacts.py stamp --stage final --directory .local/phase-out --target $env:TARGET_ID --version $env:VERSION --revision $env:REVISION --notices "build/licenses/windows-$env:ARCH/THIRD-PARTY-NOTICES.json"
+          } else {
+            python scripts/release_artifacts.py stamp --stage clients --directory .local/phase-out --target $env:TARGET_ID --version $env:VERSION --revision $env:REVISION
+          }
+      - name: Assemble macOS packages
+        if: matrix.platform == 'macos'
+        shell: bash
+        run: |
+          cargo fetch --locked --target "$RUST_TARGET"
+          PACKAGE_PHASE=final OUTPUT_DIR="$PWD/.local/phase-out" BIN_DIR="$PWD/.local/native-payload" \
+            SIGNED_INPUTS_DIR="$PWD/.local/signed-service/$TARGET_ID" sh scripts/package-macos.sh
+          python3 scripts/release_artifacts.py stamp --directory .local/phase-out --stage final \
+            --target "$TARGET_ID" --version "$VERSION" --revision "$REVISION" \
+            --abi "$MACOSX_DEPLOYMENT_TARGET" --notices "build/licenses/macos-$ARCH/THIRD-PARTY-NOTICES.json"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ inputs.stage }}-${{ matrix.id }}
+          path: .local/phase-out/
+          include-hidden-files: true
+          if-no-files-found: error

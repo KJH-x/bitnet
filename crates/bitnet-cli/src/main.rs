@@ -66,6 +66,16 @@ enum Commands {
         #[arg(long)]
         yes: bool,
     },
+    /// 仅用新输入的凭据登录本次会话，不保存账号
+    LoginOnce {
+        #[arg(long)]
+        username: String,
+        #[arg(long)]
+        password_stdin: bool,
+        /// 确认向当前网卡上的校园网关提交凭据
+        #[arg(long)]
+        yes: bool,
+    },
     #[command(alias = "logout")]
     Disconnect {
         #[arg(long)]
@@ -355,6 +365,39 @@ async fn run(args: &Args) -> Result<(), AppError> {
             .await?,
             args.json,
         )?,
+        Commands::LoginOnce {
+            username,
+            password_stdin,
+            yes,
+        } => {
+            if *password_stdin && !*yes {
+                return Err(AppError::new(
+                    ErrorCode::ConfirmationRequired,
+                    "--password-stdin 需要明确 --yes 确认当前校园网连接",
+                ));
+            }
+            let client = Client::exact(client.effective_scope());
+            client.ensure_running().await?;
+            let mut snapshot = client.status().await?;
+            if snapshot.active_binding.is_none() {
+                snapshot = client.command(Command::Check).await?.snapshot()?;
+            }
+            let (expected_network, interface) = one_time_login_target(&snapshot)?;
+            confirm(
+                *yes,
+                args,
+                &format!("确认网卡 {interface:?} 已连接目标校园网，并且当前没有登录会话？"),
+            )?;
+            let password = read_password(*password_stdin, args)?;
+            let reply = client
+                .command(Command::LoginOnce {
+                    username: username.clone(),
+                    password,
+                    expected_network,
+                })
+                .await?;
+            print_data(reply, args.json)?;
+        }
         Commands::Configure => configure(&client, args).await?,
         Commands::Migrate {
             from,
@@ -591,6 +634,24 @@ async fn run(args: &Args) -> Result<(), AppError> {
     Ok(())
 }
 
+fn one_time_login_target(snapshot: &Snapshot) -> Result<(String, String), AppError> {
+    if bitnet_runtime::engine::uses_system_authentication(snapshot) {
+        return Err(input("此网络由系统完成认证，无需 BitNet 登录"));
+    }
+    let target = snapshot.active_binding.as_ref().and_then(|binding| {
+        let interface = snapshot.interfaces.iter().find(|candidate| {
+            candidate.id == binding.interface_id && candidate.index == binding.interface_index
+        })?;
+        let fingerprint = bitnet_runtime::engine::network_fingerprint(snapshot)?;
+        let label = match &interface.ssid {
+            Some(ssid) => format!("{} · {ssid}", interface.name),
+            None => interface.name.clone(),
+        };
+        Some((fingerprint, label))
+    });
+    target.ok_or_else(|| input("无法确认用于本次登录的网卡，请先选择已连接的校园网卡"))
+}
+
 async fn configure(client: &Client, args: &Args) -> Result<(), AppError> {
     if args.non_interactive || !io::stdin().is_terminal() {
         return Err(input(
@@ -641,11 +702,8 @@ fn read_password(stdin: bool, args: &Args) -> Result<Secret, AppError> {
         if bytes.len() > 4096 {
             return Err(input("密码输入过长"));
         }
-        let mut text = String::from_utf8(bytes.to_vec()).map_err(|_| input("密码必须为 UTF-8"))?;
-        while text.ends_with(['\n', '\r']) {
-            text.pop();
-        }
-        Ok(Secret::new(text))
+        let text = std::str::from_utf8(&bytes).map_err(|_| input("密码必须为 UTF-8"))?;
+        Ok(Secret::new(text.trim_end_matches(['\n', '\r'])))
     } else {
         if args.non_interactive || !io::stdin().is_terminal() {
             return Err(input(
@@ -751,4 +809,51 @@ fn print_data(value: ReplyData, json: bool) -> Result<(), AppError> {
         other => println!("{}", serde_json::to_string_pretty(&other).unwrap()),
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_time_login_accepts_stdin_without_a_plaintext_password_flag() {
+        let args = Args::try_parse_from([
+            "bitctl",
+            "login-once",
+            "--username",
+            "fixture",
+            "--password-stdin",
+            "--yes",
+        ])
+        .unwrap();
+        assert!(matches!(
+            args.command,
+            Some(Commands::LoginOnce {
+                username,
+                password_stdin: true,
+                yes: true
+            }) if username == "fixture"
+        ));
+        assert!(Args::try_parse_from([
+            "bitctl",
+            "login-once",
+            "--username",
+            "fixture",
+            "--password",
+            "fixture-only",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn one_time_login_requires_an_observed_network_binding() {
+        let mut snapshot = Snapshot::new(Scope::User);
+        assert!(one_time_login_target(&snapshot).is_err());
+        snapshot.active_binding = Some(NetworkBinding {
+            interface_id: "old-adapter".into(),
+            interface_index: 1,
+            source_ip: std::net::Ipv4Addr::LOCALHOST,
+        });
+        assert!(one_time_login_target(&snapshot).is_err());
+    }
 }

@@ -1,12 +1,22 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.7。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.8。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.2.7-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，预发布标记体现在文件名、输出目录与 `build-info.json`。ProductCode 使用完整版本派生。主线使用 Vello CPU 渲染。普通推送触发构建与测试，手动启用 `package` 生成开发包，选 `build_target=macos-x64` 可单独在 Intel runner 打包。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.2.8-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
-构建脚本生成文件及签名。普通 CI 检查 Windows x86、x64 与原生 ARM64，Ubuntu amd64、arm64 和 glibc 2.27 的 Lite，以及 macOS Intel 和 Apple Silicon。Debian 12 i386 仅随手动开发打包进入构建。正式发布继续使用原有七个 Full 目标。
+| 工作流 | 用途 |
+| --- | --- |
+| Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
+| Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可沿用同一目标清单测试 Windows 2025、macOS 26 Intel/ARM。 |
+| Publish signed BitNet release | 标签出自 `main` 的提交。0.2.8 使用标签 `0.2.8` 发布为 GitHub Pre-release。正常版本使用 `v<版本>`。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
+
+单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
+
+Legacy 内部 Debian 版本使用 `<版本>~legacy1`，使 dpkg 按前一稳定版、Legacy、同号 Full 的顺序升级。发布文件名使用 `<版本>-legacy1`，沿用 GitHub 资产命名和下载校验约束。打包脚本与发布矩阵共用文件名生成逻辑。[Debian 版本排序](https://www.debian.org/doc/debian-policy/ch-controlfields.html#version) · [GitHub 资产命名](https://docs.github.com/en/rest/releases/assets#upload-a-release-asset)
+
+构建、开发包及生产包工作流恢复同一套 Cargo 源码下载缓存。只有 `main` 推送的检查任务保存缓存。签名及发布任务独立运行。[GitHub 缓存作用域](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 
 各平台产物均写 `build-info.json`：记录版本、架构、渲染后端（固定 `vello-cpu`）、是否包含 iced-mcp 桥接（`mcp_bridge_included`，桥接默认不监听，需显式 `--iced-mcp` 配合模拟模式、独立数据目录与令牌）以及源码指纹。Linux 与 macOS 脚本至少写 `version`/`arch`/`renderer`/`source_sha256`；Windows 另含 `development`、`public_key`、`wix_source`、`static_crt_imports_checked` 与 `installation_tested`。
 
@@ -26,7 +36,7 @@ WiX 固定源码 v7.0.0、提交 `b8977d6f88e7b68e000bac226a2814f236770570`。�
 
 当前本机 toolset 为 v145；Visual Studio 2022 可传 `-PlatformToolset v143`。源工具版本、SDK 与压缩工具均固定，但构建尚不承诺逐字节可重现。
 
-`-Development` 在 `.local/release-keys` 生成仅供验收的测试密钥，限制目录 ACL，不输出私钥。禁止将该密钥或开发签名包当正式发布。正式构建使用外部提供的 `BITNET_RELEASE_SECRET_KEY_FILE`、`BITNET_RELEASE_PUBLIC_KEY_FILE`，不加 Development；私钥不进入仓库、安装包或日志。CI 可从受保护 secrets 临时写入这些路径，完成后销毁 runner。`.cargo/config.toml` 将静态 CRT 限定于 Windows MSVC 目标；打包会审查四个程序的导入表，若仍依赖独立 VCRUNTIME/MSVCP/UCRT 则失败。
+`-Development` 在 `.local/release-keys` 生成仅供验收的测试密钥。直接签名的本地打包使用外部提供的 `BITNET_RELEASE_SECRET_KEY_FILE` 和 `BITNET_RELEASE_PUBLIC_KEY_FILE`。`.cargo/config.toml` 将静态 CRT 限定于 Windows MSVC 目标。打包审查程序导入表，依赖独立 VCRUNTIME/MSVCP/UCRT 时中止。
 
 Windows 打包先把公钥编译进维护工具并构建、签名 `Service.msi`。`Client.msi` 安装给当前用户，`ClientMachine.msi` 安装给所有用户。两者各自签名并保留同一份已签名的离线服务包。Setup 内嵌三个 MSI 及其签名，独立 MSI 同时随发行包发布。`-SkipBuild` 仅复用已带同一公钥并通过源码指纹校验的产物。
 
@@ -36,13 +46,13 @@ Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿�
 
 | `PACKAGE_PROFILE` | 构建环境 | 程序与产物 |
 | --- | --- | --- |
-| `full`（默认） | Ubuntu 22.04 amd64/arm64 | 七个应用和系统凭据助手。core/gui DEB、Full 个人归档，可选 RPM 与 AppImage |
-| `lite` | Ubuntu 18.04 amd64 或 Debian 12 i386 | 引擎、维护工具、CLI、TUI、Web 日志查看器。仅 `bitnet-lite-<版本>-linux-<架构>.tar.gz` |
-| `legacy-system` | Ubuntu 18.04 amd64 | 在 Lite 程序基础上加入系统凭据助手。仅开发用 `bitnet-core_<版本>~legacy1_amd64.deb` |
+| `full`（默认） | 固定 Ubuntu 22.04 镜像，amd64/arm64，glibc 2.35 | 七个应用和系统凭据助手。core/gui DEB、个人归档、RPM 和 AppImage。 |
+| `lite` | 固定 Ubuntu 18.04 镜像，amd64/arm64/i386，glibc 2.27 | 引擎、维护工具、CLI、TUI、Web 日志查看器。个人归档 `bitnet-lite-<版本>-linux-<架构>.tar.gz`。 |
+| `legacy-system` | 与 Lite 相同 | 五个应用和系统凭据助手。DEB 文件名为 `bitnet-core_<版本>-legacy1_<架构>.deb`，控制字段版本为 `<版本>~legacy1`。 |
 
-Lite 和 legacy-system 使用静态 OpenSSL，归档元数据记录实际版本、组件与原始许可证。统一选择器 `scripts/package_profile.py <profile> cargo-args` 提供 Cargo 包和 feature 参数。amd64 使用 `scripts/build-linux-lite-amd64.sh` 构建并隔离两种暂存目录。打包时先用 `cargo fetch --locked --target <目标>` 补齐工作区许可解析所需源码，再用 `BIN_DIR` 指定对应目录。打包器核验 ELF 架构、glibc 符号上限、动态库和实际程序集合。Full 的输出目录格式沿用旧版，Lite 与 legacy-system 分别追加 `-lite` 和 `-legacy-system`。
+Ubuntu 24.04 Runner 按 Profile 和架构调用 `scripts/build-linux.sh PROFILE ARCH RUST_TARGET IMAGE OUTPUT_DIRECTORY`，镜像、目标和 ABI 来自 `scripts/package_profile.py`。Full 静态链接 Jammy 的 OpenSSL，Lite 和 Legacy 静态链接 Cargo vendored OpenSSL。产物记录依赖版本、编译参数、解释器、ELF 和内部文件校验、许可证。运行检查使用相应 ABI 镜像和回环网络。Full DEB 从 0.2.8 起由 core 提供 TUI 和 Web 查看器，并用版本限定的包关系迁移旧 GUI 中的文件。
 
-Jammy 打包步骤从固定 SHA-256 的 Minisign 0.12 源码原生构建工具，普通构建无需安装签名工具。Debian 12 和 Ubuntu 24.04 可使用发行版 Minisign。[上游源码](https://github.com/jedisct1/minisign/tree/0.12)
+正式签名和装配固定使用 Minisign 2.0.0。脚本检查官方归档的 SHA-256，正式密钥使用 SLH-DSA-SHA2-128s。Windows 本地开发打包仍可使用 0.12 的开发密钥。
 
 Linux/macOS 构建前先执行 `sh scripts/prepare-signing.sh --development`，再导出 `.local/release-keys/public.env` 中的公钥。正式构建改用外部密钥文件，不使用 development。打包时开发构建需显式 `DEVELOPMENT=1`；脚本会校验维护二进制已编译相同公钥。构建前后须生成与验证源码凭据，打包脚本拒绝缺失凭据、源码变化或标签版本不符的产物：
 
@@ -52,10 +62,10 @@ set -a; . .local/release-keys/public.env; set +a
 python3 scripts/fingerprint-source.py --write .local/build-source-before.json
 cargo build --release --workspace --bins
 python3 scripts/fingerprint-source.py --check .local/build-source-before.json --write target/release/bitnet-build-source.json
-DEVELOPMENT=1 sh scripts/package-linux.sh
+DEVELOPMENT=1 sh scripts/package-macos.sh
 ```
 
-macOS 最后一行改为 `DEVELOPMENT=1 sh scripts/package-macos.sh`。使用自定义 Cargo target 目录时，相应调整凭据输出位置及 `BIN_DIR`。
+上例用于 macOS，构建和打包共用 `MACOSX_DEPLOYMENT_TARGET`，默认 11.0。Linux 使用 ABI 构建脚本输出的目录，例如 `PACKAGE_PROFILE=full ARCH=amd64 BIN_DIR="$PWD/.local/linux-amd64-bin" DEVELOPMENT=1 sh scripts/package-linux.sh`。自定义 Cargo target 目录时，相应调整凭据输出位置及 `BIN_DIR`。
 
 Linux amd64 和 arm64 可额外生成 AppImage 和 RPM。准备 `squashfs-tools` 与 `rpm`，执行 `sh scripts/bootstrap-appimage.sh`，将输出的 `APPIMAGE_RUNTIME` 导出后以 `EXTRA_FORMATS=1` 执行相同的 Linux 打包命令。建议构建 AppImage 时使用 `OPENSSL_STATIC=1`。AppImage 使用固定的 [AppImage type-2 运行时 20251108](https://github.com/AppImage/type2-runtime/releases/tag/20251108)，按架构校验 SHA-256。
 
@@ -81,11 +91,23 @@ python scripts/release-manifest.py --spec release-assets.json --version 0.1.0 --
 .\scripts\sign-release.ps1 -Directory .\dist\publish -SecretKey <外部私钥路径> -PublicKey <公钥路径>
 ```
 
-`manifest.json.minisig` 和每个安装包的 `.minisig` 必须与原字节一起发布。SHA256SUMS 便于人工核验，更新信任根仍为编译公钥。更换信任公钥需要先通过可信渠道分发含新公钥的客户端。
+在线更新清单的签名和原始字节一同发布。SLH-DSA 使用 `.minisig2`，清单本身覆盖更新资产哈希。更新信任根由编译公钥决定，更换公钥需要先通过可信渠道分发含新公钥的客户端。
 
 分发可使用 GitHub Releases 供人工下载，并用自有域名提供固定 HTTPS 更新清单及安装包。更新客户端拒绝重定向，GitHub 常见下载跳转不能直接作为自动更新源；Pages 放小清单、R2 自定义域名放大文件是合适的静态方案。配置最终 feed、允许的镜像 origin 与公钥后重新编译，当前没有部署任何站点或桶。
 
-GitHub 的 `release.yml` 仅在精确匹配工作区版本的 `v<版本>` 标签执行。配置受保护的 `release` environment，设置 `BITNET_SIGNING_SECRET` 为供该环境使用的 Minisign 私钥，变量 `BITNET_SIGNING_PUBLIC` 为配套公钥，可选 `BITNET_UPDATE_FEED` 为正式 HTTPS 清单地址。构建任务签名并上传产物，发布任务汇总跨平台文件、签名、公钥及 SHA256SUMS。平台覆盖 Windows x64/x86/ARM64、Linux amd64/arm64 和 macOS Intel/Apple Silicon。普通分支 CI 继续使用开发密钥，仅上传 Actions artifacts。
+GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，必要时配置 `BITNET_UPDATE_FEED` 为 Full v1 清单的直返 HTTPS 地址。受保护的 `release-signing` 环境单独保存 `BITNET_RELEASE_SIGNING_KEY`。为签名和发布环境限制发行标签并设置审批人。独立的 `release-publish` 环境管理发布审批。
+
+0.2.8 预发布前，两个环境的标签规则均须允许精确标签 `0.2.8`。先推送已签名的源码提交并核对分支检查，再推送该提交上的 `0.2.8` 标签。发布页标记为 Pre-release。稳定更新通道由独立的 v1 签名清单控制。
+
+构建先交付 Windows Service MSI 和 macOS Service PKG。签名后装配 Windows 两个 Client MSI，再签客户端 MSI。最终装配接收已验签的内嵌包，产出 Windows Setup、ZIP、Portable 及 macOS PKG、DMG 和归档。Linux 交付完成格式校验的包。签名任务按当前标签、提交、工作流 run、目标和 SHA-256 核验输入。公开资产共用 `SHA256SUMS` 和 `SHA256SUMS.minisig2`，清单覆盖安装包、构建记录和 CycloneDX SBOM。内嵌服务包保留供安装时校验的签名。GitHub attestation 使用独立权限生成，发布任务复核后上传草稿并公开。
+
+生产签名使用 `bootstrap-minisign2.py` 固定摘要的上游 Minisign 2.0.0 二进制，以 SLH-DSA-SHA2-128s 签名。Linux 开发包使用 APT 提供的 Minisign。发布前从 GitHub 草稿读取实际资产名称、上传状态和 SHA-256，逐项核对已验签的本地文件，发现差异时保留草稿。[Minisign 2.0.0](https://github.com/jedisct1/minisign/releases/tag/2.0.0)
+
+从签名提交获取 [项目公钥](../bitnet-release.minisign2.pub)，用 Minisign 2.0.0 验证清单后核对下载文件的 SHA-256。
+
+```sh
+minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
+```
 
 ## 现有证据与待验收
 

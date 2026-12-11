@@ -6,7 +6,11 @@ param(
     [string]$Wix=$env:BITNET_WIX,
     [string]$Minisign=$env:BITNET_MINISIGN,
     [string]$MakeNsis=$env:BITNET_MAKENSIS,
-    [switch]$SkipBuild
+    [switch]$SkipBuild,
+    [ValidateSet('All','Service','Clients','Final')][string]$Phase='All',
+    [string]$OutputDirectory,
+    [string]$SignedInputsDir,
+    [string]$PayloadDir
 )
 $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
@@ -17,13 +21,29 @@ if($Version -notmatch '^\d+\.\d+\.\d+(-[0-9A-Za-z][0-9A-Za-z.-]*)?$' -or $source
 # Windows Installer has no pre-release concept: author the numeric core and keep
 # the pre-release marker in the file names, output directory and build-info.
 $msiVersion=($Version -split '-')[0]
-$out=Join-Path $root "dist\BitNet-$Version-windows-$Arch"
+$detached=$Phase -ne 'All'
+if($detached) {
+    if($Development -or $SecretKey -or $env:BITNET_SIGNING_SECRET -or $env:BITNET_RELEASE_SIGNING_KEY) {throw 'Detached Windows assembly must not receive signing secrets'}
+    if(-not $OutputDirectory) {throw 'Detached Windows assembly requires -OutputDirectory'}
+    if($Version -notmatch '^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {throw 'Detached Windows assembly requires a stable release version'}
+    if($Phase -ne 'Service' -and -not $SignedInputsDir) {throw 'This Windows assembly phase requires -SignedInputsDir'}
+}
+if($PayloadDir -and -not $SkipBuild) {throw '-PayloadDir requires -SkipBuild'}
+$out=if($OutputDirectory) {[IO.Path]::GetFullPath($OutputDirectory)} else {Join-Path $root "dist\BitNet-$Version-windows-$Arch"}
 if(Test-Path -LiteralPath "$out\SHA256SUMS") {throw "Packages already exist for $Version; increment the version before packaging again"}
+if($detached) {
+    & python "$PSScriptRoot\native-package-payload.py" init-output --output $out
+    if($LASTEXITCODE) {throw 'Detached Windows assembly requires a safe, empty output directory'}
+}
 $tools=Join-Path $root '.local\tools'
 if(-not $Minisign) {$Minisign=Join-Path $tools 'minisign\minisign-win64\x86_64\minisign.exe'}
 if(-not $MakeNsis) {$MakeNsis=Join-Path $tools 'nsis-3.13\makensis.exe'}
 if(-not $Wix) {$Wix=Join-Path $tools 'wix-msi-source\wix.dll'}
-foreach($tool in @($Minisign,$MakeNsis,$Wix)) {if(-not (Test-Path -LiteralPath $tool)) {throw "Build tool missing: $tool"}}
+$requiredTools=@()
+if($Phase -ne 'Service') {$requiredTools+=@($Minisign)}
+if($Phase -in @('All','Final')) {$requiredTools+=@($MakeNsis)}
+if($Phase -ne 'Final') {$requiredTools+=@($Wix)}
+foreach($tool in $requiredTools) {if(-not (Test-Path -LiteralPath $tool -PathType Leaf)) {throw "Build tool missing: $tool"}}
 if($Development) {
     $keys=Join-Path $root '.local\release-keys'
     New-Item -ItemType Directory -Force $keys | Out-Null
@@ -36,29 +56,35 @@ if($Development) {
         if($LASTEXITCODE) {throw 'Development signing key generation failed'}
     }
 }
-if(-not $SecretKey -or -not $PublicKey) {throw 'Provide release key files or explicitly use -Development'}
-if(-not (Test-Path $SecretKey) -or -not (Test-Path $PublicKey)) {throw 'Signing key file is missing'}
+if(-not $PublicKey -or -not (Test-Path -LiteralPath $PublicKey -PathType Leaf)) {throw 'Public signing key file is missing'}
+if(-not $detached -and (-not $SecretKey -or -not (Test-Path -LiteralPath $SecretKey -PathType Leaf))) {
+    throw 'Provide release key files or explicitly use -Development'
+}
 $publicLines=@(Get-Content -LiteralPath $PublicKey | Where-Object {$_ -and -not $_.StartsWith('untrusted comment:')} | ForEach-Object {[string]$_})
-if($publicLines.Count -ne 1) {throw 'Expected a Minisign public-key file'}
+if($publicLines.Count -ne 1 -or $publicLines[0] -cnotmatch '^[A-Za-z0-9+/=]{56}$') {throw 'Expected a Minisign public-key file'}
 $env:BITNET_RELEASE_PUBLIC_KEY=$publicLines[0]
 $triple=@{x86='i686-pc-windows-msvc';x64='x86_64-pc-windows-msvc';arm64='aarch64-pc-windows-msvc'}[$Arch]
 $clientPrograms=@('bitengine','bitctl','bitmaint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')
 $sourceRecord=Join-Path $root ".local\source-before-$Arch.json"
 $fingerprint=(& python "$PSScriptRoot\fingerprint-source.py" --write $sourceRecord) | ConvertFrom-Json
 if($LASTEXITCODE) {throw 'Cannot fingerprint application source'}
+$stage=if($PayloadDir) {[IO.Path]::GetFullPath($PayloadDir)} else {Join-Path $root "target\$triple\release"}
+if($PayloadDir) {
+    & python "$PSScriptRoot\native-package-payload.py" verify --platform windows --arch $Arch --source $stage
+    if($LASTEXITCODE) {throw 'Raw Windows release payload differs from the build handoff'}
+}
 if(-not $SkipBuild) {
     Push-Location $root
     try {
         & cargo build --locked --release --target $triple -p bitnet-runtime -p bitnet-cli -p bitnet-gui -p bitnet-desktop -p bitnet-tui -p bitnet-web --bins
         if($LASTEXITCODE) {throw 'Release binary build failed'}
     } finally {Pop-Location}
-    & python "$PSScriptRoot\fingerprint-source.py" --check $sourceRecord --write "$root\target\$triple\release\bitnet-build-source.json" | Out-Null
+    & python "$PSScriptRoot\fingerprint-source.py" --check $sourceRecord --write "$stage\bitnet-build-source.json" | Out-Null
     if($LASTEXITCODE) {throw 'Source changed while compiling release binaries'}
 } else {
-    & python "$PSScriptRoot\fingerprint-source.py" --check "$root\target\$triple\release\bitnet-build-source.json" | Out-Null
+    & python "$PSScriptRoot\fingerprint-source.py" --check "$stage\bitnet-build-source.json" | Out-Null
     if($LASTEXITCODE) {throw 'Existing binaries are not attested to the current source; rebuild without -SkipBuild'}
 }
-$stage=Join-Path $root "target\$triple\release"
 foreach($name in $clientPrograms) {if(-not (Test-Path "$stage\$name.exe")) {throw "Missing release binary: $name"}}
 & "$PSScriptRoot\check-windows-dependencies.ps1" -Directory $stage -Arch $Arch
 if(-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$stage\bitmaint.exe")).Contains($publicLines[0])) {
@@ -68,9 +94,10 @@ New-Item -ItemType Directory -Force $out | Out-Null
 $licenses=Join-Path $root "build\licenses\windows-$Arch"
 & python "$PSScriptRoot\generate-notices.py" --target $triple --output-dir $licenses --strict
 if($LASTEXITCODE) {throw 'Third-party notices generation failed'}
-& "$PSScriptRoot\build-windows-actions.ps1" -Arch $Arch
+if($Phase -in @('All','Clients')) {& "$PSScriptRoot\build-windows-actions.ps1" -Arch $Arch}
 function WixBuild([string]$Source,[string]$Output,[string[]]$Definitions) {
-    $args=@('build',$Source,'-arch',$Arch,'-o',$Output)+$Definitions
+    $args=@('build',$Source,'-arch',$Arch,'-o',$Output,'-pdbtype','none')
+    $args+=$Definitions
     if($Wix.EndsWith('.dll')) {& "$tools\dotnet-9.0.300\dotnet.exe" $Wix @args} else {& $Wix @args}
     if($LASTEXITCODE) {throw "MSI build failed: $Source"}
 }
@@ -99,13 +126,31 @@ function SignPackage([string]$Package) {
     & $Minisign -V -p $PublicKey -m $Package -x "$Package.minisig" *> $null
     if($LASTEXITCODE) {throw "Release artifact signature self-check failed: $Package"}
 }
-WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl"))
-SignPackage $service
-$clientDefinitions=$definitions+@('-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig",'-d',"ClientProgramFiles=$programFiles")
-WixBuild "$root\installers\windows\Client.wxs" $client ($clientDefinitions+@('-d','ClientScope=perUser','-d',"ClientProductCode=$(ProductCode 'client')"))
-WixBuild "$root\installers\windows\Client.wxs" $clientMachine ($clientDefinitions+@('-d','ClientScope=perMachine','-d',"ClientProductCode=$(ProductCode 'client-machine')"))
-SignPackage $client
-SignPackage $clientMachine
+if($Phase -in @('All','Service')) {
+    WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl"))
+    if($detached) {
+        Write-Output "Staged Windows Service MSI for detached signing: $service"
+        return
+    }
+    SignPackage $service
+}
+if($detached) {
+    $importDir=if($Phase -eq 'Final') {$out} else {Join-Path $root "build\windows-signed-inputs-$Arch-$([Guid]::NewGuid().ToString('N'))"}
+    & python "$PSScriptRoot\native-package-payload.py" import-signed --platform windows --arch $Arch --version $Version --phase ($Phase.ToLowerInvariant()) --source $SignedInputsDir --output $importDir --minisign $Minisign --public-key $PublicKey
+    if($LASTEXITCODE) {throw 'The signed Windows assembly inputs could not be verified'}
+    $service=Join-Path $importDir "BitNet-$Version-windows-$Arch-Service.msi"
+}
+if($Phase -in @('All','Clients')) {
+    $clientDefinitions=$definitions+@('-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig",'-d',"ClientProgramFiles=$programFiles")
+    WixBuild "$root\installers\windows\Client.wxs" $client ($clientDefinitions+@('-d','ClientScope=perUser','-d',"ClientProductCode=$(ProductCode 'client')"))
+    WixBuild "$root\installers\windows\Client.wxs" $clientMachine ($clientDefinitions+@('-d','ClientScope=perMachine','-d',"ClientProductCode=$(ProductCode 'client-machine')"))
+    if($detached) {
+        Write-Output "Staged Windows Client MSIs for detached signing: $out"
+        return
+    }
+    SignPackage $client
+    SignPackage $clientMachine
+}
 & "$PSScriptRoot\inspect-windows-packages.ps1" -Directory $out
 $setup=Join-Path $out "BitNetSetup-$Version-windows-$Arch.exe"
 $setupDefinitions=@(
@@ -136,10 +181,23 @@ $payloadBytes=[Text.Encoding]::ASCII.GetBytes(($payloadHashes -join ':'))
 $payloadHash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($payloadBytes))
 & $MakeNsis /INPUTCHARSET UTF8 "/DSTAGE=$portable" "/DOUTPUT=$portableExe" "/DPAYLOAD_ID=$Version-$Arch-$payloadHash" "$root\installers\windows\Portable.nsi"
 if($LASTEXITCODE) {throw 'NSIS portable wrapper build failed'}
-foreach($asset in @($setup,$zip,$portableExe)) {
-    SignPackage $asset
-}
+if(-not $detached) {foreach($asset in @($setup,$zip,$portableExe)) {SignPackage $asset}}
 @($service,$client,$clientMachine,$setup,$zip,$portableExe) | ForEach-Object {$item=Get-Item $_; "{0}  {1}" -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLowerInvariant(),$item.Name} | Set-Content -Encoding ascii "$out\SHA256SUMS"
 Copy-Item -LiteralPath "$stage\bitnet-build-source.json" -Destination "$out\build-source.json"
-@{version=$Version;arch=$Arch;target=$triple;rustc=(& rustc --version --verbose) -join "`n";development=[bool]$Development;renderer='vello-cpu';mcp_bridge_included=$true;public_key=$publicLines[0];source_sha256=$fingerprint.source_sha256;wix_source='7.0.0/b8977d6f88e7b68e000bac226a2814f236770570';static_crt_imports_checked=$true;installation_tested=$false} | ConvertTo-Json | Set-Content -Encoding utf8 "$out\build-info.json"
-Write-Output "Built and signature-checked Windows packages: $out. Nothing was installed."
+$buildInfo=@{
+    version=$Version; os='windows'; arch=$Arch; profile='full'; target=$triple
+    rustc=(& rustc --version --verbose) -join "`n"
+    development=[bool]$Development; renderer='vello-cpu'; mcp_bridge_included=$true
+    public_key=$publicLines[0]; source_sha256=$fingerprint.source_sha256
+    wix_source='7.0.0/b8977d6f88e7b68e000bac226a2814f236770570'
+    static_crt_imports_checked=$true; installation_tested=$false
+}
+if($PayloadDir) {
+    $buildInfo.native_payload_sha256=(Get-FileHash -LiteralPath "$stage\native-payload.json" -Algorithm SHA256).Hash.ToLowerInvariant()
+}
+$buildInfo | ConvertTo-Json | Set-Content -Encoding utf8 "$out\build-info.json"
+if($detached) {
+    Write-Output "Assembled Windows packages for detached final signing: $out"
+} else {
+    Write-Output "Built and signature-checked Windows packages: $out. Nothing was installed."
+}

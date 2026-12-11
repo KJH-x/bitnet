@@ -2,7 +2,9 @@
 
 BitNet 用同一个认证引擎服务图形、终端和命令行用户。GUI、TUI、CLI 和 Web 日志查看器分别启动并通过现有 IPC 请求数据。引擎负责认证状态、权限、凭据和日志持久化。终端按键、浏览器请求以及界面刷新均使用现有的命令和回复类型。
 
-Linux Lite 提供终端界面、CLI 和按需 Web 日志查看器。GUI、托盘和 Iced MCP 随 Full 分发。Lite 的个人归档与旧 systemd 服务开发 DEB 分别生成。
+Linux Lite 提供终端界面、CLI 和按需 Web 日志查看器。GUI、托盘和 Iced MCP 随 Full 分发。Full 的 TUI 和 Web 日志查看器从 0.2.8 起由 core DEB 提供。Lite 的个人归档与旧 systemd 服务开发 DEB 分别生成。
+
+CLI 的 `bitctl login-once --username <校园账号>` 通过隐藏输入读取密码。脚本可用 `--password-stdin --yes`。引擎按本次确认的网络绑定发起认证，保留已登录会话和已保存账号。
 
 ## 桌面工作区
 
