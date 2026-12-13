@@ -14,7 +14,7 @@ struct AdapterRow<'a> {
     permission: Option<bool>,
 }
 
-fn adapter_tier(interface: &NetworkInterface) -> u8 {
+pub(super) fn adapter_tier(interface: &NetworkInterface) -> u8 {
     let mut addresses = interface.ipv4.iter().chain(interface.gateway.iter());
     if addresses.clone().any(|ip| ip.octets()[0] == 10) {
         0
@@ -230,7 +230,7 @@ impl App {
             NetworkSection::RuleEditor => NetworkSection::Rules,
             other => other,
         };
-        let tabs = if self.show_advanced {
+        let tabs = {
             [
                 NetworkSection::Adapters,
                 NetworkSection::Profiles,
@@ -238,8 +238,6 @@ impl App {
                 NetworkSection::Ipv6,
             ]
             .as_slice()
-        } else {
-            [NetworkSection::Adapters].as_slice()
         };
         let mut navigation = row![].spacing(d.space.xs);
         for &tab in tabs {

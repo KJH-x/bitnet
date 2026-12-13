@@ -44,9 +44,6 @@ impl App {
         let compact = size.height < 420.0;
         let d = design::get();
         for tab in SettingsTab::ALL {
-            if tab.requires_advanced() && !self.show_advanced {
-                continue;
-            }
             let selected = self.settings_tab == tab;
             tabs = tabs.push(
                 button(text(tab.label(self)).size(d.typography.body))
@@ -214,7 +211,7 @@ impl App {
 
         let mut sections: Vec<Element<'_, Message>> = vec![interface.into(), behaviour.into()];
 
-        if self.show_advanced {
+        {
             let mut startup = column![
                 text(self.t("桌面客户端启动行为", "Desktop startup")).font(design::family_medium()),
                 checkbox(self.draft.settings.gui_autostart)
@@ -271,17 +268,6 @@ impl App {
                 checkbox(self.draft.settings.notify_errors)
                     .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
                     .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value)),
-            ]
-            .spacing(d.space.xs)
-            .into(),
-        );
-
-        sections.push(
-            column![
-                text(self.t("高级", "Advanced")).font(design::family_medium()),
-                checkbox(self.show_advanced)
-                    .label(self.t("显示高级设置", "Show advanced settings"))
-                    .on_toggle(Message::ShowAdvancedChanged),
             ]
             .spacing(d.space.xs)
             .into(),
@@ -564,7 +550,7 @@ impl App {
         );
         let mut details =
             column![pair(self.t("桌面客户端", "Desktop client"), APP_VERSION)].spacing(7);
-        if self.show_advanced {
+        {
             details = details
                 .push(pair(
                     self.t("当前后台引擎", "Connected engine"),

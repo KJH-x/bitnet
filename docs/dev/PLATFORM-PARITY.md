@@ -30,7 +30,7 @@
 | 凭据 | DPAPI 和独立的 Windows 服务身份 | 桌面依赖 Secret Service 与 `secret-tool`，系统依赖 systemd 的 LoadCredential。轻量环境缺会话密钥环时，账户保存能力受限 | 使用 Keychain 与系统 broker。Finder 初次运行、跨包升级后账户可用性及签名身份仍待原生验证 |
 | 更新 | 支持签名 MSI；全用户安装经发行页的已签名 Setup 更新，`ClientMachine.msi` 作为独立资产供安装与回退；满足条件的个人模式有无需提权的自动安装 | 应用内只识别 DEB 差分渠道，维护程序调用 `dpkg`。RPM、AppImage、Nix 和 tar 缺原渠道安装路径 | 应用内识别 PKG，需管理员。DMG 拖入或仅装客户端且没有特权助手时，应用内安装入口受限 |
 
-高级设置在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
+软件设置的更新页在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
 
 ## 支持等级矩阵（按架构）
 

@@ -1,4 +1,5 @@
 mod networks;
+mod panels;
 mod settings;
 
 #[cfg(test)]
@@ -825,7 +826,7 @@ impl App {
                         top: 0.0,
                         right: d.content.pad,
                         bottom: 46.0,
-                        left: if d.nav.mode == "topbar" {
+                        left: if self.page == Page::Dashboard || d.nav.mode == "topbar" {
                             d.content.pad
                         } else {
                             d.nav.width + d.content.pad
@@ -877,11 +878,20 @@ impl App {
     }
 
     fn notice_banner(&self) -> Option<Element<'_, Message>> {
+        if self.compact_dashboard()
+            && !self.first_use()
+            && self.snapshot_current
+            && self.connection_error.is_none()
+            && self.notice.as_ref().is_none_or(|(error, _)| !error)
+        {
+            // Compact mode has an inline acknowledgement in the metric row.
+            return None;
+        }
         let activity = if self.connecting {
             Some(self.t("正在连接本机引擎…", "Connecting to the local engine…"))
         } else if self.busy {
             Some(self.t("正在处理…", "Working…"))
-        } else if preview_only() {
+        } else if preview_only() && self.page != Page::Dashboard {
             Some(self.t("模拟模式 · 仅使用测试数据", "Simulation · test data only"))
         } else {
             None
@@ -938,10 +948,10 @@ impl App {
 
     fn nav_selected(&self, page: Page) -> bool {
         page == self.page
-            || (page == Page::Status
+            || (page == Page::Dashboard
                 && matches!(
                     self.page,
-                    Page::Health | Page::Statistics | Page::Diagnostics
+                    Page::Status | Page::Health | Page::Statistics | Page::Diagnostics
                 ))
     }
 
@@ -1143,8 +1153,16 @@ impl App {
     }
 
     fn workspace_body(&self, d: &design::Design) -> Element<'_, Message> {
-        let mut content = column![self.page_header(d)].spacing(d.content.gap);
+        let heading = activity::divider(
+            self.page_header(d),
+            self.diagnostics_running && self.page == Page::Diagnostics
+                || self.page == Page::Settings && self.settings_actions.checking_update()
+                || self.busy,
+            Color::from_rgb8(110, 139, 255),
+        );
+        let mut content = column![heading].spacing(d.content.gap);
         content = content.push(match self.page {
+            Page::Dashboard => self.home(),
             Page::Status | Page::Health | Page::Statistics | Page::Diagnostics => {
                 responsive(|size| self.connection_workspace(size)).into()
             }
@@ -1172,6 +1190,9 @@ impl App {
 
     fn main_shell(&self) -> Element<'_, Message> {
         let d = design::get();
+        if self.page == Page::Dashboard {
+            return self.home();
+        }
         let body = self.workspace_body(d);
         if d.nav.mode == "topbar" {
             column![self.topbar(d), Self::rule(false), body]
@@ -1204,9 +1225,6 @@ impl App {
             Page::Statistics,
             Page::Diagnostics,
         ] {
-            if page.requires_advanced() && !self.show_advanced {
-                continue;
-            }
             let selected = page == self.page;
             navigation = navigation.push(
                 button(text(page.tab_label(self.english())).size(d.typography.body))
@@ -1783,7 +1801,7 @@ impl App {
             if let Some(adapter) = self
                 .snapshot
                 .as_ref()
-                .filter(|snapshot| self.show_advanced && ipv6_maintenance_available(snapshot))
+                .filter(|snapshot| ipv6_maintenance_available(snapshot))
                 .and_then(ipv6_adapter)
                 .filter(|adapter| ipv6_maintenance_target(adapter).is_some())
             {
@@ -2295,7 +2313,7 @@ impl App {
                 maintenance(MaintenanceAction::Repair, true),
                 design::flat_button,
             )];
-            if self.show_advanced {
+            {
                 actions = actions.push(control(
                     self.t("卸载后台", "Remove service"),
                     maintenance(MaintenanceAction::ServiceRemove { purge: false }, true),
@@ -2303,7 +2321,7 @@ impl App {
                 ));
             }
             actions
-        } else if self.show_advanced {
+        } else if known {
             row![control(
                 self.t("安装服务", "Install service"),
                 maintenance(MaintenanceAction::ServiceInstall, known),
@@ -2328,7 +2346,7 @@ impl App {
         } else {
             text(self.t("未运行", "Not running")).into()
         },];
-        if self.show_advanced {
+        {
             run = run.push(control(
                 self.t("停止后台", "Stop service"),
                 maintenance(MaintenanceAction::ServiceStop, installed && known),
@@ -2404,7 +2422,7 @@ impl App {
             ),
         ]
         .spacing(d.card.gap);
-        if self.show_advanced {
+        {
             rows = rows.push(labelled_row(
                 self.t("开机启动", "Start at boot"),
                 boot.spacing(d.space.sm)

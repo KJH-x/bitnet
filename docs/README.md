@@ -14,6 +14,7 @@
 | 文档 | 内容 | 维护时机 |
 | --- | --- | --- |
 | [`dev/ARCHITECTURE.md`](dev/ARCHITECTURE.md) | 架构与安全边界：进程模型、统一接口、网络与凭据、本地通信、发布原则，以及各 crate 的**关键接口契约** | 进程/模块边界、接口签名、安全约束变化时 |
+| [`dev/UI-030-LAYOUT.md`](dev/UI-030-LAYOUT.md) | 桌面看板、紧凑面板与等待动画 | 桌面布局或数据源变化时 |
 | [`dev/FRONTENDS.md`](dev/FRONTENDS.md) | GUI / TUI / CLI / Web 四个前端的职责、交互与生命周期、绘制后端 | 页面结构、按键、前端行为变化时 |
 | [`dev/RELEASE.md`](dev/RELEASE.md) | 构建、签名与分发：版本策略、打包脚本、产物命名、Minisign 与校验、平台产物 | 每次发包；版本号与产物名必须与此处一致 |
 | [`dev/UPDATES.md`](dev/UPDATES.md) | 安装维护与签名更新：维护动作清单、离线包验签、更新清单、回滚 | 维护动作或更新流程变化时 |

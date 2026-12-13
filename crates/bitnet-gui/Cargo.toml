@@ -1,4 +1,5 @@
 [package]
+default-run = "bitnet-gui"
 name = "bitnet-gui"
 version.workspace = true
 edition.workspace = true
@@ -31,3 +32,11 @@ iced = { git = "https://github.com/iced-rs/iced.git", rev = "bb97596ddb79c23de7a
 [[bin]]
 name = "bitnet-gui"
 path = "src/main.rs"
+
+[features]
+panel-preview = []
+
+[[bin]]
+required-features = ["panel-preview"]
+name = "panel-preview"
+path = "src/bin/panel_preview.rs"

@@ -1,5 +1,13 @@
 # 实现与验收状态
 
+## 0.3 桌面界面实验分支
+
+[桌面布局](UI-030-LAYOUT.md) 适用于 experiment/ui-0.3.0。Windows x64 本地验证覆盖 GUI、桌面组件和运行时，161 项测试通过。Cargo 格式检查、GUI 全功能 Clippy 严格检查与调试构建通过。
+
+Vello CPU 渲染覆盖中文深色、英文浅色各 14 个场景。Windows 隔离模拟引擎与真实客户端通过 Iced MCP 检查 16 个窗口状态，覆盖看板切换、管理页导航、连接详情、诊断、登录、注销确认和取消。取消后窗口恢复 320×224，模拟会话保持在线。
+
+待验证范围包括 Linux、macOS 原生窗口、真实校园网认证及多显示器跨 DPI 切换。
+
 ## 0.2.9 预发布
 
 标签为 `v0.2.9`。矩阵包括 Windows x64、x86、ARM64，Linux Full amd64、arm64，以及 macOS Intel、Apple Silicon。Linux 的 OpenSSL 静态链接和 macOS 的系统 shell、许可审计由分支检查覆盖。

@@ -238,9 +238,9 @@ impl Default for Typography {
             family: "BitNet Han Sans SC".into(),
             family_medium: "BitNet Han Sans SC Medium".into(),
             brand: 19.0,
-            page_title: 21.0,
+            page_title: 18.0,
             section_title: 14.0,
-            body: 14.0,
+            body: 13.0,
             meta: 12.0,
             nav: 14.0,
             line_height: 1.45,
@@ -251,13 +251,13 @@ impl Default for Typography {
 impl Default for Nav {
     fn default() -> Self {
         Self {
-            mode: "sidebar".into(),
+            mode: "topbar".into(),
             width: 168.0,
             item_height: 34.0,
             item_pad_x: 4.0,
             item_pad_y: 7.0,
             brand_size: 19.0,
-            label_size: 14.0,
+            label_size: 13.0,
             selected: "bar".into(),
             brand_gap: 18.0,
             section_gap: 10.0,
@@ -284,8 +284,8 @@ impl Default for Header {
 impl Default for Content {
     fn default() -> Self {
         Self {
-            pad: 20.0,
-            gap: 12.0,
+            pad: 12.0,
+            gap: 8.0,
             max_width: 0.0,
         }
     }
@@ -294,9 +294,9 @@ impl Default for Content {
 impl Default for Card {
     fn default() -> Self {
         Self {
-            pad: 14.0,
+            pad: 10.0,
             border: 1.0,
-            radius: 0.0,
+            radius: 5.0,
             tone: "surface".into(),
             gap: 10.0,
         }

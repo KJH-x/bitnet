@@ -389,7 +389,6 @@ impl App {
         if stack_reset {
             let prior = self.ipv6_repair.attempted.as_ref()?.ipv6_target()?;
             return (cfg!(windows)
-                && self.show_advanced
                 && report.local_stack_suspected
                 && report.target.as_ref() == Some(prior)
                 && matches!(

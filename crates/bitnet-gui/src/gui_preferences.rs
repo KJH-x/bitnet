@@ -1,7 +1,6 @@
 use bitnet_core::{AppError, ErrorCode, Scope};
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "gui-preferences.json";
 const DIRECTORY: &str = "desktop";
 const GEOMETRY_FILE: &str = "window-geometry.json";
 
@@ -29,9 +28,17 @@ impl Geometry {
         }
     }
 
+    pub(crate) fn compact(self) -> bool {
+        self.page == Some(super::Page::Dashboard)
+            && self.size.0.round() == 320.
+            && self.size.1.round() == 224.
+    }
+
     pub(crate) fn apply(self, settings: &mut iced::window::Settings) {
         let (width, height) = self.size;
-        if (840.0..=8192.0).contains(&width) && (600.0..=8192.0).contains(&height) {
+        if (840.0..=8192.0).contains(&width)
+            && (settings.min_size.map_or(600., |s| s.height)..=8192.0).contains(&height)
+        {
             settings.size = iced::Size::new(width, height);
         }
         if let Some((x, y)) = self.position {
@@ -75,30 +82,4 @@ pub(crate) fn save_geometry(geometry: Geometry) -> Result<(), AppError> {
         .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode window geometry"))?;
     bitnet_platform::prepare_private_directory(&directory)?;
     bitnet_platform::write_private_file(&directory.join(GEOMETRY_FILE), &data)
-}
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Preferences {
-    show_advanced: bool,
-}
-
-pub(crate) fn show_advanced() -> bool {
-    bitnet_platform::paths(Scope::User)
-        .ok()
-        .and_then(|paths| {
-            bitnet_platform::read_private_file(&paths.data_dir.join(DIRECTORY).join(FILE)).ok()?
-        })
-        .and_then(|data| serde_json::from_slice::<Preferences>(&data).ok())
-        .unwrap_or_default()
-        .show_advanced
-}
-
-pub(crate) fn set_show_advanced(show_advanced: bool) -> Result<(), AppError> {
-    let paths = bitnet_platform::paths(Scope::User)?;
-    let directory = paths.data_dir.join(DIRECTORY);
-    let encoded = serde_json::to_vec(&Preferences { show_advanced })
-        .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode desktop preferences"))?;
-    bitnet_platform::prepare_private_directory(&directory)?;
-    bitnet_platform::write_private_file(&directory.join(FILE), &encoded)
 }
