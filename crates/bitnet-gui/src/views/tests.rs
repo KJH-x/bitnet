@@ -321,7 +321,9 @@ async fn render_client_surfaces() {
                 },
             );
             assert_eq!(bytes.len(), (w * h * 4) as usize);
-            assert!(bytes.chunks_exact(4).any(|pixel| pixel != &bytes[..4]));
+            let (pixels, remainder) = bytes.as_chunks::<4>();
+            assert!(remainder.is_empty());
+            assert!(pixels.iter().any(|pixel| pixel != &pixels[0]));
             if std::env::var_os("BITNET_UI_SNAPSHOTS").is_some() {
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../.local/ui030/live");
