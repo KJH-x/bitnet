@@ -10,7 +10,7 @@ pub(crate) struct Geometry {
     size: (f32, f32),
     maximized: bool,
     #[serde(default)]
-    pub(crate) page: Option<super::Page>,
+    compact: bool,
 }
 
 impl Geometry {
@@ -18,25 +18,23 @@ impl Geometry {
         position: Option<iced::Point>,
         size: iced::Size,
         maximized: bool,
-        page: super::Page,
+        compact: bool,
     ) -> Self {
         Self {
             position: position.map(|position| (position.x, position.y)),
             size: (size.width, size.height),
             maximized,
-            page: Some(page),
+            compact,
         }
     }
 
     pub(crate) fn compact(self) -> bool {
-        self.page == Some(super::Page::Dashboard)
-            && self.size.0.round() == 320.
-            && self.size.1.round() == 224.
+        self.compact
     }
 
     pub(crate) fn apply(self, settings: &mut iced::window::Settings) {
         let (width, height) = self.size;
-        if (840.0..=8192.0).contains(&width)
+        if (settings.min_size.map_or(860., |s| s.width)..=8192.0).contains(&width)
             && (settings.min_size.map_or(600., |s| s.height)..=8192.0).contains(&height)
         {
             settings.size = iced::Size::new(width, height);
@@ -66,7 +64,7 @@ pub(crate) fn save_geometry(geometry: Geometry) -> Result<(), AppError> {
         match read_geometry() {
             Some(previous) => Geometry {
                 maximized: true,
-                page: geometry.page,
+                compact: geometry.compact,
                 ..previous
             },
             None => Geometry {

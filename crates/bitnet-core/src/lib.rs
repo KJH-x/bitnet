@@ -1146,6 +1146,8 @@ pub struct Snapshot {
     pub retry_count: u32,
     pub network_generation: u64,
     pub sequence: u64,
+    #[serde(default)]
+    pub history_cursor: i64,
     pub capabilities: Vec<String>,
     pub service: ServiceStatus,
 }
@@ -1172,6 +1174,7 @@ impl Snapshot {
             retry_count: 0,
             network_generation: 0,
             sequence: 0,
+            history_cursor: 0,
             capabilities: vec![
                 "accounts".into(),
                 "rules".into(),
@@ -1287,6 +1290,9 @@ pub enum Command {
     },
     History {
         limit: u32,
+    },
+    HistorySince {
+        after_id: i64,
     },
     HistoryBefore {
         limit: u32,

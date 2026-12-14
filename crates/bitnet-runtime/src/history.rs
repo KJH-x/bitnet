@@ -69,11 +69,21 @@ impl History {
         self.db.execute("DELETE FROM events WHERE at<?1 OR id < (SELECT COALESCE(MAX(id),0)-20000 FROM events)",[before]).map_err(db_error)?;
         Ok(())
     }
+    pub fn last_insert_id(&self) -> i64 {
+        self.db.last_insert_rowid()
+    }
+
+    pub fn since(&self, after: i64) -> Result<Vec<HistoryEvent>, AppError> {
+        self.query("SELECT id,at,kind,message,account,duration_ms,details FROM events WHERE id > ?2 ORDER BY id ASC LIMIT ?1", 30, after)
+    }
     pub fn recent(&self, limit: u32) -> Result<Vec<HistoryEvent>, AppError> {
         self.recent_before(limit, i64::MAX)
     }
     pub fn recent_before(&self, limit: u32, before_id: i64) -> Result<Vec<HistoryEvent>, AppError> {
-        let mut statement=self.db.prepare("SELECT id,at,kind,message,account,duration_ms,details FROM events WHERE id < ?2 ORDER BY id DESC LIMIT ?1").map_err(db_error)?;
+        self.query("SELECT id,at,kind,message,account,duration_ms,details FROM events WHERE id < ?2 ORDER BY id DESC LIMIT ?1",limit,before_id)
+    }
+    fn query(&self, sql: &str, limit: u32, before_id: i64) -> Result<Vec<HistoryEvent>, AppError> {
+        let mut statement = self.db.prepare(sql).map_err(db_error)?;
         let rows = statement
             .query_map(params![limit.clamp(1, 1000), before_id], |r| {
                 Ok(HistoryEvent {
@@ -142,6 +152,24 @@ mod tests {
         let mut value = [0];
         file.read_exact(&mut value).unwrap();
         assert_eq!(&value, b"v");
+    }
+
+    #[test]
+    fn history_since_delivers_bursts_without_gaps() {
+        let h = History::open(Path::new(":memory:")).unwrap();
+        for _ in 0..65 {
+            h.record("network_change", "changed", None, None).unwrap();
+        }
+        let mut cursor = 0;
+        for expected in [30, 30, 5, 0] {
+            let batch = h.since(cursor).unwrap();
+            assert_eq!(batch.len(), expected);
+            for event in batch {
+                cursor += 1;
+                assert_eq!(event.id, cursor);
+            }
+        }
+        assert_eq!(cursor, h.last_insert_id());
     }
 
     #[test]

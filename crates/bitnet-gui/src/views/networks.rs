@@ -138,7 +138,7 @@ fn fitted_text<'a>(value: impl ToString, size: f32) -> Element<'a, Message> {
     .into()
 }
 
-fn section_label(section: NetworkSection, english: bool) -> &'static str {
+pub(super) fn section_label(section: NetworkSection, english: bool) -> &'static str {
     match (section, english) {
         (NetworkSection::Adapters, false) => "选择网卡",
         (NetworkSection::Adapters, true) => "Adapters",
@@ -224,66 +224,26 @@ fn column_label_start<'a>(label: &'a str, width: f32) -> Element<'a, Message> {
 
 impl App {
     pub(super) fn networks_workspace(&self, size: Size) -> Element<'_, Message> {
-        let d = design::get();
-        let english = self.english();
-        let section = match self.network_section {
-            NetworkSection::RuleEditor => NetworkSection::Rules,
-            other => other,
-        };
-        let tabs = {
-            [
-                NetworkSection::Adapters,
-                NetworkSection::Profiles,
-                NetworkSection::Rules,
-                NetworkSection::Ipv6,
-            ]
-            .as_slice()
-        };
-        let mut navigation = row![].spacing(d.space.xs);
-        for &tab in tabs {
-            let selected = section == tab;
-            navigation = navigation.push(
-                button(text(section_label(tab, english)).size(d.typography.body))
-                    .on_press_maybe((!selected).then_some(Message::NetworkTab(tab)))
-                    .padding([d.space.xs, d.space.sm])
-                    .style(design::nav_button(selected)),
-            );
-        }
-        let body = match self.network_section {
+        match self.network_section {
             NetworkSection::Adapters => self.adapter_page(size),
             NetworkSection::Profiles => self.profile_page(size),
             NetworkSection::Rules => self.rule_page(size),
             NetworkSection::RuleEditor => self.rule_editor(),
             NetworkSection::Ipv6 => self.ipv6_page(size),
-        };
-        navigation = navigation.push(Space::new().width(Length::Fill));
-        if section == NetworkSection::Adapters {
-            if let Some(toggle) = self.alternate_adapter_toggle() {
-                navigation = navigation.push(toggle);
-            }
-            navigation = navigation.push(super::ips_eye_button(self.ips_revealed));
         }
-        column![navigation.align_y(alignment::Vertical::Center), body]
-            .spacing(d.content.gap)
-            .into()
+    }
+
+    pub(super) fn adapter_tools(&self) -> Element<'_, Message> {
+        let mut tools = row![].spacing(6).align_y(alignment::Vertical::Center);
+        if let Some(toggle) = self.alternate_adapter_toggle() {
+            tools = tools.push(toggle);
+        }
+        tools.push(super::ips_eye_button(self.ips_revealed)).into()
     }
 
     fn alternate_adapter_toggle(&self) -> Option<Element<'_, Message>> {
         let snapshot = self.snapshot.as_ref()?;
-        let saved = snapshot.settings.interface_id.as_deref();
-        let active = snapshot
-            .active_binding
-            .as_ref()
-            .map(|binding| binding.interface_id.as_str());
-        let count = snapshot
-            .interfaces
-            .iter()
-            .filter(|adapter| {
-                is_alternate_adapter(adapter)
-                    && Some(adapter.id.as_str()) != saved
-                    && Some(adapter.id.as_str()) != active
-            })
-            .count();
+        let count = alternate_count(snapshot);
         let label = if self.alternate_adapters {
             self.t("隐藏备选网卡", "Hide other adapters")
         } else {
@@ -292,12 +252,12 @@ impl App {
         (count > 0).then(|| {
             button(
                 text(format!("{label} ({count})"))
-                    .size(design::get().typography.body)
+                    .size(12)
                     .height(Length::Fill)
                     .align_y(alignment::Vertical::Center),
             )
             .on_press(Message::ToggleAlternateAdapters)
-            .height(Length::Fixed(32.0))
+            .height(super::TOOLBAR_HEIGHT)
             .padding([0, 12])
             .style(design::flat_button)
             .into()
@@ -473,7 +433,14 @@ impl App {
         let dns = item.dns.first().filter(|_| network.connected);
         let ip = ip.map(|ip| ip.to_string());
         let ip_width = ip.as_ref().map_or(0.0, |ip| {
-            ip.len() as f32 * (d.typography.meta * 0.7) + 12.0 + d.space.sm
+            (if self.ips_revealed {
+                ip.len()
+            } else {
+                super::IPV4_CHIP_TEXT.len()
+            }) as f32
+                * (d.typography.meta * 0.7)
+                + 12.0
+                + d.space.sm
         });
         let name_text = tooltip(
             container(
@@ -831,7 +798,7 @@ impl App {
                             interface: target.clone(),
                         }))
                     }))
-                    .style(design::danger_outline),
+                    .style(design::flat_button),
             );
             actions = actions.push(
                 action_button(self.t("重启 IPv6", "Restart IPv6"), width)
@@ -1043,6 +1010,23 @@ impl App {
         )
         .into()
     }
+}
+
+pub(super) fn alternate_count(snapshot: &Snapshot) -> usize {
+    let saved = snapshot.settings.interface_id.as_deref();
+    let active = snapshot
+        .active_binding
+        .as_ref()
+        .map(|binding| binding.interface_id.as_str());
+    snapshot
+        .interfaces
+        .iter()
+        .filter(|adapter| {
+            is_alternate_adapter(adapter)
+                && Some(adapter.id.as_str()) != saved
+                && Some(adapter.id.as_str()) != active
+        })
+        .count()
 }
 
 #[cfg(test)]

@@ -9,7 +9,7 @@ The GUI embeds two subsets of Adobe Source Han Sans SC 2.001 from upstream relea
 | `BitNetHanSansSC-Medium-3755.otf` | `BitNet Han Sans SC Medium` | Medium, 500 |
 
 Both files contain ASCII, Latin-1, punctuation, arrows, fullwidth forms and GB2312
-level-one characters. The GUI adds them to Iced's font database. System fonts
+level-one characters, plus the UI glyphs `浏●▶▼`. The GUI adds them to Iced's font database. System fonts
 provide the remaining characters.
 
 Subsetting changes the original fonts. The primary family, full and PostScript

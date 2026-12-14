@@ -2011,7 +2011,9 @@ impl Preview {
                 screen: Screen::from_env(),
                 requested: false,
                 counterpart: None,
-                previous: None,
+                previous: (std::env::var("BITNET_PREVIEW_FROM").as_deref()
+                    == Ok("dash-probe-unknown"))
+                .then_some(Screen::DashProbeUnknown),
                 capture: capturing(),
                 masked: false,
             },

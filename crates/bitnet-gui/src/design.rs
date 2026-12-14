@@ -572,24 +572,6 @@ pub fn solid(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
-pub fn danger_solid(theme: &Theme, status: button::Status) -> button::Style {
-    let design = get();
-    let danger = color(&set(theme).danger);
-    let mut style = button::Style {
-        text_color: Color::WHITE,
-        background: Some(Background::Color(danger)),
-        border: Border {
-            radius: design.card.radius.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    };
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(danger.scale_alpha(0.85)));
-    }
-    style
-}
-
 /// Navigation item: flat text, no radius. Selected state is driven by the
 /// `nav.selected` token (`fill`, `bar` or `underline`).
 pub fn nav_button(selected: bool) -> impl Fn(&Theme, button::Status) -> button::Style + 'static {
@@ -707,32 +689,15 @@ pub fn danger_outline(theme: &Theme, status: button::Status) -> button::Style {
         ..button::Style::default()
     };
     if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(tone.scale_alpha(0.12)));
+        style.border.width = if matches!(status, button::Status::Pressed) {
+            2.
+        } else {
+            1.5
+        };
     }
     if matches!(status, button::Status::Disabled) {
         style.text_color = tone.scale_alpha(0.55);
         style.border.color = tone.scale_alpha(0.4);
-    }
-    style
-}
-
-pub fn danger_text(theme: &Theme, status: button::Status) -> button::Style {
-    let tone = color(&set(theme).danger);
-    let mut style = button::Style {
-        text_color: tone,
-        background: None,
-        border: Border {
-            color: line(theme),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..button::Style::default()
-    };
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(tone.scale_alpha(0.12)));
-    }
-    if matches!(status, button::Status::Disabled) {
-        style.text_color = muted(theme);
     }
     style
 }
@@ -796,7 +761,10 @@ pub fn family_medium() -> iced::Font {
     let name = get().typography.family_medium.as_str();
     match name {
         "" => family(),
-        "BitNet Han Sans SC Medium" => iced::Font::new("BitNet Han Sans SC Medium"),
+        "BitNet Han Sans SC Medium" => iced::Font {
+            weight: iced::font::Weight::Medium,
+            ..iced::Font::new("BitNet Han Sans SC Medium")
+        },
         "DengXian" => iced::Font::new("DengXian"),
         "Microsoft YaHei UI" => iced::Font::new("Microsoft YaHei UI"),
         _ => family(),

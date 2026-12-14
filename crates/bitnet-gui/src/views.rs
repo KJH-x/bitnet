@@ -1,5 +1,9 @@
+mod viewers;
+const NARROW: u32 = 548;
+const WIDE: u32 = 812;
 mod networks;
 mod panels;
+mod reveal;
 mod settings;
 
 #[cfg(test)]
@@ -13,10 +17,7 @@ use bitnet_core::{
 use iced::{
     advanced::{layout, mouse, renderer, widget::Tree, Layout, Widget},
     alignment,
-    widget::{
-        button, checkbox, column, container, pick_list, responsive, row, stack, text, text_input,
-        Space,
-    },
+    widget::{button, checkbox, column, container, pick_list, row, stack, text, text_input, Space},
     Background, Border, Color, Length, Rectangle, Size,
 };
 
@@ -117,18 +118,26 @@ fn eye_button<'a>(open: bool) -> Element<'a, Message> {
     .into()
 }
 
+const TOOLBAR_HEIGHT: f32 = 26.;
+fn toolbar_control<'a>(
+    body: impl Into<Element<'a, Message>>,
+    width: f32,
+    msg: Message,
+) -> Element<'a, Message> {
+    button(container(body).center(Length::Fill))
+        .width(width)
+        .height(TOOLBAR_HEIGHT)
+        .padding(0)
+        .style(design::flat_button)
+        .on_press(msg)
+        .into()
+}
 fn ips_eye_button<'a>(open: bool) -> Element<'a, Message> {
-    icon_button(
-        iced::widget::canvas(EyeIcon { open })
-            .width(Length::Fixed(15.0))
-            .height(Length::Fixed(15.0))
-            .into(),
+    toolbar_control(
+        iced::widget::canvas(EyeIcon { open }).width(16).height(16),
+        TOOLBAR_HEIGHT,
         Message::ToggleIps,
-        32.0,
     )
-    .height(Length::Fixed(32.0))
-    .style(design::flat_button)
-    .into()
 }
 
 struct TrashIcon;
@@ -285,13 +294,12 @@ fn ipv6_chip<'a>(
     presentation: Ipv6AddressPresentation,
 ) -> Element<'a, Message> {
     let d = design::get();
-    let shown = if revealed || value == "—" {
-        value.to_string()
-    } else {
-        "•".repeat(IPV6_CHIP_TEXT.len())
-    };
+    if !revealed {
+        return sized_chip(value, false, true, true);
+    }
+    let shown = value.to_owned();
     let role = ipv6_presentation_role(presentation);
-    container(
+    let chip: Element<'a, Message> = container(
         text(shown)
             .size(d.typography.meta)
             .wrapping(text::Wrapping::None)
@@ -320,7 +328,15 @@ fn ipv6_chip<'a>(
         },
         None => design::code(theme),
     })
-    .into()
+    .into();
+    if value == "—" {
+        chip
+    } else {
+        iced::widget::mouse_area(chip)
+            .on_press(Message::CopyIp(value.to_owned()))
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    }
 }
 
 fn ipv6_address_info(snapshot: &Snapshot, address: std::net::Ipv6Addr) -> Option<&Ipv6AddressInfo> {
@@ -395,10 +411,13 @@ pub(super) fn input<'a>(
     text_input(placeholder, value).style(design::input)
 }
 
-fn action_button<'a>(label: &'a str, width: f32) -> iced::widget::button::Button<'a, Message> {
+fn action_button<'a>(
+    label: &'a str,
+    width: impl Into<Length>,
+) -> iced::widget::button::Button<'a, Message> {
     let d = design::get();
     button(button_label(label, d.typography.body))
-        .width(Length::Fixed(width))
+        .width(width)
         .padding([d.space.xs + 2.0, d.space.md])
 }
 
@@ -434,50 +453,76 @@ fn labelled_row<'a>(
 
 /// Compact chip for adapter tables and other lists.
 pub(super) fn ip_chip<'a>(value: &str, revealed: bool) -> Element<'a, Message> {
-    ip_value_chip(value, revealed, false)
+    sized_chip(
+        value,
+        revealed,
+        false,
+        value.contains("::") || value.matches(':').count() >= 2,
+    )
 }
 
 fn fixed_ip_chip<'a>(value: &str, revealed: bool, ipv6: bool) -> Element<'a, Message> {
     if ipv6 {
         return ipv6_chip(value, revealed, Ipv6AddressPresentation::Unknown);
     }
-    ip_value_chip(value, revealed, true)
+    sized_chip(value, revealed, true, false)
 }
 
-fn ip_value_chip<'a>(value: &str, revealed: bool, fixed: bool) -> Element<'a, Message> {
+fn masked_address(v6: bool) -> String {
+    "•".repeat(if v6 {
+        IPV6_CHIP_TEXT.len()
+    } else {
+        IPV4_CHIP_TEXT.len()
+    })
+}
+
+fn content_font(value: &str) -> Font {
+    if value.is_ascii() {
+        Font::MONOSPACE
+    } else {
+        design::family()
+    }
+}
+
+fn sized_chip<'a>(value: &str, revealed: bool, fixed: bool, v6: bool) -> Element<'a, Message> {
     let d = design::get();
     let shown = if revealed || value == "—" {
         value.to_string()
-    } else if !fixed {
-        "•".repeat(value.chars().count())
     } else {
-        let sample = if value.contains(':') {
-            IPV6_CHIP_TEXT
-        } else {
-            IPV4_CHIP_TEXT
-        };
-        "•".repeat(sample.len())
+        masked_address(v6)
     };
-    container(
+    let chip: Element<'a, Message> = container(
         text(shown)
-            .size(if fixed {
+            .size(if fixed && !v6 {
                 d.typography.body
             } else {
                 d.typography.meta
             })
             .wrapping(text::Wrapping::None)
-            .font(Font::MONOSPACE)
+            .font(if revealed {
+                content_font(value)
+            } else {
+                Font::MONOSPACE
+            })
             .shaping(text::Shaping::Advanced)
             .style(design::text_style(design::code_text)),
     )
     .width(if fixed {
-        Length::Fixed(ip_chip_width(false))
+        Length::Fixed(ip_chip_width(v6))
     } else {
         Length::Shrink
     })
     .padding([1.0, IP_CHIP_PAD])
     .style(design::code)
-    .into()
+    .into();
+    if value == "—" {
+        chip
+    } else {
+        iced::widget::mouse_area(chip)
+            .on_press(Message::CopyIp(value.to_owned()))
+            .interaction(mouse::Interaction::Pointer)
+            .into()
+    }
 }
 
 fn pair<'a>(label: &'a str, value: impl ToString) -> iced::widget::Row<'a, Message> {
@@ -643,14 +688,17 @@ fn scrim(_: &Theme) -> container::Style {
     container::Style::default().background(Color::from_rgba(0.0, 0.0, 0.0, 0.58))
 }
 
-fn format_elapsed_minutes(elapsed: u64, english: bool) -> String {
-    let minutes = elapsed / 60;
-    match (minutes, english) {
-        (0, false) => "刚刚".into(),
-        (0, true) => "Just now".into(),
-        (1, true) => "1 minute ago".into(),
-        (_, true) => format!("{minutes} minutes ago"),
-        (_, false) => format!("{minutes} 分钟前"),
+fn relative_age(elapsed: u64, english: bool) -> String {
+    let (n, zh, en) = match elapsed {
+        0..60 => return if english { "Just now" } else { "刚刚" }.into(),
+        60..3600 => (elapsed / 60, "分钟", "minute"),
+        3600..86400 => (elapsed / 3600, "小时", "hour"),
+        _ => (elapsed / 86400, "天", "day"),
+    };
+    if english {
+        format!("{n} {en}{} ago", if n == 1 { "" } else { "s" })
+    } else {
+        format!("{n} {zh}前")
     }
 }
 
@@ -699,7 +747,7 @@ impl App {
     fn relative_time(&self, timestamp: Option<u64>) -> String {
         timestamp.map_or_else(
             || "—".into(),
-            |at| format_elapsed_minutes(bitnet_core::now_secs().saturating_sub(at), self.english()),
+            |at| relative_age(bitnet_core::now_secs().saturating_sub(at), self.english()),
         )
     }
 
@@ -748,7 +796,7 @@ impl App {
             ),
             body.into(),
             decision(None),
-            680,
+            WIDE,
             Some(ips_eye_button(self.ips_revealed)),
         )
     }
@@ -801,7 +849,7 @@ impl App {
                     self.t("登录校园网", "Campus sign-in"),
                     self.quick_login_view(draft),
                     Message::Cancel,
-                    480,
+                    NARROW,
                     None,
                 ),
                 confirmation.is_some(),
@@ -826,15 +874,53 @@ impl App {
                         top: 0.0,
                         right: d.content.pad,
                         bottom: 46.0,
-                        left: if self.page == Page::Dashboard || d.nav.mode == "topbar" {
-                            d.content.pad
-                        } else {
-                            d.nav.width + d.content.pad
-                        },
+                        left: d.content.pad,
                     }),
             );
         }
-        layers.into()
+        use mouse::Interaction::{
+            ResizingDiagonallyDown, ResizingDiagonallyUp, ResizingHorizontally, ResizingVertically,
+        };
+        use window::Direction::*;
+        let mut surface = stack![iced::widget::mouse_area(layers).on_press(Message::Drag)];
+        for (direction, x, y, cursor) in [
+            (North, 0, -1, ResizingVertically),
+            (South, 0, 1, ResizingVertically),
+            (East, 1, 0, ResizingHorizontally),
+            (West, -1, 0, ResizingHorizontally),
+            (NorthWest, -1, -1, ResizingDiagonallyDown),
+            (SouthEast, 1, 1, ResizingDiagonallyDown),
+            (NorthEast, 1, -1, ResizingDiagonallyUp),
+            (SouthWest, -1, 1, ResizingDiagonallyUp),
+        ] {
+            let edge = if x * y == 0 { 4. } else { 7. };
+            let span = |axis| {
+                if axis == 0 {
+                    Length::Fill
+                } else {
+                    Length::Fixed(edge)
+                }
+            };
+            let grip = iced::widget::mouse_area(Space::new().width(span(x)).height(span(y)))
+                .interaction(cursor)
+                .on_press(Message::Resize(direction));
+            surface = surface.push(
+                container(grip)
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .align_x(if x > 0 {
+                        alignment::Horizontal::Right
+                    } else {
+                        alignment::Horizontal::Left
+                    })
+                    .align_y(if y > 0 {
+                        alignment::Vertical::Bottom
+                    } else {
+                        alignment::Vertical::Top
+                    }),
+            );
+        }
+        surface.into()
     }
 
     fn dialog<'a>(
@@ -846,6 +932,30 @@ impl App {
         extra: Option<Element<'a, Message>>,
     ) -> Element<'a, Message> {
         let d = design::get();
+        let fixed_layout = matches!(
+            close,
+            Message::Navigate(Page::Dashboard | Page::Diagnostics)
+        );
+        let footer: Option<Element<'_, Message>> = match &close {
+            Message::HealthDetail(None) if self.health_detail == Some(HealthDetail::Ipv6) => Some(
+                button(self.t("诊断与修复", "Diagnose and repair"))
+                    .on_press(Message::OpenIpv6Diagnostics)
+                    .style(design::solid)
+                    .into(),
+            ),
+            Message::Navigate(_) if fixed_layout => match self.page {
+                Page::Report => Some(
+                    button(self.t("复制报告", "Copy report"))
+                        .on_press(Message::CopyDiagnostics)
+                        .style(action_style)
+                        .into(),
+                ),
+                Page::Statistics => Some(self.refresh_statistics_action()),
+                Page::Settings => self.settings_footer(),
+                _ => None,
+            },
+            _ => None,
+        };
         let heading = row![text(title)
             .size(d.typography.page_title)
             .font(design::family_medium())
@@ -857,20 +967,40 @@ impl App {
         };
         let heading = heading
             .push(
-                button(text(self.t("关闭", "Close")).size(d.typography.meta))
+                button(container(text(self.t("关闭", "Close")).size(12)).center_y(TOOLBAR_HEIGHT))
+                    .padding([0, 8])
+                    .height(TOOLBAR_HEIGHT)
                     .on_press_maybe((!self.busy).then_some(close))
                     .style(design::bare_button),
             )
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center);
+        let heading = column![heading, Self::rule(false)].spacing(4);
         let dialog = column![heading].spacing(d.card.gap);
+        let content = if fixed_layout {
+            content
+        } else {
+            container(content)
+                .width(max_width as f32 - 2. * d.card.pad)
+                .into()
+        };
+        let content = iced::widget::scrollable(content).direction(
+            iced::widget::scrollable::Direction::Both {
+                vertical: Default::default(),
+                horizontal: Default::default(),
+            },
+        );
+        let mut dialog = dialog.push(content);
+        if let Some(action) = footer {
+            dialog = dialog.push(container(action).align_right(Length::Fill));
+        }
         container(
-            container(dialog.push(content))
+            container(dialog)
                 .width(Length::Fill.max(max_width))
                 .padding(d.card.pad)
                 .style(design::elevated),
         )
-        .padding(d.space.xl)
+        .padding(8)
         .center_x(Length::Fill)
         .center_y(Length::Fill)
         .style(scrim)
@@ -878,21 +1008,24 @@ impl App {
     }
 
     fn notice_banner(&self) -> Option<Element<'_, Message>> {
-        if self.compact_dashboard()
+        if self.page == Page::Dashboard
+            && self.dashboard.back & 1 == 0
+            && self.confirmation.is_none()
+            && self.health_detail.is_none()
+            && !self.account_editing
+            && self.quick_login.is_none()
             && !self.first_use()
             && self.snapshot_current
             && self.connection_error.is_none()
             && self.notice.as_ref().is_none_or(|(error, _)| !error)
         {
-            // Compact mode has an inline acknowledgement in the metric row.
+            // The front of the central card shows an acknowledgement in the metric row.
             return None;
         }
         let activity = if self.connecting {
             Some(self.t("正在连接本机引擎…", "Connecting to the local engine…"))
         } else if self.busy {
             Some(self.t("正在处理…", "Working…"))
-        } else if preview_only() && self.page != Page::Dashboard {
-            Some(self.t("模拟模式 · 仅使用测试数据", "Simulation · test data only"))
         } else {
             None
         };
@@ -929,7 +1062,7 @@ impl App {
         Some(
             container(banner)
                 .padding([8, 12])
-                .width(Length::Fill.max(660.0))
+                .width(Length::Fill.max(WIDE))
                 .style(if is_error {
                     container::danger
                 } else {
@@ -937,195 +1070,6 @@ impl App {
                 })
                 .into(),
         )
-    }
-
-    fn area_page(&self) -> Page {
-        match self.page {
-            Page::Health | Page::Statistics | Page::Diagnostics => Page::Status,
-            other => other,
-        }
-    }
-
-    fn nav_selected(&self, page: Page) -> bool {
-        page == self.page
-            || (page == Page::Dashboard
-                && matches!(
-                    self.page,
-                    Page::Status | Page::Health | Page::Statistics | Page::Diagnostics
-                ))
-    }
-
-    fn hide_button(&self, width: Length) -> Element<'_, Message> {
-        button(button_label(
-            self.t("隐藏到托盘", "Hide to tray"),
-            design::get().typography.body,
-        ))
-        .on_press_maybe(
-            self.tray
-                .as_ref()
-                .filter(|tray| tray.is_available())
-                .and(self.window)
-                .map(|_| Message::HideWindow),
-        )
-        .width(width)
-        .padding([6, 4])
-        .style(design::flat_button)
-        .into()
-    }
-
-    fn nav_items(&self, d: &design::Design, inline: bool) -> Vec<Element<'_, Message>> {
-        let mut items: Vec<Element<'_, Message>> = Vec::new();
-        for page in Page::ALL {
-            let selected = self.nav_selected(page);
-            let label = container(
-                text(page.label(self.english()))
-                    .size(d.nav.label_size)
-                    .width(Length::Fill)
-                    .align_x(alignment::Horizontal::Center),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .align_y(alignment::Vertical::Center);
-            let mut item = button(label)
-                .on_press(Message::Navigate(page))
-                .style(design::nav_button(selected));
-            item = if inline {
-                item.padding([d.nav.item_pad_y, d.nav.item_pad_x])
-            } else {
-                item.width(Length::Fill)
-                    .height(Length::Fixed(d.nav.item_height))
-                    .padding([0.0, d.space.xs])
-            };
-            if !inline && d.nav.selected == "bar" {
-                let bar = container(
-                    Space::new()
-                        .width(Length::Fixed(d.nav.bar_width))
-                        .height(Length::Fixed(d.nav.item_height)),
-                )
-                .style(if selected {
-                    design::accent_bar
-                } else {
-                    design::bare
-                });
-                items.push(
-                    container(
-                        row![
-                            bar,
-                            item,
-                            Space::new().width(Length::Fixed(d.nav.bar_width))
-                        ]
-                        .spacing(0)
-                        .height(Length::Fixed(d.nav.item_height)),
-                    )
-                    .width(Length::Fill)
-                    .style(if selected { design::band } else { design::bare })
-                    .into(),
-                );
-            } else {
-                items.push(item.into());
-            }
-        }
-        items
-    }
-
-    fn sidebar(&self, d: &design::Design) -> Element<'_, Message> {
-        let header_band = 30.0;
-        let brand = container(
-            text("BitNet")
-                .size(d.nav.brand_size)
-                .font(design::family_medium())
-                .width(Length::Fill)
-                .align_x(alignment::Horizontal::Center),
-        )
-        .width(Length::Fill)
-        .height(Length::Fixed(header_band))
-        .align_y(alignment::Vertical::Center);
-        let mut items = column![].spacing(d.nav.item_gap).width(Length::Fill);
-        for item in self.nav_items(d, false) {
-            items = items.push(item);
-        }
-        let mut rail = column![brand, Self::rule(false)]
-            .spacing(d.space.sm)
-            .width(Length::Fill);
-        rail = rail
-            .push(Space::new().height(Length::Fixed(d.space.md)))
-            .push(items);
-        if d.nav.valign == "center" {
-            rail = column![
-                Space::new().height(Length::Fill),
-                rail,
-                Space::new().height(Length::Fill)
-            ]
-            .width(Length::Fill);
-        }
-        let mut footer = column![].spacing(d.space.xs).width(Length::Fill);
-        if let Some(entry) = self.service_entry(Length::Fill) {
-            footer = footer.push(entry);
-        }
-        if self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-            footer = footer.push(self.hide_button(Length::Fill));
-        }
-        footer = footer.push(
-            text(format!("v{APP_VERSION}"))
-                .size(d.typography.meta)
-                .width(Length::Fill)
-                .align_x(alignment::Horizontal::Center),
-        );
-        let rail = rail.push(Space::new().height(Length::Fill)).push(footer);
-        container(rail)
-            .width(Length::Fixed(d.nav.width))
-            .height(Length::Fill)
-            .padding([d.content.pad, d.space.sm])
-            .style(design::chrome)
-            .into()
-    }
-
-    fn service_entry(&self, width: Length) -> Option<Element<'_, Message>> {
-        let d = design::get();
-        let system_connected = self.snapshot_current
-            && self
-                .snapshot
-                .as_ref()
-                .is_some_and(|snapshot| snapshot.scope == Scope::System)
-            && self
-                .native_service
-                .as_ref()
-                .is_none_or(|service| service.running || service.detail.is_some());
-        if system_connected {
-            Some(service_status(
-                self.t("系统后台运行中", "Service running"),
-                width,
-                d.typography.body,
-                [6.0, 4.0],
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn topbar(&self, d: &design::Design) -> Element<'_, Message> {
-        let mut bar = row![
-            text("BitNet").size(d.nav.brand_size),
-            Space::new().width(Length::Fixed(d.space.md))
-        ]
-        .spacing(d.space.xs)
-        .align_y(alignment::Vertical::Center);
-        for item in self.nav_items(d, true) {
-            bar = bar.push(item);
-        }
-        bar = bar.push(Space::new().width(Length::Fill));
-        if let Some(entry) = self.service_entry(Length::Fixed(140.0)) {
-            bar = bar.push(entry);
-        }
-        if self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-            bar = bar.push(self.hide_button(Length::Fixed(100.0)));
-        }
-        container(bar)
-            .height(Length::Fixed(d.header.height))
-            .width(Length::Fill)
-            .padding([0.0, d.space.lg])
-            .style(design::chrome)
-            .into()
     }
 
     fn rule<'a>(vertical: bool) -> Element<'a, Message> {
@@ -1137,72 +1081,81 @@ impl App {
         container(space).style(design::hairline).into()
     }
 
-    fn page_header<'a>(&'a self, d: &design::Design) -> Element<'a, Message> {
-        let title = container(
-            text(self.area_page().label(self.english()))
-                .size(d.header.title_size)
-                .font(design::family_medium()),
-        )
-        .height(Length::Fixed(30.0))
-        .align_y(alignment::Vertical::Center);
-        let mut result = column![title].spacing(d.space.sm);
-        if d.header.border {
-            result = result.push(Self::rule(false));
-        }
-        result.into()
-    }
-
-    fn workspace_body(&self, d: &design::Design) -> Element<'_, Message> {
-        let heading = activity::divider(
-            self.page_header(d),
-            self.diagnostics_running && self.page == Page::Diagnostics
-                || self.page == Page::Settings && self.settings_actions.checking_update()
-                || self.busy,
-            Color::from_rgb8(110, 139, 255),
-        );
-        let mut content = column![heading].spacing(d.content.gap);
-        content = content.push(match self.page {
-            Page::Dashboard => self.home(),
-            Page::Status | Page::Health | Page::Statistics | Page::Diagnostics => {
-                responsive(|size| self.connection_workspace(size)).into()
-            }
-            Page::Accounts => {
-                responsive(|size| self.accounts_view(Size::new(size.width, size.height))).into()
-            }
-            Page::Networks => responsive(|size| self.networks_workspace(size)).into(),
-            Page::Settings => responsive(|size| self.settings_workspace(size)).into(),
-            Page::Service => self.service_view(),
-        });
-        let workspace = container(content)
-            .padding(d.content.pad)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        if d.content.max_width > 0.0 {
-            container(workspace)
-                .width(Length::Fixed(d.content.max_width))
-                .center_x(Length::Fill)
-                .height(Length::Fill)
-                .into()
-        } else {
-            workspace.into()
-        }
-    }
-
     fn main_shell(&self) -> Element<'_, Message> {
-        let d = design::get();
+        let home = self.home();
         if self.page == Page::Dashboard {
-            return self.home();
+            return home;
         }
-        let body = self.workspace_body(d);
-        if d.nav.mode == "topbar" {
-            column![self.topbar(d), Self::rule(false), body]
-                .height(Length::Fill)
-                .into()
-        } else {
-            row![self.sidebar(d), Self::rule(true), body]
-                .height(Length::Fill)
-                .into()
-        }
+        let width = match self.page {
+            Page::Settings
+                if matches!(
+                    self.settings_tab,
+                    SettingsTab::Transfer | SettingsTab::Diagnostics | SettingsTab::Updates
+                ) =>
+            {
+                NARROW
+            }
+            Page::Statistics | Page::Service | Page::Logs | Page::Status => NARROW,
+            _ => WIDE,
+        };
+        let height = match self.page {
+            Page::Settings if self.settings_tab == SettingsTab::Transfer => 260.,
+            Page::Settings if self.settings_tab == SettingsTab::General => 340.,
+            _ => 516.,
+        };
+        let size = Size::new(width as f32 - 2. * design::get().card.pad, height);
+        let body = match self.page {
+            Page::Logs => self.logs_view(),
+            Page::Report => self.report_view(),
+
+            Page::Networks => self.networks_workspace(size),
+            Page::Accounts => self.accounts_view(size),
+            Page::Service => self.service_view(),
+            Page::Settings => self.settings_workspace(size),
+            Page::Health => self.connection_details(),
+            Page::Statistics => self.statistics_view(),
+            Page::Diagnostics => self.diagnostics_view(),
+            _ => self.status_view(size),
+        };
+        let title = match self.page {
+            Page::Settings => self.settings_tab.label(self),
+            Page::Networks => networks::section_label(self.network_section, self.english()),
+            _ => self.page.label(self.english()),
+        };
+        let dialog = self.dialog(
+            title,
+            container(body)
+                .width(size.width)
+                .height(
+                    if matches!(
+                        self.page,
+                        Page::Statistics
+                            | Page::Status
+                            | Page::Service
+                            | Page::Logs
+                            | Page::Report
+                            | Page::Diagnostics
+                    ) || (self.page == Page::Networks
+                        && self.network_section == NetworkSection::Adapters)
+                        || (self.page == Page::Settings
+                            && self.settings_tab != SettingsTab::Transfer)
+                    {
+                        Length::Shrink
+                    } else {
+                        Length::Fixed(size.height)
+                    },
+                )
+                .into(),
+            Message::Navigate(if self.page == Page::Report {
+                Page::Diagnostics
+            } else {
+                Page::Dashboard
+            }),
+            width,
+            (self.page == Page::Networks && self.network_section == NetworkSection::Adapters)
+                .then(|| self.adapter_tools()),
+        );
+        stack![layer(home, true), dialog].into()
     }
 
     fn refresh_statistics_action(&self) -> Element<'_, Message> {
@@ -1214,32 +1167,6 @@ impl App {
             .padding([d.space.xs + 2.0, d.space.md])
             .style(design::flat_button)
             .into()
-    }
-
-    fn connection_workspace(&self, size: Size) -> Element<'_, Message> {
-        let d = design::get();
-        let mut navigation = row![].spacing(d.space.xs);
-        for page in [
-            Page::Status,
-            Page::Health,
-            Page::Statistics,
-            Page::Diagnostics,
-        ] {
-            let selected = page == self.page;
-            navigation = navigation.push(
-                button(text(page.tab_label(self.english())).size(d.typography.body))
-                    .on_press_maybe((!selected).then_some(Message::Navigate(page)))
-                    .padding([d.space.xs, d.space.sm])
-                    .style(design::nav_button(selected)),
-            );
-        }
-        let body = match self.page {
-            Page::Health => self.connection_details(),
-            Page::Statistics => self.statistics_view(),
-            Page::Diagnostics => self.diagnostics_view(),
-            _ => self.status_view(size),
-        };
-        column![navigation.wrap(), body].spacing(12).into()
     }
 
     fn status_view(&self, size: Size) -> Element<'_, Message> {
@@ -1382,7 +1309,12 @@ impl App {
         .spacing(d.space.sm)
         .align_y(alignment::Vertical::Center);
         let mut ipv6 = column![ipv6_row].spacing(d.space.xs);
-        for info in local.addresses.iter().take(4).skip(1) {
+        for info in local
+            .addresses
+            .iter()
+            .take(if revealed { 4 } else { 1 })
+            .skip(1)
+        {
             ipv6 = ipv6.push(
                 row![
                     Space::new().width(Length::Fixed(label_width)),
@@ -1432,42 +1364,37 @@ impl App {
             );
         }
 
-        let width = if english {
-            152.0
-        } else {
-            d.actions.button_width
-        };
         let mut actions = row![]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center);
         if offline {
             actions = actions.push(
-                action_button(self.t("登录", "Sign in"), width)
+                action_button(self.t("登录", "Sign in"), Length::Fill)
                     .on_press_maybe(portal_controls.then_some(Message::OpenQuickLogin))
                     .style(design::solid),
             );
             if !snapshot.accounts.is_empty() {
                 actions = actions.push(
-                    action_button(self.t("使用已保存账号", "Use saved account"), width)
+                    action_button(self.t("使用已保存账号", "Use saved account"), Length::Fill)
                         .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
                         .style(design::flat_button),
                 );
             }
         } else {
             actions = actions.push(
-                action_button(self.t("注销", "Disconnect"), width)
+                action_button(self.t("注销", "Disconnect"), Length::Fill)
                     .on_press_maybe(portal_controls.then_some(Message::Ask(Confirmation::Logout)))
                     .style(design::danger_outline),
             );
         }
         actions = actions.push(
-            action_button(self.t("立即检测", "Check now"), width)
+            action_button(self.t("立即检测", "Check now"), Length::Fill)
                 .on_press_maybe(portal_controls.then_some(Message::Run(Command::Check)))
-                .style(design::flat_button),
+                .style(design::solid),
         );
         if !offline {
             actions = actions.push(
-                action_button(self.t("重新认证…", "Reauthenticate…"), width)
+                action_button(self.t("重新认证…", "Reauthenticate…"), Length::Fill)
                     .on_press_maybe(
                         (portal_controls && !snapshot.accounts.is_empty())
                             .then_some(Message::Ask(Confirmation::ForceLogin)),
@@ -1480,7 +1407,7 @@ impl App {
                 .push(Self::rule(false))
                 .push(ipv6)
                 .push(Self::rule(false))
-                .push(actions.wrap()),
+                .push(actions),
         )
         .into()
     }
@@ -1793,11 +1720,6 @@ impl App {
         let mut content =
             column![iced::widget::scrollable(evidence).height(Length::Shrink.max(285.0))];
         if detail == HealthDetail::Ipv6 {
-            let mut actions = row![button(self.t("诊断与修复", "Diagnose and repair"))
-                .on_press(Message::OpenIpv6Diagnostics)
-                .style(design::solid)]
-            .spacing(d.space.sm)
-            .align_y(alignment::Vertical::Center);
             if let Some(adapter) = self
                 .snapshot
                 .as_ref()
@@ -1805,15 +1727,14 @@ impl App {
                 .and_then(ipv6_adapter)
                 .filter(|adapter| ipv6_maintenance_target(adapter).is_some())
             {
-                actions = actions.push(self.ipv6_actions(adapter, false));
+                content = content.push(self.ipv6_actions(adapter, false));
             }
-            content = content.push(Self::rule(false)).push(actions.wrap());
         }
         self.dialog(
             title,
             content.spacing(d.space.sm).into(),
             Message::HealthDetail(None),
-            730,
+            NARROW,
             matches!(detail, HealthDetail::Ipv6 | HealthDetail::Dns)
                 .then(|| ips_eye_button(self.ips_revealed)),
         )
@@ -2176,7 +2097,7 @@ impl App {
             self.t("添加校园账号", "Add campus account"),
             body.into(),
             Message::AccountCancel,
-            560,
+            WIDE,
             None,
         )
     }
@@ -2261,7 +2182,7 @@ impl App {
             self.t("编辑健康探测地址", "Edit health check URLs"),
             content.into(),
             Message::CancelHealthEditor,
-            880,
+            WIDE,
             None,
         )
     }
@@ -2276,12 +2197,8 @@ impl App {
         let maintenance_ready = idle && !preview_only();
         let known = service.is_some_and(|service| service.detail.is_none());
         let connected = self.snapshot.as_ref().filter(|_| self.snapshot_current);
-        let attached_system = connected.is_some_and(|snapshot| snapshot.scope == Scope::System);
-        let width = if self.english() {
-            144.0
-        } else {
-            d.actions.button_width
-        };
+
+        let width = if self.english() { 136. } else { 112. };
         let control = |label: &'static str,
                        message: Option<Message>,
                        style: fn(&Theme, button::Status) -> button::Style| {
@@ -2349,8 +2266,8 @@ impl App {
         {
             run = run.push(control(
                 self.t("停止后台", "Stop service"),
-                maintenance(MaintenanceAction::ServiceStop, installed && known),
-                design::danger_outline,
+                maintenance(MaintenanceAction::ServiceStop, running && known),
+                design::flat_button,
             ));
         }
         let set_startup = |enabled| {
@@ -2375,94 +2292,105 @@ impl App {
             control(
                 self.t("停用", "Disable"),
                 if startup { set_startup(false) } else { None },
-                design::danger_outline,
+                design::flat_button,
             ),
         ];
-        let scope = match connected.map(|snapshot| snapshot.scope) {
-            Some(Scope::System) => self.t(
-                "系统后台（本机用户共享）",
-                "System service (shared by this PC)",
-            ),
-            Some(Scope::User) if cfg!(windows) => self.t(
-                "个人后台（仅当前 Windows 用户）",
-                "Personal background (this Windows user only)",
-            ),
-            Some(Scope::User) => self.t(
-                "个人后台（仅当前用户）",
-                "Personal background (this user only)",
-            ),
-            None => self.t("未连接", "Disconnected"),
+        let scope = match connected.map(|s| s.scope) {
+            Some(Scope::System) => self.t("系统后台", "System service"),
+            Some(Scope::User) => self.t("个人后台", "Personal engine"),
+            None => self.t("后台未连接", "Disconnected"),
         };
-        let mut scope_value = row![text(scope).size(d.typography.body)]
-            .spacing(d.space.sm)
-            .align_y(alignment::Vertical::Center);
-        if attached_system {
-            scope_value = scope_value.push(badge(
-                self.t("推荐多数用户", "Recommended"),
-                design::success,
-            ));
-        }
-
-        let label_width = 136.0;
-        let mut rows = column![
-            labelled_row(
-                self.t("服务安装", "Installation"),
-                install
-                    .spacing(d.space.sm)
-                    .align_y(alignment::Vertical::Center)
-                    .into(),
-                label_width
-            ),
-            labelled_row(
-                self.t("服务运行", "Service status"),
-                run.spacing(d.space.sm)
-                    .align_y(alignment::Vertical::Center)
-                    .into(),
-                label_width
-            ),
-        ]
-        .spacing(d.card.gap);
-        {
-            rows = rows.push(labelled_row(
-                self.t("开机启动", "Start at boot"),
-                boot.spacing(d.space.sm)
-                    .align_y(alignment::Vertical::Center)
-                    .into(),
-                label_width,
-            ));
-        }
-        rows = rows.push(Self::rule(false)).push(
-            row![
-                text(self.t("当前连接范围", "Connected scope"))
-                    .size(d.typography.meta)
-                    .width(Length::Fixed(label_width))
-                    .style(design::text_style(design::muted)),
-                scope_value.wrap(),
-            ]
-            .spacing(d.space.sm),
+        let ink = if connected.is_some() {
+            design::success
+        } else {
+            design::muted
+        };
+        let recent = connected.and_then(|s| s.last_success_at).map_or_else(
+            || "—".to_owned(),
+            |at| {
+                let secs = bitnet_core::now_secs().saturating_sub(at);
+                if secs < 60 {
+                    self.t("刚刚", "Just now").to_owned()
+                } else if self.english() {
+                    format!("{} ago", format_duration(secs))
+                } else {
+                    format!("{}前", elapsed_units(secs, ["天", "小时", "分钟"]))
+                }
+            },
         );
-        if let Some(detail) = service.and_then(|service| service.detail.as_deref()) {
-            rows = rows.push(text(detail).size(d.typography.meta));
+        let mut summary = column![row![
+            text(self.t("当前连接", "Connected to"))
+                .size(15)
+                .font(design::family_medium()),
+            text(scope).size(13).style(design::text_style(ink)),
+            Space::new().width(Length::Fill),
+            text(self.t("最近认证", "Last sign-in")).size(12),
+            text(recent).size(13)
+        ]
+        .spacing(7)
+        .align_y(alignment::Vertical::Center)]
+        .spacing(6);
+        if !self.snapshot_current {
+            summary = summary.push(control(
+                self.t("重新连接", "Reconnect"),
+                idle.then_some(Message::Refresh),
+                design::solid,
+            ));
         }
-        if let Some(last_success) = connected.and_then(|snapshot| snapshot.last_success_at) {
-            rows = rows.push(
-                text(format!(
-                    "{} {}",
-                    self.t("上次认证", "Last sign-in:"),
-                    self.relative_time(Some(last_success))
+        fn field<'a>(
+            name: &'static str,
+            actions: Element<'a, Message>,
+        ) -> iced::widget::Row<'a, Message> {
+            row![text(name).size(13).width(Length::Fill), actions]
+                .align_y(alignment::Vertical::Center)
+        }
+        let mut rows = if !installed && known {
+            column![
+                text(self.t("尚未安装", "Not installed"))
+                    .font(design::family_medium())
+                    .size(17),
+                text(self.t(
+                    "开机后即可自动连接校园网，适合需要远程桌面的电脑。",
+                    "Connect before sign-in, including when you need Remote Desktop."
                 ))
-                .size(d.typography.meta)
+                .size(12)
                 .style(design::text_style(design::muted)),
-            );
+                Self::rule(false),
+                field(
+                    self.t("需要管理员权限", "Administrator required"),
+                    install.into()
+                )
+            ]
+            .spacing(10)
+        } else {
+            column![
+                field(
+                    self.t("服务安装", "Installation"),
+                    install.spacing(6).into()
+                ),
+                Self::rule(false),
+                field(self.t("服务运行", "Service status"), run.spacing(6).into()),
+                Self::rule(false),
+                field(self.t("开机启动", "Start at boot"), boot.spacing(6).into()),
+            ]
+            .spacing(10)
+        };
+        if let Some(detail) = service.and_then(|s| s.detail.as_deref()) {
+            rows = rows.push(text(detail).size(12));
         }
-        column![card(rows)].spacing(d.content.gap).into()
+        column![
+            card(summary).padding(10).width(Length::Fill),
+            self.group(self.t("系统服务", "System service"), rows.into())
+        ]
+        .spacing(8)
+        .into()
     }
 
     fn statistics_view(&self) -> Element<'_, Message> {
         let d = design::get();
         let mut content = column![].spacing(d.content.gap);
         if let Some(statistics) = &self.statistics {
-            content = content.push(card(
+            content = content.push(
                 column![
                     pair(
                         self.t("认证成功", "Successful logins"),
@@ -2475,19 +2403,19 @@ impl App {
                     pair(self.t("恢复连接", "Reconnections"), statistics.reconnects),
                     pair(self.t("事件总数", "Activity events"), statistics.events),
                     pair(
-                        self.t("观测在线总时长", "Observed online duration"),
+                        self.t("累计在线时间", "Observed online duration"),
                         format_duration(statistics.observed_online_seconds)
                     ),
                     pair(
-                        self.t("最长观测在线段", "Longest observed online segment"),
+                        self.t("最长连续在线", "Longest observed online segment"),
                         format_duration(statistics.longest_observed_online_seconds)
                     ),
                     pair(
-                        self.t("观测会话中断", "Observed session interruptions"),
+                        self.t("掉线次数", "Disconnections"),
                         statistics.session_interruptions
                     ),
                     pair(
-                        self.t("健康异常次数", "Health anomalies"),
+                        self.t("网络异常次数", "Health anomalies"),
                         statistics.health_anomalies
                     ),
                     pair(
@@ -2503,18 +2431,12 @@ impl App {
                     ),
                 ]
                 .spacing(7),
-            ));
+            );
         } else {
-            content = content.push(card(text(self.t("暂无统计数据", "No statistics yet"))));
+            content = content.push(text(self.t("暂无统计数据", "No statistics yet")));
         }
 
-        content
-            .push(
-                container(self.refresh_statistics_action())
-                    .width(Length::Fill)
-                    .align_x(alignment::Horizontal::Right),
-            )
-            .into()
+        card(content).into()
     }
 
     fn diagnostics_view(&self) -> Element<'_, Message> {
@@ -2535,12 +2457,10 @@ impl App {
             )
             .padding([d.space.xs + 2.0, d.space.md])
             .style(design::solid),
-            button(
-                text(self.t("在浏览器打开报告", "Open report in browser")).size(d.typography.body)
-            )
-            .on_press_maybe(ready.then_some(Message::OpenDiagnostics))
-            .padding([d.space.xs + 2.0, d.space.md])
-            .style(design::flat_button),
+            button(text(self.t("完整报告", "Full report")).size(d.typography.body))
+                .on_press_maybe(ready.then_some(Message::Navigate(Page::Report)))
+                .padding([d.space.xs + 2.0, d.space.md])
+                .style(design::flat_button),
             button(text(self.t("复制报告", "Copy report")).size(d.typography.body))
                 .on_press_maybe(ready.then_some(Message::CopyDiagnostics))
                 .padding([d.space.xs + 2.0, d.space.md])
@@ -2559,8 +2479,8 @@ impl App {
                 self.t("正在收集网络信息…", "Collecting network information…")
             } else {
                 self.t(
-                    "诊断当前网络，然后在浏览器查看检测过程和网络出口。",
-                    "Run diagnostics to inspect network checks and egress in the browser.",
+                    "诊断当前网络，然后查看检测过程和网络出口。",
+                    "Run diagnostics to inspect network checks and egress.",
                 )
             })
             .size(d.typography.meta)
@@ -2970,60 +2890,68 @@ impl App {
         }
 
         container(
-            container(
-                contents
-                    .push(text(detail).size(d.typography.body))
-                    .push(
-                        row![
-                            button(text(
-                                if matches!(
-                                    confirmation,
-                                    Confirmation::TemporaryLogin { .. }
-                                        | Confirmation::EnableAutomatic { .. }
-                                        | Confirmation::LoginOnce
-                                ) {
-                                    self.t("上一步", "Back")
-                                } else {
-                                    self.t("取消", "Cancel")
-                                }
-                            ))
-                            .on_press(Message::Cancel)
-                            .padding([d.space.xs + 2.0, d.space.md])
-                            .style(design::flat_button),
-                            button(match confirmation {
-                                Confirmation::TemporaryLogin { .. } =>
-                                    self.t("确认登录", "Sign in"),
-                                Confirmation::ClearLogs { .. } => self.t("清除日志", "Clear logs"),
-                                Confirmation::DeleteAccount {
-                                    unlock_at: Some(_), ..
-                                } => self.t("仍要删除", "Delete anyway"),
-                                Confirmation::SwitchAccount(_) =>
-                                    self.t("切换并登录", "Switch and sign in"),
-                                _ => self.t("确认继续", "Confirm"),
-                            })
-                            .on_press_maybe(
-                                (!self.busy
-                                    && !confirmation.is_locked()
-                                    && (!matches!(
+            container(iced::widget::scrollable(
+                container(
+                    contents
+                        .push(text(detail).size(d.typography.body))
+                        .push(
+                            row![
+                                button(text(
+                                    if matches!(
                                         confirmation,
                                         Confirmation::TemporaryLogin { .. }
-                                    ) || self.snapshot_current))
-                                    .then_some(Message::Confirm)
-                            )
-                            .padding([d.space.xs + 2.0, d.space.md])
-                            .style(design::danger_solid)
-                        ]
-                        .spacing(14),
-                    )
-                    .spacing(20),
-            )
+                                            | Confirmation::EnableAutomatic { .. }
+                                            | Confirmation::LoginOnce
+                                    ) {
+                                        self.t("上一步", "Back")
+                                    } else {
+                                        self.t("取消", "Cancel")
+                                    }
+                                ))
+                                .on_press(Message::Cancel)
+                                .padding([d.space.xs + 2.0, d.space.md])
+                                .style(design::flat_button),
+                                button(match confirmation {
+                                    Confirmation::TemporaryLogin { .. } =>
+                                        self.t("确认登录", "Sign in"),
+                                    Confirmation::ClearLogs { .. } =>
+                                        self.t("清除日志", "Clear logs"),
+                                    Confirmation::DeleteAccount {
+                                        unlock_at: Some(_), ..
+                                    } => self.t("仍要删除", "Delete anyway"),
+                                    Confirmation::SwitchAccount(_) =>
+                                        self.t("切换并登录", "Switch and sign in"),
+                                    _ => self.t("确认继续", "Confirm"),
+                                })
+                                .on_press_maybe(
+                                    (!self.busy
+                                        && !confirmation.is_locked()
+                                        && (!matches!(
+                                            confirmation,
+                                            Confirmation::TemporaryLogin { .. }
+                                        ) || self.snapshot_current))
+                                        .then_some(Message::Confirm)
+                                )
+                                .padding([d.space.xs + 2.0, d.space.md])
+                                .style(design::danger_outline)
+                            ]
+                            .spacing(10)
+                            .wrap(),
+                        )
+                        .spacing(12),
+                )
+                .padding(iced::Padding {
+                    right: 12.,
+                    ..Default::default()
+                }),
+            ))
             .padding(design::get().card.pad)
             .style(design::elevated)
-            .width(Length::Fill.max(if has_network { 720 } else { 640 })),
+            .width(Length::Fill.max(if has_network { WIDE } else { NARROW })),
         )
         .center_x(Length::Fill)
         .center_y(Length::Fill)
-        .padding(24)
+        .padding(8)
         .style(scrim)
         .into()
     }

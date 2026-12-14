@@ -37,6 +37,7 @@ const ACCURACY: f64 = 0.1;
 const SHADOW_EXTENT: f32 = 2.5;
 
 pub struct Renderer {
+    projections: std::cell::RefCell<Vec<(Rectangle, f32)>>,
     settings: renderer::Settings,
     layers: layer::Stack,
     text: text::Pipeline,
@@ -51,6 +52,7 @@ impl Renderer {
     pub fn new(settings: renderer::Settings) -> Self {
         Self {
             settings,
+            projections: Default::default(),
             layers: layer::Stack::new(),
             text: text::Pipeline::new(),
             #[cfg(feature = "image")]
@@ -58,6 +60,48 @@ impl Renderer {
             #[cfg(feature = "svg")]
             vector: vector::Pipeline::new(),
             scale: None,
+        }
+    }
+
+    /// Orthographic Y rotation of an isolated, opaque region for this frame.
+    pub fn project_region(&self, bounds: Rectangle, factor: f32) {
+        self.projections
+            .borrow_mut()
+            .push((bounds, factor.clamp(0., 1.)));
+    }
+
+    fn project(&self, pixels: &mut [u32], viewport: &Viewport, background: Color) {
+        let w = viewport.physical_width() as usize;
+        let h = viewport.physical_height() as usize;
+        let scale = viewport.scale_factor();
+        let bg = u32::from_le_bytes([
+            (background.b * 255.).round() as u8,
+            (background.g * 255.).round() as u8,
+            (background.r * 255.).round() as u8,
+            255,
+        ]);
+        let mut scan = Vec::new();
+        for &(rect, factor) in self.projections.borrow().iter() {
+            let x = ((rect.x * scale).round() as usize).min(w);
+            let right = (((rect.x + rect.width) * scale).round() as usize).min(w);
+            let y = ((rect.y * scale).round() as usize).min(h);
+            let bottom = (((rect.y + rect.height) * scale).round() as usize).min(h);
+            if right <= x || bottom <= y {
+                continue;
+            }
+            let width = right - x;
+            let visible = ((width as f32 * factor).round() as usize).clamp(1, width);
+            let start = (width - visible) / 2;
+            let indices: Vec<_> = (0..visible)
+                .map(|i| (2 * i + 1) * width / (2 * visible))
+                .collect();
+            for line in pixels[y * w..bottom * w].chunks_mut(w) {
+                let row = &mut line[x..right];
+                scan.clear();
+                scan.extend(indices.iter().map(|&i| row[i]));
+                row.fill(bg);
+                row[start..start + visible].copy_from_slice(&scan);
+            }
         }
     }
 
@@ -551,6 +595,7 @@ impl core::Renderer for Renderer {
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
+        self.projections.get_mut().clear();
         self.layers.reset(new_bounds);
     }
 
@@ -871,8 +916,8 @@ impl graphics::Compositor for Compositor {
             .pixmap(bytemuck::cast_slice_mut(&mut buffer))
             .ok_or(compositor::SurfaceError::Outdated)?;
 
-        if background_color.a < 1.0 {
-            // Transparent window: incremental rendering can't preserve
+        if background_color.a < 1.0 || !renderer.projections.borrow().is_empty() {
+            // Transparent or projected window: incremental rendering can't preserve
             // history, so render the whole scene and present it in full.
             surface.frames.clear();
 
@@ -886,6 +931,7 @@ impl graphics::Compositor for Compositor {
                 &[],
             );
 
+            renderer.project(&mut buffer, viewport, background_color);
             on_pre_present();
             return buffer.present().map_err(|_| compositor::SurfaceError::Lost);
         }
@@ -1124,6 +1170,13 @@ fn screenshot(renderer: &mut Renderer, viewport: &Viewport, background_color: Co
         &[],
     );
 
+    if !renderer.projections.borrow().is_empty() {
+        renderer.project(
+            bytemuck::cast_slice_mut(&mut screenshot),
+            viewport,
+            background_color,
+        );
+    }
     for pixel in screenshot.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -1180,8 +1233,8 @@ mod frame_size {
 #[cfg(test)]
 mod damage_clip {
     use super::*;
-    use iced_graphics::core::renderer::Quad;
     use iced_graphics::core::Renderer as _;
+    use iced_graphics::core::renderer::Quad;
 
     fn scene() -> Renderer {
         let mut renderer = Renderer::new(renderer::Settings::default());
@@ -1523,14 +1576,14 @@ mod damage_clip {
 #[cfg(test)]
 mod text_ink {
     use super::*;
+    use crate::core::Pixels;
     use crate::core::alignment;
     use crate::core::renderer::Quad;
     use crate::core::renderer::Renderer as _;
+    use crate::core::text::Renderer as _;
     use crate::core::text::editor::Editor as _;
     use crate::core::text::parser::PlainText;
-    use crate::core::text::Renderer as _;
     use crate::core::text::{Alignment, Ellipsis, LineHeight, Paragraph as _, Shaping, Wrapping};
-    use crate::core::Pixels;
     use crate::graphics::text::Editor as TextEditor;
 
     const WIDTH: u16 = 200;

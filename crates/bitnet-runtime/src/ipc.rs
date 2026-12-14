@@ -394,6 +394,26 @@ async fn process_request(
             None,
         );
     }
+    // Wait outside the engine queue. Reads still pass the normal caller checks.
+    if let Command::HistorySince { after_id } = &request.command {
+        let mut updates = state.clone();
+        if tokio::time::timeout(
+            Duration::from_secs(15),
+            updates.wait_for(|s| s.history_cursor > *after_id),
+        )
+        .await
+        .is_err()
+        {
+            return (
+                Reply {
+                    api_version: API_VERSION,
+                    request_id,
+                    result: Ok(ReplyData::History(Vec::new())),
+                },
+                None,
+            );
+        }
+    }
     let (answer, wait) = oneshot::channel();
     let (receipt, response_written) = oneshot::channel();
     if queue
@@ -607,4 +627,37 @@ pub(crate) async fn serve_with_readiness(
     listening: oneshot::Sender<()>,
 ) -> Result<(), AppError> {
     native::serve(scope, queue, state, Some(listening)).await
+}
+
+#[cfg(test)]
+mod history_watch_tests {
+    use super::*;
+    #[tokio::test]
+    async fn waiting_history_reader_does_not_occupy_the_engine_queue() {
+        let (tx, rx) = watch::channel(Snapshot::new(Scope::User));
+        let (queue, mut commands) = mpsc::channel(1);
+        let waiting = tokio::spawn(process_request(
+            Request::new(Command::HistorySince { after_id: 0 }),
+            Caller {
+                owner: true,
+                administrator: false,
+            },
+            queue,
+            rx,
+        ));
+        tokio::task::yield_now().await;
+        assert!(commands.is_empty());
+        tx.send_modify(|s| s.history_cursor = 1);
+        let query = tokio::time::timeout(Duration::from_secs(2), commands.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            query.request.command,
+            Command::HistorySince { after_id: 0 }
+        ));
+        assert!(query.caller.owner);
+        drop(query);
+        let _ = waiting.await.unwrap();
+    }
 }

@@ -33,6 +33,7 @@ def character_set():
                 continue
             if "\u4e00" <= character <= "\u9fff":
                 characters.add(character)
+    characters.update("浏●▶▼")
     return characters
 
 
@@ -107,7 +108,7 @@ def main():
         "version": "2.001", "repository": UPSTREAM, "commit": COMMIT, "spdx": "OFL-1.1",
         "license_file": "LICENSE.txt", "license_sha256": LICENSE_SHA256,
         "license_url": f"{UPSTREAM.replace('github.com', 'raw.githubusercontent.com')}/{COMMIT}/LICENSE.txt",
-        "subset": "ASCII, Latin-1, punctuation, arrows, fullwidth forms, GB2312 level 1",
+        "subset": "ASCII, Latin-1, punctuation, arrows, fullwidth forms, GB2312 level 1, BitNet UI extras",
         "fonttools": fontTools.__version__, "files": artifacts,
     }
     (output / "manifest.json").write_text(json.dumps(record, indent=2) + "\n", encoding="utf-8")

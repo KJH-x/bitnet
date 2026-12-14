@@ -14,6 +14,7 @@ use std::{
 #[derive(Default)]
 pub(crate) struct SettingsActions {
     pub update_release: Option<String>,
+    pub up_to_date: bool,
     pub update_install: Option<UpdateInstall>,
     pub ipv6_editor: Option<Vec<String>>,
     pub export_pending: bool,
@@ -69,6 +70,7 @@ impl SettingsActions {
 
     pub fn reset_scope(&mut self) {
         self.update_release = None;
+        self.up_to_date = false;
         self.update_install = None;
         self.ipv6_editor = None;
         self.update_request = None;
@@ -287,11 +289,8 @@ impl App {
     }
 
     pub(crate) fn refresh_settings_log_size(&mut self) -> Task<Message> {
-        if self.page != Page::Settings
-            || self.settings_tab != SettingsTab::Diagnostics
-            || !self.settings_actions.log_refresh_requested
-            || !self.can_read_log_size()
-        {
+        let visible = self.page == Page::Settings && self.settings_tab == SettingsTab::Diagnostics;
+        if !visible || !self.settings_actions.log_refresh_requested || !self.can_read_log_size() {
             return Task::none();
         }
         self.settings_actions.log_refresh_requested = false;
@@ -355,6 +354,7 @@ impl App {
             return Task::none();
         }
         self.settings_actions.update_request = None;
+        self.settings_actions.up_to_date = matches!(result, Ok(UpdateOutcome::NoUpdate));
         self.update_policy
             .complete(result.is_ok(), bitnet_core::now_secs());
         match result {
@@ -379,7 +379,17 @@ impl App {
                 self.settings_actions.update_release = None;
                 self.show_notice(false, message);
             }
-            Ok(UpdateOutcome::NoUpdate | UpdateOutcome::Unconfigured) => {
+            Ok(UpdateOutcome::Unconfigured) => {
+                self.settings_actions.update_release = None;
+                if matches!(trigger, CheckTrigger::User) {
+                    self.show_notice(
+                        true,
+                        self.t("未配置更新来源", "No update source configured")
+                            .into(),
+                    );
+                }
+            }
+            Ok(UpdateOutcome::NoUpdate) => {
                 self.settings_actions.update_release = None;
                 if matches!(trigger, CheckTrigger::User) {
                     self.show_notice(

@@ -115,9 +115,15 @@ impl Engine {
                 }
             }
         };
+        snapshot.capabilities.push("history_since".into());
         let history = History::open(&paths.history_file).ok();
         if let Some(h) = &history {
             let _ = h.prune(snapshot.settings.history_retention_days);
+            snapshot.history_cursor = h
+                .recent(1)
+                .ok()
+                .and_then(|v| v.first().map(|e| e.id))
+                .unwrap_or_default();
             snapshot.last_success_at = h.statistics().ok().and_then(|s| s.last_success_at);
         }
         let mut result = Self {
@@ -180,6 +186,11 @@ impl Engine {
     }
     fn emit(&mut self) {
         self.snapshot.sequence = self.snapshot.sequence.wrapping_add(1);
+        self.snapshot.history_cursor = self
+            .publish
+            .borrow()
+            .history_cursor
+            .max(self.snapshot.history_cursor);
         self.publish.send_replace(self.snapshot.clone());
     }
     fn event(&self, kind: &str, message: &str, account: Option<&str>, duration: Option<u64>) {
@@ -201,7 +212,14 @@ impl Engine {
         details: &serde_json::Value,
     ) {
         if let Some(history) = &self.history {
-            let _ = history.record_details(kind, message, account, duration, details);
+            if history
+                .record_details(kind, message, account, duration, details)
+                .is_ok()
+            {
+                let cursor = history.last_insert_id();
+                self.publish
+                    .send_modify(|state| state.history_cursor = cursor);
+            }
         }
         if log_rank(level) > log_rank(&self.snapshot.settings.log_level) {
             return;
@@ -1819,6 +1837,14 @@ impl Engine {
                         .as_ref()
                         .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
                         .recent(limit)?,
+                ));
+            }
+            Command::HistorySince { after_id } => {
+                return Ok(ReplyData::History(
+                    self.history
+                        .as_ref()
+                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
+                        .since(after_id)?,
                 ));
             }
             Command::HistoryBefore { limit, before_id } => {

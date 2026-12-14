@@ -16,7 +16,7 @@ mod window_placement;
 
 use bitnet_core::{
     AccountInfo, AppError, AuthState, Command, EngineState, Environment, ErrorCode, NetworkRule,
-    ReplyData, Scope, Secret, Settings, Snapshot, Statistics, APP_VERSION,
+    ReplyData, Scope, Secret, Settings, Snapshot, Statistics,
 };
 use bitnet_core::{HealthExpect, HealthTarget as ConfigHealthTarget, MAX_HEALTH_TARGETS};
 use bitnet_desktop::{notifications, Incoming, Intent, Role};
@@ -159,6 +159,8 @@ fn preview_only() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Page {
+    Logs,
+    Report,
     Dashboard,
     Status,
     Accounts,
@@ -185,25 +187,12 @@ enum HealthDetail {
     Ipv6,
 }
 impl Page {
-    /// Sub-tab label inside the connection area; never equal to the area name.
-    fn tab_label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Status, false) => "状态",
-            (Self::Status, true) => "Status",
-            _ => self.label(english),
-        }
-    }
-
-    const ALL: [Self; 5] = [
-        Self::Dashboard,
-        Self::Accounts,
-        Self::Networks,
-        Self::Service,
-        Self::Settings,
-    ];
-
     fn label(self, english: bool) -> &'static str {
         match (self, english) {
+            (Self::Logs, false) => "事件日志",
+            (Self::Logs, true) => "Event log",
+            (Self::Report, false) => "诊断报告",
+            (Self::Report, true) => "Diagnostic report",
             (Self::Dashboard, false) => "看板",
             (Self::Dashboard, true) => "Dashboard",
             (Self::Status, false) => "连接",
@@ -537,11 +526,21 @@ fn confirmation_target(snapshot: &Snapshot) -> Option<(String, String)> {
 enum Message {
     WindowSize(window::Id, iced::Size),
     TogglePanel,
+    Anchor(window::Id, Option<iced::Point>, iced::Size),
+    Drag,
+    Resize(window::Direction),
+    CopyIp(String),
+    AddressCopied(bool),
+    Turn(u8),
+    TurnMid(Instant),
+    EditNetwork(NetworkSection),
+    EditSetting(SettingsTab),
     PanelRead(
         u64,
         Scope,
         Option<Statistics>,
         Option<Vec<bitnet_core::HistoryEvent>>,
+        Option<u64>,
     ),
     Tick,
     TrayObserved(bool),
@@ -572,7 +571,6 @@ enum Message {
     AutomaticChanged(bool),
     BeginAutomatic,
     NumberChanged(NumericSetting, String),
-    SettingsTabChanged(SettingsTab),
     RestoreCheckDefaults,
     OpenHealthEditor,
     HealthPreviewPage(usize),
@@ -585,7 +583,6 @@ enum Message {
     CancelHealthEditor,
     ToggleAlternateAdapters,
     NetworkBack,
-    NetworkTab(NetworkSection),
     NetworkPage(usize),
     BeginRule,
     CommitNumber(u64),
@@ -641,9 +638,15 @@ enum Message {
     GuidedRepairCompleted(Result<MaintenanceResult, AppError>),
     GuidedRecheckReady(u64, std::sync::Arc<diagnostics::Report>, RepairResult),
     Ipv6StackResetObserved(Result<Option<maintenance::Ipv6StackResetStatus>, AppError>),
+    MoreLogs,
+    DashboardTick,
+    NewLogs(u64, Scope, Option<Vec<bitnet_core::HistoryEvent>>),
+    ExpandLog(i64),
+    #[allow(dead_code)] // External viewer retained for optional desktop integrations.
     OpenDiagnostics,
     DiagnosticsOpened(Result<(), AppError>),
     DiagnosticsCopied(bool),
+    #[allow(dead_code)]
     WebLogs(WebAction),
     WebLogsFinished(WebAction, Result<(), LaunchError>),
     WindowOpened(window::Id),
@@ -900,9 +903,7 @@ impl App {
         let client = Client::frontend(mode.into());
         let tray = tray_ready.then_some(tray::Tray);
         let geometry = gui_preferences::read_geometry();
-        let page = geometry
-            .and_then(|geometry| geometry.page)
-            .unwrap_or(Page::Dashboard);
+        let page = Page::Dashboard;
         let mut app = Self {
             client,
             mode,
@@ -1217,6 +1218,14 @@ impl App {
     }
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            if self.desktop_exit == DesktopExit::Visible
+                && (self.page == Page::Logs
+                    || (self.page == Page::Dashboard && !self.compact_dashboard()))
+            {
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::DashboardTick)
+            } else {
+                Subscription::none()
+            },
             window::resize_events().map(|(id, size)| Message::WindowSize(id, size)),
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
             if self.password_revealed_until.is_some() {
@@ -1262,27 +1271,20 @@ impl App {
         if let Some(id) = self.window {
             return Self::focus_window(id);
         }
-        let mut settings = window::Settings {
-            size: iced::Size::new(900.0, 620.0),
-            min_size: Some(iced::Size::new(840.0, 600.0)),
-            exit_on_close_request: false,
-            ..window::Settings::default()
+        let size = if self.compact_dashboard() {
+            iced::Size::new(320., 262.)
+        } else {
+            iced::Size::new(860., 480.)
         };
-        if self.page == Page::Dashboard {
-            settings.min_size = Some(iced::Size::new(840., 480.));
-            settings.size = iced::Size::new(860., 480.);
-        }
-        if let Some(geometry) = gui_preferences::read_geometry() {
-            geometry.apply(&mut settings);
-        }
-        if self.compact_dashboard() {
-            settings.size = if self.first_use() {
-                iced::Size::new(320., 286.)
-            } else {
-                iced::Size::new(320., 224.)
-            };
-            settings.min_size = Some(settings.size);
-            settings.maximized = false;
+        let mut settings = window::Settings {
+            size,
+            min_size: Some(size),
+            decorations: false,
+            exit_on_close_request: false,
+            ..Default::default()
+        };
+        if let Some(g) = gui_preferences::read_geometry() {
+            g.apply(&mut settings);
         }
         let (id, task) = window::open(settings);
         self.window = Some(id);
@@ -1308,13 +1310,13 @@ impl App {
         }
         self.desktop_exit = DesktopExit::Capturing;
         self.password_revealed_until = None;
-        let page = self.page;
+        let compact = self.dashboard.compact;
         let task = if let Some(id) = self.window.filter(|_| self.window_ready) {
             window::position(id).then(move |position| {
                 window::size(id).then(move |size| {
                     window::is_maximized(id).map(move |maximized| {
                         Message::SaveWindowGeometry(gui_preferences::Geometry::new(
-                            position, size, maximized, page,
+                            position, size, maximized, compact,
                         ))
                     })
                 })
@@ -1396,6 +1398,9 @@ impl App {
         {
             self.statistics = None;
             self.dashboard.events.clear();
+            self.dashboard.logs.clear();
+            self.dashboard.expanded.clear();
+            self.dashboard.more_logs = false;
             self.dashboard.history_error = false;
             self.dashboard.updated = None;
         }
@@ -1752,7 +1757,6 @@ impl App {
                 | Message::GuidedRepairCompleted(Err(_))
         );
         let task = self.update_inner(message);
-        let layout = self.sync_dashboard_size();
         if failed
             && matches!(
                 self.desktop_exit,
@@ -1761,7 +1765,7 @@ impl App {
         {
             return Task::batch([task, self.cancel_exit()]);
         }
-        Task::batch([task, layout, self.advance_exit()])
+        Task::batch([task, self.advance_exit()])
     }
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
@@ -1770,16 +1774,81 @@ impl App {
                 self.remember_size(id, size);
                 Task::none()
             }
-            Message::TogglePanel => {
-                self.dashboard.compact = !self.dashboard.compact;
+            Message::TogglePanel => self.toggle_density(),
+            Message::Anchor(id, p, size) => self.anchor(id, p, size),
+            Message::Resize(dir) => self
+                .window
+                .map_or_else(Task::none, |id| window::drag_resize(id, dir)),
+            Message::Drag => self.window.map_or_else(Task::none, window::drag),
+            Message::CopyIp(value) => {
+                iced::clipboard::write(value).map(|result| Message::AddressCopied(result.is_ok()))
+            }
+            Message::AddressCopied(ok) => {
+                self.show_notice(
+                    !ok,
+                    if ok {
+                        self.t("已复制地址", "Address copied")
+                    } else {
+                        self.t("复制失败", "Copy failed")
+                    }
+                    .into(),
+                );
                 Task::none()
             }
-            Message::PanelRead(epoch, scope, stats, events) => {
+            Message::Turn(mask) => {
+                let t = Instant::now();
+                self.dashboard.transition = Some(t);
+                self.dashboard.turning = if mask == 0 {
+                    if self.dashboard.back & 1 == 0 {
+                        63 ^ self.dashboard.back
+                    } else {
+                        self.dashboard.back
+                    }
+                } else {
+                    mask
+                };
+                self.dashboard.swapped = false;
+                Task::perform(
+                    async { tokio::time::sleep(Duration::from_millis(110)).await },
+                    move |_| Message::TurnMid(t),
+                )
+            }
+            Message::TurnMid(t) => {
+                if self.dashboard.transition == Some(t) && !self.dashboard.swapped {
+                    self.dashboard.back ^= self.dashboard.turning;
+                    self.dashboard.swapped = true;
+                    if self.dashboard.back & self.dashboard.turning & 2 != 0 {
+                        self.dashboard.updated = None;
+                        return self.read_dashboard();
+                    }
+                }
+                Task::none()
+            }
+            Message::EditNetwork(section) => {
+                let task = self.update_inner(Message::Navigate(Page::Networks));
+                self.network_section = section;
+                task
+            }
+            Message::EditSetting(tab) => {
+                if self.page == Page::Settings {
+                    if self.settings_tab == tab {
+                        return Task::none();
+                    }
+                    self.settings_tab = tab;
+                    return self.settings_tab_entered();
+                }
+                self.settings_tab = tab;
+                self.update_inner(Message::Navigate(Page::Settings))
+            }
+            Message::PanelRead(epoch, scope, stats, events, log_bytes) => {
                 self.dashboard.reading = false;
                 if epoch == self.request_epoch
                     && self.snapshot_current
                     && self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
                 {
+                    if let Some(bytes) = log_bytes {
+                        self.log_size = Some((scope, bytes));
+                    }
                     self.statistics = stats;
                     self.dashboard.history_error = events.is_none();
                     self.dashboard.events = events.unwrap_or_default();
@@ -1877,7 +1946,9 @@ impl App {
                 } else {
                     Self::observe_service()
                 };
-                let status = if !self.snapshot_current && !self.busy && !self.connecting {
+                let status = if self.busy {
+                    Task::none()
+                } else if !self.snapshot_current && !self.connecting {
                     self.request_epoch = self.request_epoch.wrapping_add(1);
                     self.connecting = true;
                     Self::connect(self.client.clone())
@@ -1912,7 +1983,6 @@ impl App {
                     update,
                     log_size,
                     ipv6_recheck,
-                    self.read_dashboard(),
                 ])
             }
             Message::NotificationSent(result) => {
@@ -1952,7 +2022,7 @@ impl App {
                 } else {
                     Task::none()
                 };
-                Task::batch([ipv6, automatic, self.read_dashboard()])
+                Task::batch([ipv6, automatic])
             }
             Message::Refreshed(epoch, result) => {
                 self.polling = false;
@@ -1968,7 +2038,11 @@ impl App {
                         self.connection_error = Some(error);
                     }
                 }
-                Task::none()
+                if self.dashboard.updated.is_none() {
+                    self.read_dashboard()
+                } else {
+                    Task::none()
+                }
             }
             Message::Completed(result) => {
                 self.busy = false;
@@ -2060,7 +2134,12 @@ impl App {
                         self.apply_snapshot(*snapshot);
                         self.show_notice(attention, message);
                     }
-                    Ok(ReplyData::History(_)) => {}
+                    Ok(ReplyData::History(mut logs)) => {
+                        self.dashboard.more_logs = logs.len() > LOG_BATCH;
+                        logs.truncate(LOG_BATCH);
+                        self.dashboard.logs.extend(logs);
+                        return self.follow_logs();
+                    }
                     Ok(ReplyData::LogSize { scope, bytes }) => {
                         self.log_size = Some((scope, bytes));
                     }
@@ -2105,7 +2184,59 @@ impl App {
                     self.refresh()
                 }
             }
+            Message::ExpandLog(id) => {
+                if !self.dashboard.expanded.insert(id) {
+                    self.dashboard.expanded.remove(&id);
+                }
+                Task::none()
+            }
+            Message::DashboardTick => {
+                if self.page == Page::Logs {
+                    self.follow_logs()
+                } else {
+                    self.read_dashboard()
+                }
+            }
+            Message::NewLogs(epoch, scope, rows) => {
+                self.dashboard.watching = false;
+                if self.page != Page::Logs
+                    || epoch != self.request_epoch
+                    || !self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
+                {
+                    return Task::none();
+                }
+                let Some(mut rows) = rows else {
+                    return Task::none();
+                };
+                let latest = self.dashboard.logs.first().map_or(0, |e| e.id);
+                rows.retain(|e| e.id > latest);
+                rows.sort_by_key(|e| std::cmp::Reverse(e.id));
+                self.dashboard.logs.splice(0..0, rows);
+                self.follow_logs()
+            }
+            Message::MoreLogs => {
+                if let Some(last) = self.dashboard.logs.last() {
+                    self.execute(Command::HistoryBefore {
+                        limit: (LOG_BATCH + 1) as u32,
+                        before_id: last.id,
+                    })
+                } else {
+                    Task::none()
+                }
+            }
             Message::Navigate(page) => match page {
+                Page::Logs => {
+                    if self.busy {
+                        return Task::none();
+                    }
+                    self.page = page;
+                    self.dashboard.logs.clear();
+                    self.dashboard.more_logs = false;
+                    self.dashboard.expanded.clear();
+                    self.execute(Command::History {
+                        limit: (LOG_BATCH + 1) as u32,
+                    })
+                }
                 Page::Networks => {
                     if self.page != Page::Networks {
                         self.network_return = self.page;
@@ -2251,6 +2382,9 @@ impl App {
                 self.network_offset = 0;
                 self.statistics = None;
                 self.dashboard.events.clear();
+                self.dashboard.logs.clear();
+                self.dashboard.expanded.clear();
+                self.dashboard.more_logs = false;
                 self.dashboard.history_error = false;
                 self.dashboard.updated = None;
                 self.log_size = None;
@@ -2391,6 +2525,9 @@ impl App {
                     }
                     self.log_size = None;
                     self.dashboard.events.clear();
+                    self.dashboard.logs.clear();
+                    self.dashboard.expanded.clear();
+                    self.dashboard.more_logs = false;
                     self.dashboard.updated = None;
                     self.execute(Command::ClearLogs {
                         expected_scope: scope,
@@ -2440,6 +2577,13 @@ impl App {
                 }
                 if self.page == Page::Networks {
                     return self.update(Message::NetworkBack);
+                }
+                if self.page != Page::Dashboard {
+                    return self.update(Message::Navigate(if self.page == Page::Report {
+                        Page::Diagnostics
+                    } else {
+                        Page::Dashboard
+                    }));
                 }
                 match self.window {
                     Some(id) if self.tray.as_ref().is_some_and(tray::Tray::is_available) => {
@@ -2700,13 +2844,6 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SettingsTabChanged(tab) => {
-                if self.page != Page::Settings || self.settings_tab == tab {
-                    return Task::none();
-                }
-                self.settings_tab = tab;
-                self.settings_tab_entered()
-            }
             Message::HealthPreviewPage(offset) => {
                 self.health_preview_offset = offset;
                 Task::none()
@@ -2714,6 +2851,7 @@ impl App {
             Message::RestoreCheckDefaults => {
                 if self.snapshot_current && !self.busy {
                     let defaults = Settings::default();
+                    self.draft.status_interval = defaults.status_interval_secs.to_string();
                     self.draft.health_interval = defaults.health_interval_secs.to_string();
                     self.draft.retry_maximum = defaults.retry_max_secs.to_string();
                     self.draft.request_timeout = defaults.request_timeout_secs.to_string();
@@ -2844,13 +2982,6 @@ impl App {
             Message::NetworkBack => {
                 self.enabling_automatic = false;
                 self.page = self.network_return;
-                Task::none()
-            }
-            Message::NetworkTab(section) => {
-                {
-                    self.network_section = section;
-                    self.network_offset = 0;
-                }
                 Task::none()
             }
             Message::NetworkPage(offset) => {
@@ -3162,7 +3293,8 @@ impl App {
                 if self.tray.is_some() {
                     self.request_exit().1
                 } else {
-                    Task::none()
+                    self.window
+                        .map_or_else(Task::none, |id| window::minimize(id, true))
                 }
             }
             Message::WindowCloseRequested(id) => {
@@ -3293,8 +3425,21 @@ fn format_log_size(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     }
 }
+const LOG_BATCH: usize = 30;
 fn format_duration(seconds: u64) -> String {
-    format!("{} h {:02} min", seconds / 3600, (seconds / 60) % 60)
+    elapsed_units(seconds, ["d", "h", "m"])
+}
+fn elapsed_units(seconds: u64, units: [&str; 3]) -> String {
+    let parts = [seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60];
+    if seconds < 60 {
+        return format!("0{}", units[2]);
+    }
+    parts
+        .into_iter()
+        .zip(units)
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, u)| format!("{n}{u}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -3728,14 +3873,14 @@ mod tests {
         app.page = Page::Settings;
         app.settings_tab = SettingsTab::Updates;
         assert_eq!(
-            app.update(Message::SettingsTabChanged(SettingsTab::Updates))
+            app.update(Message::EditSetting(SettingsTab::Updates))
                 .units(),
             0
         );
         assert_eq!(app.update(Message::Navigate(Page::Settings)).units(), 0);
-        let _ = app.update(Message::SettingsTabChanged(SettingsTab::General));
+        let _ = app.update(Message::EditSetting(SettingsTab::General));
         assert_eq!(app.settings_tab, SettingsTab::General);
-        let _ = app.update(Message::SettingsTabChanged(SettingsTab::Updates));
+        let _ = app.update(Message::EditSetting(SettingsTab::Updates));
         assert_eq!(app.settings_tab, SettingsTab::Updates);
     }
 
@@ -3749,7 +3894,9 @@ mod tests {
                 scope,
                 Some(Statistics::default()),
                 Some(vec![]),
+                Some(23),
             ));
+            assert!(app.log_size.is_none());
             assert!(app.statistics.is_none());
             assert!(app.dashboard.updated.is_none());
         }
@@ -3758,12 +3905,27 @@ mod tests {
             Scope::User,
             Some(Statistics::default()),
             None,
+            Some(42),
         ));
+        assert_eq!(app.log_size, Some((Scope::User, 42)));
         assert!(app.statistics.is_some() && app.dashboard.history_error);
         app.apply_snapshot(Snapshot::new(Scope::System));
         assert!(app.statistics.is_none() && app.dashboard.updated.is_none());
     }
 
+    #[test]
+    fn synchronized_flip_follows_core_and_keeps_dimensions() {
+        let mut app = login_fixture();
+        let size = app.dashboard.size;
+        for (mask, expected) in [(4, 4), (0, 63), (1, 62), (0, 63), (0, 0)] {
+            let _ = app.update(Message::Turn(mask));
+            let t = app.dashboard.transition.unwrap();
+            let _ = app.update(Message::TurnMid(t));
+            let _ = app.update(Message::TurnMid(t));
+            assert_eq!(app.dashboard.back, expected);
+            assert_eq!(app.dashboard.size, size);
+        }
+    }
     #[test]
     fn dashboard_navigation_keeps_drafts_and_reaches_management_tools() {
         let mut app = login_fixture();
@@ -3773,8 +3935,8 @@ mod tests {
         let _ = app.update(Message::TogglePanel);
         assert!(app.compact_dashboard());
         let _ = app.update(Message::Navigate(Page::Networks));
-        assert!(!app.compact_dashboard());
-        let _ = app.update(Message::NetworkTab(NetworkSection::Ipv6));
+        assert!(app.compact_dashboard());
+        let _ = app.update(Message::EditNetwork(NetworkSection::Ipv6));
         assert_eq!(app.network_section, NetworkSection::Ipv6);
         let _ = app.update(Message::Navigate(Page::Dashboard));
         assert!(app.compact_dashboard());

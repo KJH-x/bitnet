@@ -1,4 +1,5 @@
 //! Live panels share the same messages, confirmation dialogs and IPC as detail pages.
+mod back;
 use super::*;
 use iced::widget::column;
 type Panel<'a> = Element<'a, Message>;
@@ -39,20 +40,17 @@ fn item<'a>(
         design::flat_button
     })
 }
-fn wide<'a>(title: &'static str, msg: Option<Message>) -> iced::widget::Button<'a, Message> {
-    button(button_label(title, 12.))
-        .padding([4, 6])
-        .on_press_maybe(msg)
-        .width(Length::Fill)
-        .style(design::flat_button)
+fn quick<'a>(name: &'static str, msg: Option<Message>) -> iced::widget::Button<'a, Message> {
+    item(name, msg, false).padding([4, 6])
 }
+
 fn link<'a>(title: &'static str, page: Page) -> Panel<'a> {
     item(title, Some(Message::Navigate(page)), false).into()
 }
 fn section<'a>(title: &'static str, body: Panel<'a>, footer: Panel<'a>) -> Panel<'a> {
     container(
         column![
-            container(label(title, 13., design::text))
+            container(label(title, 14., design::text).font(design::family_medium()))
                 .width(Length::Fill)
                 .padding([6, 10])
                 .style(design::chrome),
@@ -62,8 +60,12 @@ fn section<'a>(title: &'static str, body: Panel<'a>, footer: Panel<'a>) -> Panel
             App::rule(false),
             container(footer)
                 .width(Length::Fill)
-                .center_y(36)
-                .padding([0, 8])
+                .center_y(FOOTER_HEIGHT)
+                .padding(iced::Padding {
+                    right: 32.,
+                    left: 8.,
+                    ..Default::default()
+                })
                 .style(design::chrome)
         ]
         .height(Length::Fill),
@@ -79,6 +81,13 @@ impl App {
         let compact = self.compact_dashboard();
         let snap = self.snapshot.as_ref().filter(|_| self.snapshot_current);
         let first = self.first_use();
+        let toolbar = |title: &'static str, zh: f32, en: f32, msg| {
+            toolbar_control(
+                text(title).size(12).wrapping(text::Wrapping::None),
+                if self.english() { en } else { zh },
+                msg,
+            )
+        };
         let mut bar = row![
             label(
                 if preview_only() {
@@ -94,33 +103,50 @@ impl App {
         .align_y(alignment::Vertical::Center)
         .spacing(5);
         if !first && snap.is_some() {
-            if compact {
-                bar = bar.push(link(self.t("诊断", "Tests"), Page::Diagnostics));
-            } else {
-                bar = bar
-                    .push(ips_eye_button(self.ips_revealed))
-                    .push(link(self.t("连接详情", "Details"), Page::Status));
+            if !compact {
+                bar = bar.push(ips_eye_button(self.ips_revealed));
             }
-            bar = bar.push(item(
-                if compact {
-                    self.t("看板", "Expand")
+            bar = bar.push(if compact {
+                toolbar(self.t("看板", "Expand"), 40., 58., Message::TogglePanel)
+            } else {
+                toolbar(
+                    self.t("收起看板", "Compact"),
+                    64.,
+                    68.,
+                    Message::TogglePanel,
+                )
+            });
+            bar = bar.push(toolbar(
+                if self.dashboard.back & 1 == 0 {
+                    self.t("设置", "Settings")
                 } else {
-                    self.t("收起看板", "Compact")
+                    self.t("返回", "Back")
                 },
-                Some(Message::TogglePanel),
-                false,
+                40.,
+                62.,
+                Message::Turn(0),
             ));
+        } else {
+            bar = bar
+                .push(toolbar(
+                    self.t("后台", "Service"),
+                    40.,
+                    60.,
+                    Message::Navigate(Page::Service),
+                ))
+                .push(toolbar(
+                    self.t("设置", "Settings"),
+                    40.,
+                    62.,
+                    Message::EditSetting(SettingsTab::General),
+                ));
         }
-        bar = bar
-            .push(link(self.t("后台", "Service"), Page::Service))
-            .push(link(self.t("设置", "Settings"), Page::Settings));
-        if !compact && self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-            bar = bar.push(item(
-                self.t("隐藏", "Hide"),
-                Some(Message::HideWindow),
-                false,
-            ));
-        }
+        bar = bar.push(toolbar(
+            self.t("隐藏", "Hide"),
+            40.,
+            44.,
+            Message::HideWindow,
+        ));
         let body: Panel = match snap {
             None => container(
                 column![
@@ -149,27 +175,26 @@ impl App {
             .center(Length::Fill)
             .into(),
             Some(s) if first => self.onboarding(s),
-            Some(s) if compact => container(self.identity(s, true))
-                .center(Length::Fill)
-                .into(),
+            Some(s) if compact => self.tile(1, self.identity(s)),
             Some(s) => {
-                let side = |top, bottom| {
-                    column![top, bottom]
-                        .spacing(6)
-                        .width(Length::FillPortion(10))
-                        .height(Length::Fill)
-                };
-                let center = column![
-                    container(self.identity(s, false)).height(Length::Fill),
-                    self.event_panel()
+                let side = |a, b| column![a, b].spacing(6).width(264).height(Length::Fill);
+                let core = column![
+                    self.tile(1, self.identity(s)),
+                    self.tile(2, self.event_panel())
                 ]
                 .spacing(6)
-                .width(Length::FillPortion(12))
+                .width(Length::Fill)
                 .height(Length::Fill);
                 row![
-                    side(self.adapter_panel(s), self.probe_panel(s)),
-                    center,
-                    side(self.account_panel(s), self.stats_panel())
+                    side(
+                        self.tile(4, self.adapter_panel(s)),
+                        self.tile(8, self.probe_panel(s))
+                    ),
+                    core,
+                    side(
+                        self.tile(16, self.account_panel(s)),
+                        self.tile(32, self.stats_panel())
+                    )
                 ]
                 .spacing(6)
                 .height(Length::Fill)
@@ -192,6 +217,32 @@ impl App {
         .into()
     }
 
+    fn tile<'a>(&'a self, bit: u8, front: Panel<'a>) -> Panel<'a> {
+        let body = if self.dashboard.back & bit == 0 {
+            front
+        } else {
+            self.reverse(bit, self.snapshot.as_ref().expect("dashboard snapshot"))
+        };
+        let flip = button(
+            iced::widget::canvas(Fold)
+                .width(FOOTER_HEIGHT / 2.)
+                .height(FOOTER_HEIGHT / 2.),
+        )
+        .on_press(Message::Turn(bit))
+        .padding(0)
+        .style(design::bare_button);
+        let tile = stack![
+            container(body)
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .clip(true),
+            container(flip)
+                .align_right(Length::Fill)
+                .align_bottom(Length::Fill)
+        ]
+        .into();
+        self.reveal_tile(tile, bit)
+    }
     fn onboarding(&self, s: &Snapshot) -> Panel<'_> {
         let ready = s.active_binding.is_some();
         let mut steps = column![container(label(
@@ -260,7 +311,7 @@ impl App {
         .into()
     }
 
-    fn identity<'a>(&'a self, s: &'a Snapshot, compact: bool) -> Panel<'a> {
+    fn identity<'a>(&'a self, s: &'a Snapshot) -> Panel<'a> {
         let online = s.session.auth == AuthState::Authenticated;
         let system = bitnet_runtime::engine::uses_system_authentication(s);
 
@@ -392,6 +443,7 @@ impl App {
                     enabled.then_some(Message::Ask(Confirmation::Logout)),
                     false,
                 )
+                .style(design::danger_outline)
             } else {
                 item(
                     self.t("登录", "Sign in"),
@@ -408,48 +460,6 @@ impl App {
             activity::divider(head.into(), busy, Color::from_rgb8(110, 139, 255)),
             container(account).padding([6, 10])
         ];
-        if !compact {
-            let info = s
-                .active_binding
-                .as_ref()
-                .and_then(|b| s.interfaces.iter().find(|i| i.id == b.interface_id))
-                .and_then(|i| i.ipv4.first())
-                .filter(|_| self.ips_revealed)
-                .map(ToString::to_string);
-            body = body.push(
-                container(
-                    row![
-                        label(
-                            info.unwrap_or_else(|| if s.network_trusted {
-                                self.t("已信任此网络", "Trusted network")
-                            } else {
-                                self.t("尚未信任此网络", "Untrusted network")
-                            }
-                            .into()),
-                            12.,
-                            design::muted
-                        )
-                        .width(Length::Fill),
-                        item(
-                            if online {
-                                self.t("重新认证", "Reauthenticate")
-                            } else {
-                                self.t("单次登录", "One-time sign-in")
-                            },
-                            if online {
-                                (enabled && !s.accounts.is_empty())
-                                    .then_some(Message::Ask(Confirmation::ForceLogin))
-                            } else {
-                                enabled.then_some(Message::OpenQuickLogin)
-                            },
-                            false
-                        )
-                    ]
-                    .align_y(alignment::Vertical::Center),
-                )
-                .padding([2, 10]),
-            );
-        }
         let val = |key: &str, v: Option<String>| {
             label(
                 format!("{} {}", key, v.unwrap_or_else(|| "—".into())),
@@ -465,18 +475,16 @@ impl App {
             gap(),
             val(
                 self.t("在线", "Time"),
-                s.session
-                    .online_seconds
-                    .map(|n| format!("{}h{}m", n / 3600, n / 60 % 60))
+                s.session.online_seconds.map(format_duration)
             )
         ];
-        if !self.english() || !compact {
+        if !self.english() {
             metrics = metrics.push(gap()).push(val(
                 self.t("余额", "Bal."),
                 s.session.balance.map(|v| format!("¥{v:.2}")),
             ));
         }
-        let inline = self.notice.as_ref().filter(|(error, _)| compact && !error);
+        let inline = self.notice.as_ref().filter(|(error, _)| !error);
         let metrics: Panel = if let Some((_, message)) = inline {
             button(
                 label(message, 12., design::success)
@@ -495,21 +503,6 @@ impl App {
                 .into()
         };
         body = body.push(metrics);
-        let mut bottom = row![label(
-            if s.scope == Scope::System {
-                self.t("系统后台", "Service")
-            } else {
-                self.t("个人后台", "Personal")
-            },
-            12.,
-            design::muted
-        )
-        .width(Length::Fill)]
-        .spacing(5)
-        .align_y(alignment::Vertical::Center);
-        if compact {
-            bottom = bottom.push(link(self.t("详情", "Details"), Page::Status));
-        }
         let primary = if failed {
             link(self.t("管理账号", "Accounts"), Page::Accounts)
         } else if disconnected {
@@ -539,25 +532,54 @@ impl App {
             )
             .into()
         };
-        bottom = bottom.push(primary);
-        if !compact {
-            body = body.push(grow());
-        }
-        container(body.push(container(bottom).padding([5, 10])))
-            .height(if compact {
-                Length::Shrink
-            } else {
-                Length::Fill
-            })
-            .padding(1)
-            .width(Length::Fill)
-            .style(|theme| {
-                let mut style = design::panel(theme);
-                style.border.color = design::accent(theme);
-                style.border.width = 1.;
-                style
-            })
-            .into()
+        let bottom = row![
+            quick(
+                self.t("详情", "Details"),
+                Some(Message::Navigate(Page::Status))
+            ),
+            primary
+        ]
+        .spacing(5)
+        .align_y(alignment::Vertical::Center);
+        let scope = if s.scope == Scope::System {
+            self.t("系统后台", "Service")
+        } else {
+            self.t("个人后台", "Personal")
+        };
+        let current = self.snapshot_current;
+        let connection =
+            text(scope)
+                .size(12)
+                .style(move |theme: &Theme| iced::widget::text::Style {
+                    color: Some(if current {
+                        design::success(theme).scale_alpha(0.68)
+                    } else {
+                        design::muted(theme)
+                    }),
+                });
+        body = body
+            .push(container(connection).padding([6, 10]))
+            .push(grow())
+            .push(App::rule(false));
+        container(
+            body.push(
+                container(bottom)
+                    .width(Length::Fill)
+                    .center_y(FOOTER_HEIGHT)
+                    .padding([0, 8])
+                    .style(design::chrome),
+            ),
+        )
+        .height(Length::Fill)
+        .padding(1)
+        .width(Length::Fill)
+        .style(|theme| {
+            let mut style = design::panel(theme);
+            style.border.color = design::accent(theme);
+            style.border.width = 1.;
+            style
+        })
+        .into()
     }
     fn adapter_panel<'a>(&'a self, s: &'a Snapshot) -> Panel<'a> {
         let active = |i: &bitnet_core::NetworkInterface| {
@@ -592,25 +614,36 @@ impl App {
             } else {
                 self.t("未连接", "Down")
             };
-            let info = if self.ips_revealed {
-                i.ipv4.first().map(|ip| match i.dns.first() {
-                    Some(dns) => format!("{ip} · DNS {dns}"),
-                    None => ip.to_string(),
-                })
-            } else {
-                None
-            }
-            .or_else(|| i.ssid.clone())
-            .unwrap_or_else(|| {
-                if i.virtual_adapter {
-                    self.t("虚拟网卡", "Virtual")
-                } else if i.wireless {
-                    "Wi-Fi"
-                } else {
-                    self.t("以太网", "Ethernet")
+            let address = |caption: String, value: String| {
+                iced::widget::mouse_area(label(caption, 12., design::muted))
+                    .on_press(Message::CopyIp(value))
+                    .interaction(mouse::Interaction::Pointer)
+            };
+            let info: Panel = if self.ips_revealed && !i.ipv4.is_empty() {
+                let ip = i.ipv4[0].to_string();
+                let mut line = row![address(ip.clone(), ip)].spacing(6);
+                if let Some(dns) = i.dns.first() {
+                    line = line.push(address(format!("DNS {dns}"), dns.to_string()));
                 }
+                line.into()
+            } else {
+                label(
+                    i.ssid.clone().unwrap_or_else(|| {
+                        if i.virtual_adapter {
+                            self.t("虚拟网卡", "Virtual")
+                        } else if i.wireless {
+                            "Wi-Fi"
+                        } else {
+                            self.t("以太网", "Ethernet")
+                        }
+                        .into()
+                    }),
+                    12.,
+                    design::muted,
+                )
+                .width(Length::Fill)
                 .into()
-            });
+            };
             body = body.push(column![
                 row![
                     label(&i.name, 13., design::text).width(Length::Fill),
@@ -625,13 +658,13 @@ impl App {
                     )
                 ]
                 .spacing(6),
-                label(info, 12., design::muted).width(Length::Fill)
+                info
             ]);
         }
         section(
             self.t("网卡", "Adapters"),
             body.into(),
-            wide(
+            quick(
                 self.t("选择网卡与管理规则", "Adapters and rules"),
                 Some(Message::Navigate(Page::Networks)),
             )
@@ -663,7 +696,17 @@ impl App {
                 }
             ),
             gap(),
-            label(self.relative_time(s.health.checked_at), 12., design::muted)
+            label(
+                s.health
+                    .checked_at
+                    .max(self.ipv6_health_for_view(s).ipv6_checked_at)
+                    .map_or_else(
+                        || self.t("暂无记录", "No result").into(),
+                        |at| self.relative_time(Some(at))
+                    ),
+                12.,
+                design::muted
+            )
         ]]
         .spacing(8);
         for (name, health, detail) in [
@@ -690,14 +733,15 @@ impl App {
             };
             body = body.push(
                 row![
-                    label(name, 13., design::text),
-                    gap(),
+                    label(name, 13., design::text).width(Length::Fill),
                     label(
-                        timing.map(|ms| format!("{ms} ms")).unwrap_or_default(),
+                        timing.map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
                         12.,
                         design::muted
-                    ),
-                    gap(),
+                    )
+                    .align_x(alignment::Horizontal::Right)
+                    .width(68),
+                    Space::new().width(12),
                     self.health_badge(health, detail, 100.)
                 ]
                 .align_y(alignment::Vertical::Center),
@@ -706,7 +750,7 @@ impl App {
         section(
             self.t("网络检测", "Network health"),
             body.into(),
-            wide(
+            quick(
                 self.t("查看诊断报告", "Diagnostics"),
                 Some(Message::Navigate(Page::Diagnostics)),
             )
@@ -787,11 +831,11 @@ impl App {
             self.t("账号", "Accounts"),
             body.into(),
             row![
-                wide(
+                quick(
                     self.t("添加账号", "Add"),
                     (!self.busy).then_some(Message::AccountAdd)
                 ),
-                wide(
+                quick(
                     self.t("管理账号", "Manage"),
                     Some(Message::Navigate(Page::Accounts))
                 )
@@ -815,28 +859,7 @@ impl App {
             ));
         }
         for event in &self.dashboard.events {
-            let title = match event.kind.as_str() {
-                "network_change" => self.t("网络已切换", "Network changed"),
-                "network_trust" => self.t("网络信任已更新", "Network trust updated"),
-                "account_saved" => self.t("账号已保存", "Account saved"),
-                "account_selected" => self.t("已切换账号", "Account selected"),
-                "account_deleted" => self.t("账号已删除", "Account deleted"),
-                "account_verification_failed" => self.t("账号验证失败", "Verification failed"),
-                "profile_saved" => self.t("认证环境已保存", "Profile saved"),
-                "profile_selected" => self.t("认证环境已切换", "Profile selected"),
-                "profile_deleted" => self.t("认证环境已删除", "Profile deleted"),
-                "paused" => self.t("自动认证已暂停", "Auto sign-in paused"),
-                "logout" => self.t("已注销", "Signed out"),
-                "reconnect" => self.t("已重新连接", "Reconnected"),
-                "login_success" => self.t("登录成功", "Signed in"),
-                "login_failure" => self.t("登录失败", "Sign-in failed"),
-                "environment_observed" => self.t("网络状态已更新", "Network updated"),
-                "online_segment" => self.t("在线时段已记录", "Session recorded"),
-                "session_lost" => self.t("连接中断", "Session lost"),
-                "health_degraded" => self.t("网络异常", "Network issue"),
-                "error" => self.t("后台异常", "Engine error"),
-                _ => self.t("后台活动", "Engine activity"),
-            };
+            let title = self.event_title(event);
             let ink = if matches!(
                 event.kind.as_str(),
                 "login_failure" | "session_lost" | "error" | "health_degraded"
@@ -865,9 +888,9 @@ impl App {
         section(
             self.t("最近事件", "Recent events"),
             body.into(),
-            wide(
+            quick(
                 self.t("全部日志", "Open logs"),
-                (!self.log_viewer_busy).then_some(Message::WebLogs(WebAction::Open)),
+                Some(Message::Navigate(Page::Logs)),
             )
             .into(),
         )
@@ -918,21 +941,82 @@ impl App {
                 design::muted,
             ));
         }
-        let mut actions = row![wide(
-            self.t("刷新统计", "Refresh"),
-            (!self.busy).then_some(Message::Run(Command::Statistics))
-        )]
-        .spacing(5);
-        {
-            actions = actions.push(wide(
-                self.t("详情", "Details"),
-                Some(Message::Navigate(Page::Statistics)),
-            ));
-        }
+        let actions = quick(
+            self.t("详情", "Details"),
+            Some(Message::Navigate(Page::Statistics)),
+        );
         section(
             self.t("运行统计", "Statistics"),
             body.into(),
             actions.into(),
         )
+    }
+}
+
+const FOOTER_HEIGHT: f32 = 36.;
+struct Fold;
+
+impl iced::widget::canvas::Program<Message> for Fold {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        cursor: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::{
+            widget::canvas::{Frame, Path, Stroke},
+            Point,
+        };
+        let mut frame = Frame::new(renderer, bounds.size());
+        let n = bounds.width.min(bounds.height);
+        let ink = if cursor.is_over(bounds) {
+            design::accent(theme)
+        } else {
+            design::muted(theme).scale_alpha(0.36)
+        };
+        let fold = Path::new(|p| {
+            p.move_to(Point::new(0., n));
+            p.line_to(Point::new(n, 0.));
+            p.line_to(Point::new(n, n));
+            p.close();
+        });
+        frame.fill(&fold, ink.scale_alpha(0.15));
+        for (start, end) in [(0., n), (n * 0.5, n - 2.)] {
+            frame.stroke(
+                &Path::line(Point::new(start, end), Point::new(end, start)),
+                Stroke::default().with_color(ink).with_width(1.4),
+            );
+        }
+        vec![frame.into_geometry()]
+    }
+}
+
+impl App {
+    pub(super) fn event_title(&self, event: &bitnet_core::HistoryEvent) -> &'static str {
+        match event.kind.as_str() {
+            "network_change" => self.t("网络已切换", "Network changed"),
+            "network_trust" => self.t("网络信任已更新", "Network trust updated"),
+            "account_saved" => self.t("账号已保存", "Account saved"),
+            "account_selected" => self.t("已切换账号", "Account selected"),
+            "account_deleted" => self.t("账号已删除", "Account deleted"),
+            "account_verification_failed" => self.t("账号验证失败", "Verification failed"),
+            "profile_saved" => self.t("认证环境已保存", "Profile saved"),
+            "profile_selected" => self.t("认证环境已切换", "Profile selected"),
+            "profile_deleted" => self.t("认证环境已删除", "Profile deleted"),
+            "paused" => self.t("自动认证已暂停", "Auto sign-in paused"),
+            "logout" => self.t("已注销", "Signed out"),
+            "reconnect" => self.t("已重新连接", "Reconnected"),
+            "login_success" => self.t("登录成功", "Signed in"),
+            "login_failure" => self.t("登录失败", "Sign-in failed"),
+            "environment_observed" => self.t("网络状态已更新", "Network updated"),
+            "online_segment" => self.t("在线时段已记录", "Session recorded"),
+            "session_lost" => self.t("连接中断", "Session lost"),
+            "health_degraded" => self.t("网络异常", "Network issue"),
+            "error" => self.t("后台异常", "Engine error"),
+            _ => self.t("后台活动", "Engine activity"),
+        }
     }
 }
