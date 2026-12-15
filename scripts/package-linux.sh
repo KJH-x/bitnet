@@ -143,11 +143,11 @@ EOF
 fi
 if [ "$profile" = full ]; then
     gui=$stage/gui
-    mkdir -p "$gui/DEBIAN" "$gui/usr/bin" "$gui/usr/share/applications" "$gui/usr/share/icons/hicolor/scalable/apps"
+    mkdir -p "$gui/DEBIAN" "$gui/usr/bin" "$gui/usr/share/applications" "$gui/usr/share/icons/hicolor/256x256/apps"
     desktop_programs=$(python3 "$profile_tool" "$profile" desktop)
     for name in $desktop_programs; do install -m 0755 "$bin/$name" "$gui/usr/bin/$name"; done
     install -m 0644 "$root/installers/linux/bitnet.desktop" "$gui/usr/share/applications/bitnet.desktop"
-    install -m 0644 "$root/installers/linux/bitnet.svg" "$gui/usr/share/icons/hicolor/scalable/apps/bitnet.svg"
+    install -m 0644 "$root/crates/bitnet-desktop/icons/bitnet.png" "$gui/usr/share/icons/hicolor/256x256/apps/bitnet.png"
     install_notices "$gui/usr/share/doc/bitnet-gui"
     install -m 0644 "$root/crates/bitnet-gui/assets/fonts/LICENSE.txt" "$gui/usr/share/doc/bitnet-gui/FONT-OFL.txt"
     cat > "$gui/DEBIAN/control" <<EOF

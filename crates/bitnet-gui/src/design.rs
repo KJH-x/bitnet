@@ -654,9 +654,9 @@ pub fn physical(theme: &Theme) -> Color {
 /// Badge with a tinted background and the regular theme foreground text.
 pub fn badge(f: fn(&Theme) -> Color) -> impl Fn(&Theme) -> container::Style {
     move |theme| container::Style {
-        background: Some(Background::Color(f(theme).scale_alpha(0.20))),
+        background: Some(Background::Color(f(theme).scale_alpha(0.14))),
         border: Border {
-            radius: 0.0.into(),
+            radius: 4.0.into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -769,4 +769,38 @@ pub fn family_medium() -> iced::Font {
         "Microsoft YaHei UI" => iced::Font::new("Microsoft YaHei UI"),
         _ => family(),
     }
+}
+
+pub fn address(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(if theme.palette().is_dark {
+            Color::from_rgb8(20, 22, 26)
+        } else {
+            Color::from_rgb8(236, 239, 244)
+        })),
+        border: Border::default().rounded(4),
+        ..Default::default()
+    }
+}
+pub fn edit_box(theme: &Theme, focused: bool) -> (Background, Border) {
+    let dark = theme.palette().is_dark;
+    let edge = if focused {
+        accent(theme)
+    } else if dark {
+        Color::from_rgb8(53, 59, 70)
+    } else {
+        line(theme)
+    };
+    (
+        Background::Color(if dark {
+            Color::from_rgb8(20, 22, 26)
+        } else {
+            Color::WHITE
+        }),
+        Border {
+            radius: 5.into(),
+            width: 1.,
+            color: edge,
+        },
+    )
 }

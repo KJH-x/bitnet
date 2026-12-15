@@ -11,14 +11,14 @@ mod tests;
 
 use super::*;
 use bitnet_core::{
-    education_network_ipv6, EducationNetworkV6, Health, Ipv6AddressInfo, Ipv6AddressPresentation,
-    Ipv6EchoKind, Ipv6Scope, LocalIpv6Status, ProbeOutcome,
+    education_network_ipv6, EducationNetworkV6, Health, Ipv6AddressInfo, Ipv6EchoKind,
+    LocalIpv6Status, ProbeOutcome,
 };
 use iced::{
     advanced::{layout, mouse, renderer, widget::Tree, Layout, Widget},
     alignment,
     widget::{button, checkbox, column, container, pick_list, row, stack, text, text_input, Space},
-    Background, Border, Color, Length, Rectangle, Size,
+    Color, Length, Rectangle, Size,
 };
 
 pub(super) fn action_style(theme: &Theme, status: button::Status) -> button::Style {
@@ -218,16 +218,16 @@ pub(super) fn badge_cell<'a>(
     role: fn(&Theme) -> Color,
     width: f32,
 ) -> Element<'a, Message> {
-    let d = design::get();
     container(
         text(label)
-            .size(d.typography.meta)
+            .size(12)
+            .style(design::text_style(role))
             .wrapping(text::Wrapping::None)
             .width(Length::Fill)
             .align_x(alignment::Horizontal::Center),
     )
     .width(Length::Fixed(width))
-    .padding([1.0, 0.0])
+    .center_y(20)
     .style(design::badge(role))
     .into()
 }
@@ -242,7 +242,7 @@ pub(super) fn auth_role(state: &AuthState) -> fn(&Theme) -> Color {
 
 const IPV4_CHIP_TEXT: &str = "255.255.255.255";
 const IPV6_CHIP_TEXT: &str = "ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff";
-const IP_CHIP_PAD: f32 = 6.0;
+const IP_CHIP_PAD: f32 = 8.0;
 
 fn ip_chip_width(ipv6: bool) -> f32 {
     use iced::advanced::text::{self as paragraph, Paragraph};
@@ -250,9 +250,9 @@ fn ip_chip_width(ipv6: bool) -> f32 {
     static V4: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     static V6: std::sync::OnceLock<f32> = std::sync::OnceLock::new();
     let (cache, sample, size) = if ipv6 {
-        (&V6, IPV6_CHIP_TEXT, design::get().typography.meta)
+        (&V6, IPV6_CHIP_TEXT, 12.)
     } else {
-        (&V4, IPV4_CHIP_TEXT, design::get().typography.body)
+        (&V4, IPV4_CHIP_TEXT, 12.)
     };
     *cache.get_or_init(|| {
         let measure = |content: &str| {
@@ -273,93 +273,6 @@ fn ip_chip_width(ipv6: bool) -> f32 {
         };
         (measure(sample).max(measure(&"•".repeat(sample.len()))) + IP_CHIP_PAD * 2.0).ceil()
     })
-}
-
-fn ipv6_presentation_role(presentation: Ipv6AddressPresentation) -> Option<fn(&Theme) -> Color> {
-    match presentation {
-        Ipv6AddressPresentation::Preferred | Ipv6AddressPresentation::TemporaryPreferred => {
-            Some(design::success)
-        }
-        Ipv6AddressPresentation::Deprecated => Some(design::physical),
-        Ipv6AddressPresentation::Tentative
-        | Ipv6AddressPresentation::Duplicate
-        | Ipv6AddressPresentation::Invalid => Some(design::danger),
-        Ipv6AddressPresentation::Unknown => Some(design::muted),
-    }
-}
-
-fn ipv6_chip<'a>(
-    value: &str,
-    revealed: bool,
-    presentation: Ipv6AddressPresentation,
-) -> Element<'a, Message> {
-    let d = design::get();
-    if !revealed {
-        return sized_chip(value, false, true, true);
-    }
-    let shown = value.to_owned();
-    let role = ipv6_presentation_role(presentation);
-    let chip: Element<'a, Message> = container(
-        text(shown)
-            .size(d.typography.meta)
-            .wrapping(text::Wrapping::None)
-            .shaping(text::Shaping::Advanced)
-            .font(Font::MONOSPACE)
-            .width(Length::Fill)
-            .style(move |theme: &Theme| iced::widget::text::Style {
-                color: Some(match role {
-                    Some(role) => role(theme),
-                    None => design::code_text(theme),
-                }),
-            }),
-    )
-    .padding([1.0, IP_CHIP_PAD])
-    .width(Length::Fixed(ip_chip_width(true)))
-    .clip(true)
-    .style(move |theme: &Theme| match role {
-        Some(role) => container::Style {
-            background: Some(Background::Color(role(theme).scale_alpha(0.16))),
-            border: Border {
-                color: role(theme).scale_alpha(0.4),
-                width: 1.0,
-                radius: 0.0.into(),
-            },
-            ..container::Style::default()
-        },
-        None => design::code(theme),
-    })
-    .into();
-    if value == "—" {
-        chip
-    } else {
-        iced::widget::mouse_area(chip)
-            .on_press(Message::CopyIp(value.to_owned()))
-            .interaction(mouse::Interaction::Pointer)
-            .into()
-    }
-}
-
-fn ipv6_address_info(snapshot: &Snapshot, address: std::net::Ipv6Addr) -> Option<&Ipv6AddressInfo> {
-    snapshot
-        .interfaces
-        .iter()
-        .flat_map(|interface| interface.ipv6_details.iter())
-        .find(|info| info.address == address)
-}
-
-/// Presentation class of a shown address: its own reported state when the OS
-/// listed it, otherwise whether the address block is global unicast.
-fn ipv6_address_presentation(
-    snapshot: &Snapshot,
-    address: std::net::Ipv6Addr,
-) -> Ipv6AddressPresentation {
-    ipv6_address_info(snapshot, address).map_or_else(
-        || match Ipv6Scope::of(address) {
-            Ipv6Scope::Global => Ipv6AddressPresentation::Preferred,
-            _ => Ipv6AddressPresentation::Unknown,
-        },
-        Ipv6AddressInfo::presentation,
-    )
 }
 
 fn education_network_label(address: std::net::Ipv6Addr) -> &'static str {
@@ -452,20 +365,18 @@ fn labelled_row<'a>(
 }
 
 /// Compact chip for adapter tables and other lists.
-pub(super) fn ip_chip<'a>(value: &str, revealed: bool) -> Element<'a, Message> {
+pub(super) fn ip_chip<'a>(value: &str, revealed: Option<&str>) -> Element<'a, Message> {
     sized_chip(
         value,
         revealed,
         false,
         value.contains("::") || value.matches(':').count() >= 2,
+        false,
     )
 }
 
-fn fixed_ip_chip<'a>(value: &str, revealed: bool, ipv6: bool) -> Element<'a, Message> {
-    if ipv6 {
-        return ipv6_chip(value, revealed, Ipv6AddressPresentation::Unknown);
-    }
-    sized_chip(value, revealed, true, false)
+fn fixed_ip_chip<'a>(value: &str, revealed: Option<&str>, ipv6: bool) -> Element<'a, Message> {
+    sized_chip(value, revealed, true, ipv6, false)
 }
 
 fn masked_address(v6: bool) -> String {
@@ -484,20 +395,33 @@ fn content_font(value: &str) -> Font {
     }
 }
 
-fn sized_chip<'a>(value: &str, revealed: bool, fixed: bool, v6: bool) -> Element<'a, Message> {
-    let d = design::get();
-    let shown = if revealed || value == "—" {
-        value.to_string()
+fn sized_chip<'a>(
+    value: &str,
+    revealed: Option<&str>,
+    fixed: bool,
+    v6: bool,
+    preferred: bool,
+) -> Element<'a, Message> {
+    if value == "—" {
+        return text("—")
+            .size(12)
+            .style(design::text_style(design::muted))
+            .width(if fixed {
+                Length::Fixed(ip_chip_width(v6))
+            } else {
+                Length::Shrink
+            })
+            .into();
+    }
+    let revealed = revealed.is_some_and(|held| held.is_empty() || held == value);
+    let shown = if revealed {
+        value.to_owned()
     } else {
         masked_address(v6)
     };
     let chip: Element<'a, Message> = container(
         text(shown)
-            .size(if fixed && !v6 {
-                d.typography.body
-            } else {
-                d.typography.meta
-            })
+            .size(12)
             .wrapping(text::Wrapping::None)
             .font(if revealed {
                 content_font(value)
@@ -505,26 +429,60 @@ fn sized_chip<'a>(value: &str, revealed: bool, fixed: bool, v6: bool) -> Element
                 Font::MONOSPACE
             })
             .shaping(text::Shaping::Advanced)
-            .style(design::text_style(design::code_text)),
+            .style(design::text_style(if preferred && revealed {
+                design::success
+            } else {
+                design::code_text
+            })),
     )
     .width(if fixed {
         Length::Fixed(ip_chip_width(v6))
     } else {
         Length::Shrink
     })
-    .padding([1.0, IP_CHIP_PAD])
-    .style(design::code)
+    .padding([2.0, IP_CHIP_PAD])
+    .style(move |theme| {
+        if preferred && revealed {
+            design::tint(design::success, 0.14)(theme)
+        } else {
+            design::address(theme)
+        }
+    })
     .into();
-    if value == "—" {
-        chip
-    } else {
-        iced::widget::mouse_area(chip)
-            .on_press(Message::CopyIp(value.to_owned()))
-            .interaction(mouse::Interaction::Pointer)
-            .into()
+    iced::widget::mouse_area(chip)
+        .on_press(Message::PressIp(value.to_owned()))
+        .interaction(mouse::Interaction::Pointer)
+        .into()
+}
+fn zebra<'a>() -> impl FnMut(&'a str, String) -> Element<'a, Message> {
+    let mut alternate = false;
+    move |label, value| {
+        alternate = !alternate;
+        let cell = |v: String| {
+            text(v)
+                .size(13)
+                .width(Length::Fill)
+                .align_x(alignment::Horizontal::Center)
+        };
+        container(
+            row![
+                cell(label.into()),
+                iced::widget::rule::vertical(1),
+                cell(value)
+            ]
+            .height(29)
+            .align_y(alignment::Vertical::Center),
+        )
+        .style(move |theme| {
+            if alternate {
+                design::chrome(theme)
+            } else {
+                design::address(theme)
+            }
+        })
+        .into()
     }
 }
-
 fn pair<'a>(label: &'a str, value: impl ToString) -> iced::widget::Row<'a, Message> {
     pair_node(label, text(value.to_string()).width(Length::Fill).into())
 }
@@ -802,7 +760,11 @@ impl App {
     }
 
     pub(super) fn shell(&self) -> Element<'_, Message> {
-        let content = self.main_shell();
+        let content = if self.health_detail.is_some() {
+            self.home()
+        } else {
+            self.main_shell()
+        };
         let settings_dialog = self.settings_extra_dialog();
         let detail_dialog = self
             .health_detail
@@ -1194,10 +1156,10 @@ impl App {
         let english = self.english();
         let label_width = if english { 116.0 } else { 100.0 };
         let health_label_width = if english { 52.0 } else { 56.0 };
-        let badge_width = if english { 108.0 } else { 84.0 };
+        let badge_width = if english { 88.0 } else { 64.0 };
         let badge_x = label_width + 2.0 * d.space.sm + ip_chip_width(true);
         let health_x = badge_x - d.space.sm - health_label_width;
-        let revealed = self.ips_revealed;
+        let revealed = self.address_visible();
 
         let authenticated_ip = snapshot
             .session
@@ -1279,7 +1241,19 @@ impl App {
                     .wrapping(text::Wrapping::None)
                     .width(Length::Shrink),
                 badge(auth, auth_role(&snapshot.session.auth)),
-                ips_eye_button(revealed),
+                button(
+                    container(
+                        iced::widget::canvas(EyeIcon {
+                            open: self.ips_revealed
+                        })
+                        .width(14)
+                        .height(14)
+                    )
+                    .center(20)
+                )
+                .padding(0)
+                .style(design::flat_button)
+                .on_press(Message::ToggleIps),
             ]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center),
@@ -1292,11 +1266,8 @@ impl App {
             LocalIpv6Status::Disabled => (self.t("未启用", "Disabled"), design::muted),
         };
         let address_chip = |info: Option<&Ipv6AddressInfo>| {
-            let (address, role) = info.map_or_else(
-                || ("—".to_owned(), Ipv6AddressPresentation::Unknown),
-                |info| (info.address.to_string(), info.presentation()),
-            );
-            ipv6_chip(&address, revealed, role)
+            let address = info.map_or_else(|| "—".into(), |i| i.address.to_string());
+            fixed_ip_chip(&address, revealed, true)
         };
         let ipv6_row = row![
             text("IPv6")
@@ -1312,7 +1283,7 @@ impl App {
         for info in local
             .addresses
             .iter()
-            .take(if revealed { 4 } else { 1 })
+            .take(if self.ips_revealed { 4 } else { 1 })
             .skip(1)
         {
             ipv6 = ipv6.push(
@@ -1382,36 +1353,43 @@ impl App {
             }
         } else {
             actions = actions.push(
-                action_button(self.t("注销", "Disconnect"), Length::Fill)
+                action_button(self.t("注销", "Sign out"), 84.)
                     .on_press_maybe(portal_controls.then_some(Message::Ask(Confirmation::Logout)))
                     .style(design::danger_outline),
             );
         }
-        actions = actions.push(
-            action_button(self.t("立即检测", "Check now"), Length::Fill)
-                .on_press_maybe(portal_controls.then_some(Message::Run(Command::Check)))
-                .style(design::solid),
-        );
         if !offline {
-            actions = actions.push(
-                action_button(self.t("重新认证…", "Reauthenticate…"), Length::Fill)
-                    .on_press_maybe(
-                        (portal_controls && !snapshot.accounts.is_empty())
-                            .then_some(Message::Ask(Confirmation::ForceLogin)),
-                    )
-                    .style(design::flat_button),
+            actions = actions.push(Space::new().width(Length::Fill)).push(
+                action_button(
+                    self.t("重新认证…", "Reauthenticate…"),
+                    if self.english() { 148. } else { 108. },
+                )
+                .on_press_maybe(
+                    (portal_controls && !snapshot.accounts.is_empty())
+                        .then_some(Message::Ask(Confirmation::ForceLogin)),
+                )
+                .style(design::flat_button),
             );
         }
-        card(
-            summary
-                .push(Self::rule(false))
-                .push(ipv6)
-                .push(Self::rule(false))
-                .push(actions),
-        )
-        .into()
+        actions = actions.push(
+            action_button(
+                self.t("立即检测", "Check now"),
+                if offline {
+                    Length::Fill
+                } else {
+                    Length::Fixed(120.)
+                },
+            )
+            .on_press_maybe(portal_controls.then_some(Message::Run(Command::Check)))
+            .style(design::solid),
+        );
+        summary
+            .push(Self::rule(false))
+            .push(ipv6)
+            .push(Self::rule(false))
+            .push(actions)
+            .into()
     }
-
     fn detail_badge<'a>(
         &'a self,
         label: &'a str,
@@ -1422,7 +1400,7 @@ impl App {
         button(badge_cell(label, role, width))
             .padding(0)
             .on_press(Message::HealthDetail(Some(detail)))
-            .style(design::flat_button)
+            .style(design::bare_button)
             .into()
     }
 
@@ -1453,6 +1431,13 @@ impl App {
         }
     }
 
+    fn address_visible(&self) -> Option<&str> {
+        if self.ips_revealed {
+            Some("")
+        } else {
+            self.held_ip.as_ref().map(|(value, _)| value.as_str())
+        }
+    }
     fn health_detail_dialog(&self, detail: HealthDetail) -> Element<'_, Message> {
         use bitnet_core::{DnsMode, DnsProbeResult, Ipv6ProbeKind};
         let title = match detail {
@@ -1477,8 +1462,12 @@ impl App {
                 .map_or_else(
                     || self.t("尚未检测", "Not checked yet").into(),
                     |instant| {
+                        let Ok(offset) = time::UtcOffset::local_offset_at(instant) else {
+                            return "—".into();
+                        };
+                        let instant = instant.to_offset(offset);
                         format!(
-                            "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+                            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
                             instant.year(),
                             instant.month() as u8,
                             instant.day(),
@@ -1530,7 +1519,7 @@ impl App {
                             return text("—").into();
                         }
                         column(addresses.iter().map(|address| {
-                            fixed_ip_chip(address, self.ips_revealed, address.contains(':'))
+                            fixed_ip_chip(address, self.address_visible(), address.contains(':'))
                         }))
                         .spacing(d.space.xs)
                         .into()
@@ -1597,24 +1586,23 @@ impl App {
                     }
                 }
                 HealthDetail::Ipv6 => {
-                    let chip =
-                        |ip: Option<std::net::Ipv6Addr>, local: bool| -> Element<'_, Message> {
-                            let value = ip.map_or_else(|| "—".into(), |ip| ip.to_string());
-                            let presentation = ip
-                                .filter(|_| local)
-                                .map_or(Ipv6AddressPresentation::Unknown, |ip| {
-                                    ipv6_address_presentation(snapshot, ip)
-                                });
-                            row![
-                                ipv6_chip(&value, self.ips_revealed, presentation),
-                                text(ip.map_or("", education_network_label))
-                                    .size(d.typography.meta)
-                                    .style(design::text_style(design::muted)),
-                            ]
-                            .spacing(d.space.sm)
-                            .align_y(alignment::Vertical::Center)
-                            .into()
-                        };
+                    let chip = |ip: Option<std::net::Ipv6Addr>,
+                                local: bool|
+                     -> Element<'_, Message> {
+                        let value = ip.map_or_else(|| "—".into(), |ip| ip.to_string());
+                        let preferred=local && ip.is_some_and(|addr|{
+ snapshot.interfaces.iter().flat_map(|i|&i.ipv6_details).find(|i|i.address==addr).map_or(bitnet_core::Ipv6Scope::of(addr)==bitnet_core::Ipv6Scope::Global,|i|matches!(i.presentation(),bitnet_core::Ipv6AddressPresentation::Preferred|bitnet_core::Ipv6AddressPresentation::TemporaryPreferred))
+});
+                        row![
+                            sized_chip(&value, self.address_visible(), true, true, preferred),
+                            text(ip.map_or("", education_network_label))
+                                .size(d.typography.meta)
+                                .style(design::text_style(design::muted)),
+                        ]
+                        .spacing(d.space.sm)
+                        .align_y(alignment::Vertical::Center)
+                        .into()
+                    };
                     evidence = evidence.push(pair_node(
                         self.t("本机 IPv6", "Local IPv6"),
                         chip(health.local_ipv6, true),
@@ -1666,8 +1654,8 @@ impl App {
                             _ => provider.to_owned(),
                         };
                         let transport = match probe.local_is_v6 {
-                            Some(true) => self.t(" · 本机连接 IPv6", " · Local socket IPv6"),
-                            Some(false) => self.t(" · 本机连接 IPv4", " · Local socket IPv4"),
+                            Some(true) => self.t("本机连接 IPv6", "Local socket IPv6"),
+                            Some(false) => self.t("本机连接 IPv4", "Local socket IPv4"),
                             None => "",
                         };
                         let outcome = if probe.literal_https_reachable {
@@ -1683,7 +1671,7 @@ impl App {
                         } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
                             self.t("站点回显 IPv4", "Site reported IPv4")
                         } else if probe.confirmed_address().is_some() {
-                            self.t("站点回显公网 IPv6", "Site reported a public IPv6 address")
+                            self.t("公网 IPv6", "Public IPv6")
                         } else if probe.is_education() && probe.outcome == Some(ProbeOutcome::Match)
                         {
                             self.t("站点可达", "Reachable")
@@ -1699,20 +1687,41 @@ impl App {
                         let status = probe
                             .status
                             .map_or_else(|| "—".into(), |code| format!("HTTP {code}"));
-                        evidence = evidence.push(card(column![
-                            text(if direct_https {
-                                target
-                            } else {
-                                format!("{check} · {target}")
-                            })
-                            .size(d.typography.body),
-                            text(format!(
-                                "{outcome} · {status} · {} ms{transport}",
-                                probe.elapsed_ms
-                            ))
-                            .size(d.typography.meta)
-                            .style(design::text_style(design::muted)),
-                        ]));
+                        let host = target
+                            .split_once("://")
+                            .map_or(target.as_str(), |(_, rest)| {
+                                rest.split('/').next().unwrap_or(rest)
+                            });
+                        let code = probe.status;
+                        let ink = if code.is_some_and(|v| (200..300).contains(&v)) {
+                            design::success
+                        } else {
+                            design::danger
+                        };
+                        evidence = evidence.push(card(
+                            column![
+                                row![
+                                    iced::widget::canvas(Globe).width(16).height(16),
+                                    text(check).font(design::family_medium()).size(15),
+                                    text(host.to_owned())
+                                        .width(Length::Fill)
+                                        .style(design::text_style(design::muted)),
+                                    text(format!("● {status}")).style(design::text_style(ink))
+                                ]
+                                .spacing(8)
+                                .align_y(alignment::Vertical::Center),
+                                row![
+                                    container(text(outcome).size(12))
+                                        .padding([2, 7])
+                                        .style(design::badge(design::muted)),
+                                    text(transport).width(Length::Fill),
+                                    text(format!("◷  {} ms", probe.elapsed_ms))
+                                ]
+                                .spacing(8)
+                                .align_y(alignment::Vertical::Center)
+                            ]
+                            .spacing(10),
+                        ));
                     }
                 }
             }
@@ -2196,9 +2205,8 @@ impl App {
         let idle = !self.busy && !self.connecting;
         let maintenance_ready = idle && !preview_only();
         let known = service.is_some_and(|service| service.detail.is_none());
-        let connected = self.snapshot.as_ref().filter(|_| self.snapshot_current);
 
-        let width = if self.english() { 136. } else { 112. };
+        let width = if self.english() { 124. } else { 104. };
         let control = |label: &'static str,
                        message: Option<Message>,
                        style: fn(&Theme, button::Status) -> button::Style| {
@@ -2218,18 +2226,21 @@ impl App {
         let status = |label| {
             service_status(
                 label,
-                Length::Fixed(width),
-                d.typography.body,
+                Length::Fixed(100.),
+                13.,
                 [d.space.xs + 2.0, d.space.sm],
             )
         };
 
         let install = if installed {
-            let mut actions = row![control(
-                self.t("修复安装", "Repair"),
-                maintenance(MaintenanceAction::Repair, true),
-                design::flat_button,
-            )];
+            let mut actions = row![
+                status(self.t("已安装", "Installed")),
+                control(
+                    self.t("修复安装", "Repair"),
+                    maintenance(MaintenanceAction::Repair, true),
+                    design::flat_button,
+                )
+            ];
             {
                 actions = actions.push(control(
                     self.t("卸载后台", "Remove service"),
@@ -2251,92 +2262,59 @@ impl App {
                 self.t("状态不可用", "Status unavailable")
             })]
         };
-        let mut run = row![if running {
-            status(self.t("正在运行", "Running"))
-        } else if installed {
+        let state = |on: bool, yes, no| -> Element<'_, Message> {
+            if !known {
+                text("—").width(100).center().into()
+            } else if on {
+                status(yes)
+            } else {
+                text(no)
+                    .size(13)
+                    .width(100)
+                    .align_x(alignment::Horizontal::Center)
+                    .style(design::text_style(design::muted))
+                    .into()
+            }
+        };
+        let run = row![
+            state(
+                running,
+                self.t("正在运行", "Running"),
+                self.t("未运行", "Stopped")
+            ),
             control(
                 self.t("启动后台", "Start service"),
-                maintenance(MaintenanceAction::ServiceStart, self.can_start_service()),
-                design::solid,
-            )
-            .into()
-        } else {
-            text(self.t("未运行", "Not running")).into()
-        },];
-        {
-            run = run.push(control(
+                maintenance(
+                    MaintenanceAction::ServiceStart,
+                    installed && !running && self.can_start_service()
+                ),
+                design::flat_button
+            ),
+            control(
                 self.t("停止后台", "Stop service"),
                 maintenance(MaintenanceAction::ServiceStop, running && known),
-                design::flat_button,
-            ));
-        }
-        let set_startup = |enabled| {
-            (maintenance_ready && known && installed)
-                .then_some(Message::SetServiceAutostart(enabled))
-        };
+                design::flat_button
+            )
+        ];
         let boot = row![
-            if startup {
-                status(self.t("已启用", "Enabled"))
-            } else {
-                control(
-                    self.t("启用", "Enable"),
-                    set_startup(true),
-                    if running {
-                        design::solid
-                    } else {
-                        design::flat_button
-                    },
-                )
-                .into()
-            },
+            state(
+                startup,
+                self.t("已启用", "Enabled"),
+                self.t("已停用", "Disabled")
+            ),
+            control(
+                self.t("启用", "Enable"),
+                (maintenance_ready && known && installed && !startup)
+                    .then_some(Message::SetServiceAutostart(true)),
+                design::flat_button
+            ),
             control(
                 self.t("停用", "Disable"),
-                if startup { set_startup(false) } else { None },
-                design::flat_button,
-            ),
+                (maintenance_ready && known && installed && startup)
+                    .then_some(Message::SetServiceAutostart(false)),
+                design::flat_button
+            )
         ];
-        let scope = match connected.map(|s| s.scope) {
-            Some(Scope::System) => self.t("系统后台", "System service"),
-            Some(Scope::User) => self.t("个人后台", "Personal engine"),
-            None => self.t("后台未连接", "Disconnected"),
-        };
-        let ink = if connected.is_some() {
-            design::success
-        } else {
-            design::muted
-        };
-        let recent = connected.and_then(|s| s.last_success_at).map_or_else(
-            || "—".to_owned(),
-            |at| {
-                let secs = bitnet_core::now_secs().saturating_sub(at);
-                if secs < 60 {
-                    self.t("刚刚", "Just now").to_owned()
-                } else if self.english() {
-                    format!("{} ago", format_duration(secs))
-                } else {
-                    format!("{}前", elapsed_units(secs, ["天", "小时", "分钟"]))
-                }
-            },
-        );
-        let mut summary = column![row![
-            text(self.t("当前连接", "Connected to"))
-                .size(15)
-                .font(design::family_medium()),
-            text(scope).size(13).style(design::text_style(ink)),
-            Space::new().width(Length::Fill),
-            text(self.t("最近认证", "Last sign-in")).size(12),
-            text(recent).size(13)
-        ]
-        .spacing(7)
-        .align_y(alignment::Vertical::Center)]
-        .spacing(6);
-        if !self.snapshot_current {
-            summary = summary.push(control(
-                self.t("重新连接", "Reconnect"),
-                idle.then_some(Message::Refresh),
-                design::solid,
-            ));
-        }
         fn field<'a>(
             name: &'static str,
             actions: Element<'a, Message>,
@@ -2366,79 +2344,83 @@ impl App {
             column![
                 field(
                     self.t("服务安装", "Installation"),
-                    install.spacing(6).into()
+                    install
+                        .spacing(6)
+                        .align_y(alignment::Vertical::Center)
+                        .into()
                 ),
                 Self::rule(false),
-                field(self.t("服务运行", "Service status"), run.spacing(6).into()),
+                field(
+                    self.t("服务运行", "Service status"),
+                    run.spacing(6).align_y(alignment::Vertical::Center).into()
+                ),
                 Self::rule(false),
-                field(self.t("开机启动", "Start at boot"), boot.spacing(6).into()),
+                field(
+                    self.t("开机启动", "Start at boot"),
+                    boot.spacing(6).align_y(alignment::Vertical::Center).into()
+                ),
             ]
             .spacing(10)
         };
         if let Some(detail) = service.and_then(|s| s.detail.as_deref()) {
             rows = rows.push(text(detail).size(12));
         }
-        column![
-            card(summary).padding(10).width(Length::Fill),
-            self.group(self.t("系统服务", "System service"), rows.into())
-        ]
-        .spacing(8)
-        .into()
+        rows.into()
     }
-
     fn statistics_view(&self) -> Element<'_, Message> {
         let d = design::get();
+        let mut stripe = zebra();
+        macro_rules! stripe {
+            ($k:expr,$v:expr $(,)?) => {
+                stripe($k, ($v).to_string())
+            };
+        }
         let mut content = column![].spacing(d.content.gap);
         if let Some(statistics) = &self.statistics {
-            content = content.push(
-                column![
-                    pair(
-                        self.t("认证成功", "Successful logins"),
-                        statistics.login_successes
-                    ),
-                    pair(
-                        self.t("认证失败", "Failed logins"),
-                        statistics.login_failures
-                    ),
-                    pair(self.t("恢复连接", "Reconnections"), statistics.reconnects),
-                    pair(self.t("事件总数", "Activity events"), statistics.events),
-                    pair(
-                        self.t("累计在线时间", "Observed online duration"),
-                        format_duration(statistics.observed_online_seconds)
-                    ),
-                    pair(
-                        self.t("最长连续在线", "Longest observed online segment"),
-                        format_duration(statistics.longest_observed_online_seconds)
-                    ),
-                    pair(
-                        self.t("掉线次数", "Disconnections"),
-                        statistics.session_interruptions
-                    ),
-                    pair(
-                        self.t("网络异常次数", "Health anomalies"),
-                        statistics.health_anomalies
-                    ),
-                    pair(
-                        self.t("最近成功", "Last success"),
-                        self.relative_time(statistics.last_success_at)
-                    ),
-                    pair(
-                        self.t("平均恢复时间", "Average recovery time"),
-                        statistics
-                            .average_recovery_ms
-                            .map(|ms| format!("{:.1} s", ms as f64 / 1000.0))
-                            .unwrap_or_else(|| "—".into())
-                    ),
-                ]
-                .spacing(7),
-            );
+            content = content.push(column![
+                stripe!(
+                    self.t("认证成功", "Successful logins"),
+                    statistics.login_successes
+                ),
+                stripe!(
+                    self.t("认证失败", "Failed logins"),
+                    statistics.login_failures
+                ),
+                stripe!(self.t("恢复连接", "Reconnections"), statistics.reconnects),
+                stripe!(self.t("事件总数", "Activity events"), statistics.events),
+                stripe!(
+                    self.t("累计在线时间", "Observed online duration"),
+                    format_duration(statistics.observed_online_seconds)
+                ),
+                stripe!(
+                    self.t("最长连续在线", "Longest observed online segment"),
+                    format_duration(statistics.longest_observed_online_seconds)
+                ),
+                stripe!(
+                    self.t("掉线次数", "Disconnections"),
+                    statistics.session_interruptions
+                ),
+                stripe!(
+                    self.t("网络异常次数", "Health anomalies"),
+                    statistics.health_anomalies
+                ),
+                stripe!(
+                    self.t("最近成功", "Last success"),
+                    self.relative_time(statistics.last_success_at)
+                ),
+                stripe!(
+                    self.t("平均恢复时间", "Average recovery time"),
+                    statistics
+                        .average_recovery_ms
+                        .map(|ms| format!("{:.1} s", ms as f64 / 1000.0))
+                        .unwrap_or_else(|| "—".into())
+                ),
+            ]);
         } else {
             content = content.push(text(self.t("暂无统计数据", "No statistics yet")));
         }
-
-        card(content).into()
+        content.into()
     }
-
     fn diagnostics_view(&self) -> Element<'_, Message> {
         let d = design::get();
         let ready = self.diagnostics.is_some();
@@ -2712,7 +2694,11 @@ impl App {
             )
             .width(Length::Fill)
             .clip(true),
-            fixed_ip_chip(&binding.source_ip.to_string(), self.ips_revealed, false),
+            fixed_ip_chip(
+                &binding.source_ip.to_string(),
+                self.address_visible(),
+                false
+            ),
             badge(assignment, color),
             badge(
                 if virtual_adapter {
@@ -2732,7 +2718,7 @@ impl App {
                     &interface
                         .gateway
                         .map_or_else(|| "—".into(), |ip| ip.to_string()),
-                    self.ips_revealed,
+                    self.address_visible(),
                     false,
                 ),
             ]
@@ -2745,7 +2731,7 @@ impl App {
                         .dns
                         .first()
                         .map_or_else(|| "—".into(), ToString::to_string),
-                    self.ips_revealed,
+                    self.address_visible(),
                     false,
                 ),
             ]
@@ -2954,5 +2940,40 @@ impl App {
         .padding(8)
         .style(scrim)
         .into()
+    }
+}
+
+struct Globe;
+impl iced::widget::canvas::Program<Message> for Globe {
+    type State = ();
+    fn draw(
+        &self,
+        _: &(),
+        renderer: &iced::Renderer,
+        theme: &Theme,
+        bounds: Rectangle,
+        _: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::{
+            widget::canvas::{Frame, Path, Stroke},
+            Point,
+        };
+        let mut f = Frame::new(renderer, bounds.size());
+        let stroke = Stroke::default()
+            .with_color(design::muted(theme))
+            .with_width(1.2);
+        f.stroke(&Path::circle(Point::new(8., 8.), 6.), stroke);
+        f.stroke(&Path::line(Point::new(2., 8.), Point::new(14., 8.)), stroke);
+        let meridian = Path::new(|p| {
+            p.move_to(Point::new(8., 2.));
+            p.bezier_curve_to(Point::new(4., 5.), Point::new(4., 11.), Point::new(8., 14.));
+            p.bezier_curve_to(
+                Point::new(12., 11.),
+                Point::new(12., 5.),
+                Point::new(8., 2.),
+            );
+        });
+        f.stroke(&meridian, stroke);
+        vec![f.into_geometry()]
     }
 }

@@ -529,6 +529,8 @@ enum Message {
     Anchor(window::Id, Option<iced::Point>, iced::Size),
     Drag,
     Resize(window::Direction),
+    PressIp(String),
+    ReleaseIp,
     CopyIp(String),
     AddressCopied(bool),
     Turn(u8),
@@ -882,6 +884,7 @@ struct App {
     /// Wall clock until which an entered password is shown in clear text.
     password_revealed_until: Option<Instant>,
     /// Whether IP addresses are shown in clear text. Never persisted.
+    held_ip: Option<(String, std::time::Instant)>,
     ips_revealed: bool,
     network_prompt: Option<NetworkPrompt>,
     skipped_network: Option<String>,
@@ -964,6 +967,7 @@ impl App {
             update_policy: UpdatePolicy::new(),
             settings_actions: SettingsActions::default(),
             password_revealed_until: None,
+            held_ip: None,
             ips_revealed: false,
             network_prompt: None,
             skipped_network: None,
@@ -1233,6 +1237,12 @@ impl App {
             } else {
                 Subscription::none()
             },
+            iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::ReleaseIp),
+                _ => None,
+            }),
             window::close_requests().map(Message::WindowCloseRequested),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
@@ -1277,6 +1287,12 @@ impl App {
             iced::Size::new(860., 480.)
         };
         let mut settings = window::Settings {
+            icon: window::icon::from_rgba(
+                include_bytes!("../../bitnet-desktop/icons/all-good.rgba").to_vec(),
+                32,
+                32,
+            )
+            .ok(),
             size,
             min_size: Some(size),
             decorations: false,
@@ -1780,6 +1796,18 @@ impl App {
                 .window
                 .map_or_else(Task::none, |id| window::drag_resize(id, dir)),
             Message::Drag => self.window.map_or_else(Task::none, window::drag),
+            Message::PressIp(value) => {
+                self.held_ip = Some((value, std::time::Instant::now()));
+                Task::none()
+            }
+            Message::ReleaseIp => {
+                if let Some((value, t)) = self.held_ip.take() {
+                    if t.elapsed().as_millis() < 250 {
+                        return self.update_inner(Message::CopyIp(value));
+                    }
+                }
+                Task::none()
+            }
             Message::CopyIp(value) => {
                 iced::clipboard::write(value).map(|result| Message::AddressCopied(result.is_ok()))
             }
@@ -2732,6 +2760,7 @@ impl App {
                 }
             }
             Message::SubmitNumber => {
+                self.held_ip = None;
                 if self.number_edit.is_some() {
                     self.save_settings()
                 } else {
@@ -3507,6 +3536,7 @@ mod tests {
             update_policy: UpdatePolicy::new_at(0),
             settings_actions: SettingsActions::default(),
             password_revealed_until: None,
+            held_ip: None,
             ips_revealed: false,
             network_prompt: None,
             skipped_network: None,
@@ -4090,6 +4120,17 @@ mod tests {
         assert!(!app.connecting);
     }
 
+    #[test]
+    fn held_address_is_cleared_on_release_and_focus_loss() {
+        let mut app = fixture();
+        for end in [Message::ReleaseIp, Message::SubmitNumber] {
+            let _ = app.update(Message::PressIp("10.1.2.3".into()));
+            assert!(app.held_ip.is_some());
+            let _ = app.update(end);
+            assert!(app.held_ip.is_none());
+            assert!(!app.ips_revealed);
+        }
+    }
     #[test]
     fn automatic_fallback_discards_credentials_entered_for_the_old_scope() {
         let mut app = fixture();

@@ -35,6 +35,7 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub sections: Vec<Section>,
     pub checked_at: u64,
     pub findings: Vec<String>,
     pub text: String,
@@ -923,11 +924,12 @@ async fn read_controller_chains(controllers: &Rows) -> Rows {
         .collect()
 }
 
-struct Section {
+#[derive(Debug, Clone)]
+pub struct Section {
     id: &'static str,
-    title: &'static str,
-    columns: &'static [&'static str],
-    rows: Rows,
+    pub title: &'static str,
+    pub columns: &'static [&'static str],
+    pub rows: Rows,
 }
 
 fn snapshot_adapters(snapshot: &Snapshot) -> Rows {
@@ -1441,7 +1443,7 @@ fn render(
             translate("套接字", "Sockets"), translate("进程及网卡关联", "Process and adapter relationships"), translate("代理转发规则", "Proxy rules"),
         );
     }
-    for section in sections {
+    for section in &sections {
         let _ = writeln!(
             plain,
             "\n{}\n{}",
@@ -1470,11 +1472,11 @@ fn render(
                 let _ = write!(html, "<th>{column}</th>");
             }
             html.push_str("</tr></thead><tbody>");
-            for (index, row) in section.rows.into_iter().enumerate() {
+            for (index, row) in section.rows.iter().enumerate() {
                 let _ = writeln!(plain, "{}", row.join(" | "));
                 let _ = write!(html, "<tr id=\"{}-{index}\">", section.id);
                 for cell in row {
-                    let _ = write!(html, "<td>{}</td>", escaped(&cell));
+                    let _ = write!(html, "<td>{}</td>", escaped(cell));
                 }
                 html.push_str("</tr>");
             }
@@ -1488,6 +1490,7 @@ fn render(
         ipv6,
         findings,
         text: plain,
+        sections: sections.into(),
         html,
     }
 }

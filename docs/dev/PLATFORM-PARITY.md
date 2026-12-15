@@ -19,7 +19,7 @@
 
 | 能力 | Windows 基准 | Linux | macOS |
 | --- | --- | --- | --- |
-| 前端与引擎 | GUI、独立托盘、CLI、TUI、按需日志 Web UI 使用 runtime IPC | 同一组入口，托盘使用 D-Bus SNI。显示依赖桌面托盘宿主 | 同一组入口，托盘使用菜单栏，单击打开。macOS 原生交互待验 |
+| 前端与引擎 | GUI 内置日志和诊断报告。独立托盘、CLI、TUI、按需日志 Web UI 使用 runtime IPC | 同一组入口，托盘使用 D-Bus SNI。显示依赖桌面托盘宿主 | 同一组入口，托盘使用菜单栏，单击打开。macOS 原生交互待验 |
 | 网卡和选路 | 网卡类型、算出的目标路由及源地址可交叉核验，有 Hyper-V 分类 | `/proc/net/route` 主表配合 UDP 源地址校验。策略路由、多路径和虚拟网卡类型覆盖有限 | 有通用的接口与目标路由查询，网卡角色、无线与 DNS 元数据不完整 |
 | 无线识别 | WLAN API 提供 SSID，网络规则和信任使用该字段 | SSID 走 Wireless Extensions ioctl。驱动或设备没有该接口时信息为空 | 无线标志固定为 false，SSID 为空。BIT-mobile、按 SSID 匹配的规则和网络信任缺字段 |
 | 本机 IPv6 | 逐地址提供 DAD 状态、来源、生命周期和临时标志。0.2.4 接受常规与临时首选地址并存 | 通用清单提供地址与前缀。DAD 状态和来源为 Unknown，首页即使有公网地址仍可能显示待定 | 与 Linux 同一信息缺口 |

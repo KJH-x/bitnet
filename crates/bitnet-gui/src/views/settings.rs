@@ -1,4 +1,4 @@
-use super::{action_style, card, page_window, pair};
+use super::{action_style, card, page_window, zebra};
 use super::{Page, WIDE};
 use crate::design;
 use crate::settings_actions::Action;
@@ -262,6 +262,7 @@ impl App {
 
         let mut body = column![
             setting_number(
+                self.english(),
                 NumericSetting::StatusInterval,
                 &self.draft.status_interval,
                 self.t(
@@ -303,6 +304,7 @@ impl App {
         body = body
             .push(Self::rule(false))
             .push(setting_number(
+                self.english(),
                 NumericSetting::HealthInterval,
                 &self.draft.health_interval,
                 self.t(
@@ -311,6 +313,7 @@ impl App {
                 ),
             ))
             .push(setting_number(
+                self.english(),
                 NumericSetting::RetryMaximum,
                 &self.draft.retry_maximum,
                 self.t(
@@ -319,6 +322,7 @@ impl App {
                 ),
             ))
             .push(setting_number(
+                self.english(),
                 NumericSetting::RequestTimeout,
                 &self.draft.request_timeout,
                 self.t("单请求超时（1–60 秒）", "Request timeout (1–60 s)"),
@@ -433,59 +437,55 @@ impl App {
                 )
             },
         );
-        card(
-            column![
-                row![
-                    text(self.t("快捷操作", "Actions"))
+        column![
+            card(
+                column![
+                    text(self.t("记录与保留期限", "Logging and retention"))
                         .size(15)
                         .font(design::family_medium()),
-                    button(text(self.t("查看日志", "View logs")).size(d.typography.meta))
-                        .on_press(Message::Navigate(Page::Logs))
-                        .padding([d.space.xs, d.space.md])
-                        .style(design::flat_button),
-                    Space::new().width(Length::Fill),
-                    button(text(clear_label).size(d.typography.meta))
-                        .on_press_maybe(clear)
-                        .padding([d.space.xs, d.space.md])
-                        .style(design::danger_outline),
-                ]
-                .spacing(d.space.sm)
-                .align_y(alignment::Vertical::Center),
-                Self::rule(false),
-                text(self.t("记录与保留期限", "Logging and retention"))
-                    .size(15)
-                    .font(design::family_medium()),
-                setting_row(
-                    self.t("日志级别", "Log level").to_string(),
-                    setting_control(
-                        pick_list(
-                            Some(self.draft.settings.log_level.as_str()),
-                            ["error", "warning", "info", "debug"],
-                            move |level| level_name(level, english).to_owned(),
-                        )
-                        .on_select(|level| Message::LogLevelChanged(level.to_owned()))
-                        .style(design::picker)
-                        .width(Length::Fill)
-                        .into(),
+                    setting_row(
+                        self.t("日志级别", "Log level").to_string(),
+                        setting_control(
+                            pick_list(
+                                Some(self.draft.settings.log_level.as_str()),
+                                ["error", "warning", "info", "debug"],
+                                move |level| level_name(level, english).to_owned(),
+                            )
+                            .on_select(|level| Message::LogLevelChanged(level.to_owned()))
+                            .style(design::picker)
+                            .width(Length::Fill)
+                            .into(),
+                        ),
                     ),
-                ),
-                setting_number(
-                    NumericSetting::LogRetention,
-                    &self.draft.log_retention,
-                    self.t("日志保留（1–30 天）", "Log retention (1–30 days)"),
-                ),
-                setting_number(
-                    NumericSetting::HistoryRetention,
-                    &self.draft.history_retention,
-                    self.t("历史保留（1–365 天）", "History retention (1–365 days)"),
-                ),
+                    setting_number(
+                        self.english(),
+                        NumericSetting::LogRetention,
+                        &self.draft.log_retention,
+                        self.t("日志保留（1–30）", "Log retention (1–30)"),
+                    ),
+                    setting_number(
+                        self.english(),
+                        NumericSetting::HistoryRetention,
+                        &self.draft.history_retention,
+                        self.t("历史保留（1–365）", "History retention (1–365)"),
+                    ),
+                ]
+                .spacing(7)
+            )
+            .padding(10),
+            row![
+                button(text(clear_label).size(d.typography.meta))
+                    .on_press_maybe(clear)
+                    .style(design::danger_outline),
+                Space::new().width(Length::Fill),
+                button(self.t("查看日志", "View logs"))
+                    .on_press(Message::Navigate(Page::Logs))
+                    .style(design::flat_button)
             ]
-            .spacing(7),
-        )
-        .padding(10)
+        ]
+        .spacing(10)
         .into()
     }
-
     fn update_settings(&self) -> Element<'_, Message> {
         let engine = self.snapshot.as_ref();
         let available = self.settings_actions.update_release.as_deref();
@@ -495,18 +495,24 @@ impl App {
             self.observed_service()
                 .is_none_or(|service| service.installed),
         );
-        let mut details =
-            column![pair(self.t("桌面客户端", "Desktop client"), APP_VERSION)].spacing(7);
+        let mut stripe = zebra();
+        macro_rules! stripe {
+            ($k:expr,$v:expr $(,)?) => {
+                stripe($k, ($v).to_string())
+            };
+        }
+        let mut details = column![stripe!(self.t("桌面客户端", "Desktop client"), APP_VERSION)];
         {
             details = details
-                .push(pair(
+                .push(stripe!(
                     self.t("当前后台引擎", "Connected engine"),
                     engine.map_or("—", |s| s.app_version.as_str()),
                 ))
-                .push(pair(
+                .push(stripe!(
                     self.t("接口版本", "API version"),
                     engine.map_or_else(|| "—".into(), |s| s.api_version.to_string()),
                 ))
+                .push(Space::new().height(8))
                 .push(
                     checkbox(self.draft.settings.check_updates)
                         .label(self.t("允许检查新版本", "Allow update checks"))
@@ -547,9 +553,9 @@ impl App {
             details = details.push(text(guidance).size(12));
         }
         if let Some(version) = available {
-            details = details.push(pair(self.t("可用版本", "Available version"), version));
+            details = details.push(stripe!(self.t("可用版本", "Available version"), version));
         }
-        card(details).padding(10).into()
+        details.into()
     }
 
     pub(super) fn settings_footer(&self) -> Option<Element<'_, Message>> {
@@ -615,6 +621,14 @@ impl App {
 
     fn transfer_settings(&self) -> Element<'_, Message> {
         text_editor(&self.import_content)
+            .padding([10, 12])
+            .size(13)
+            .style(|theme, status| {
+                let mut style = text_editor::default(theme, status);
+                (style.background, style.border) =
+                    design::edit_box(theme, matches!(status, text_editor::Status::Focused { .. }));
+                style
+            })
             .placeholder(self.t(
                 "在此粘贴设置 JSON。确认后将覆盖当前设置。",
                 "Paste settings JSON here. Confirming replaces your current settings.",
@@ -831,7 +845,7 @@ fn setting_row<'a>(label: String, control: Element<'a, Message>) -> Element<'a, 
     let d = design::get();
     row![
         text(label).size(d.typography.body).width(Length::Fill),
-        container(control).width(Length::Fill),
+        container(control).align_right(Length::Fill),
     ]
     .spacing(d.space.md)
     .align_y(alignment::Vertical::Center)
@@ -846,23 +860,59 @@ fn setting_hint(label: &str) -> Element<'_, Message> {
 }
 
 fn setting_number<'a>(
+    english: bool,
     field: NumericSetting,
     value: &'a str,
     label: &'static str,
 ) -> Element<'a, Message> {
-    setting_row(
-        label.to_string(),
-        setting_control(
-            super::input("", value)
-                .id(field.widget_id())
-                .on_input(move |value| Message::NumberChanged(field, value))
-                .on_submit(Message::SubmitNumber)
-                .align_x(alignment::Horizontal::Center)
-                .padding(5)
-                .width(Length::Fill)
-                .into(),
-        ),
-    )
+    if !matches!(
+        field,
+        NumericSetting::LogRetention | NumericSetting::HistoryRetention
+    ) {
+        return setting_row(
+            label.to_string(),
+            setting_control(
+                super::input("", value)
+                    .id(field.widget_id())
+                    .on_input(move |value| Message::NumberChanged(field, value))
+                    .on_submit(Message::SubmitNumber)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(5)
+                    .width(Length::Fill)
+                    .into(),
+            ),
+        );
+    }
+    let retention = matches!(
+        field,
+        NumericSetting::LogRetention | NumericSetting::HistoryRetention
+    );
+    let entry = super::input("", value)
+        .id(field.widget_id())
+        .on_input(move |value| Message::NumberChanged(field, value))
+        .on_submit(Message::SubmitNumber)
+        .size(13)
+        .font(Font::MONOSPACE)
+        .align_x(alignment::Horizontal::Right)
+        .padding([5, 10])
+        .width(88)
+        .style(|theme, status| {
+            let mut style = design::input(theme, status);
+            (style.background, style.border) = design::edit_box(
+                theme,
+                matches!(status, iced::widget::text_input::Status::Focused { .. }),
+            );
+            style
+        });
+    let mut controls = row![entry].align_y(alignment::Vertical::Center).spacing(6);
+    if retention {
+        controls = controls.push(
+            text(if english { "days" } else { "天" })
+                .size(13)
+                .style(design::text_style(design::muted)),
+        );
+    }
+    setting_row(label.to_string(), controls.into())
 }
 
 pub(super) fn level_name(level: &str, english: bool) -> &str {

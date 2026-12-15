@@ -20,7 +20,7 @@ serde.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
 zeroize.workspace = true
-time = { version = "0.3", default-features = false }
+time = { version = "0.3", features = ["local-offset"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

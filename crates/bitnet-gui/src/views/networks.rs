@@ -315,7 +315,7 @@ impl App {
             column_label(self.t("使用", "Use"), use_width),
             column_label(self.t("类型", "Type"), type_width),
             column_label(self.t("状态", "State"), state_width),
-            column_label_start(self.t("网卡 · 网络", "Adapter · network"), name_width),
+            column_label_start(self.t("网卡", "Adapter"), name_width),
             column_label("DNS", d.networks.dns_width),
             column_label(self.t("信任", "Trust"), self.trust_column_width()),
             Space::new().width(Length::Fill),
@@ -402,11 +402,6 @@ impl App {
         let item = network.interface;
         let virtual_adapter = item.virtual_adapter;
         let initial_binding = item.binding();
-        let active_binding = self
-            .snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.active_binding.as_ref())
-            .filter(|_| network.active);
         let pinned_adapter = self
             .snapshot
             .as_ref()
@@ -421,27 +416,7 @@ impl App {
             Some(ssid) => format!("{}({ssid})", item.name),
             None => item.name.clone(),
         };
-        let ip = network
-            .connected
-            .then(|| {
-                active_binding
-                    .or(initial_binding.as_ref())
-                    .map(|binding| binding.source_ip)
-                    .or_else(|| item.ipv4.first().copied())
-            })
-            .flatten();
-        let dns = item.dns.first().filter(|_| network.connected);
-        let ip = ip.map(|ip| ip.to_string());
-        let ip_width = ip.as_ref().map_or(0.0, |ip| {
-            (if self.ips_revealed {
-                ip.len()
-            } else {
-                super::IPV4_CHIP_TEXT.len()
-            }) as f32
-                * (d.typography.meta * 0.7)
-                + 12.0
-                + d.space.sm
-        });
+        let dns = item.dns.first();
         let name_text = tooltip(
             container(
                 text(label.clone())
@@ -449,7 +424,7 @@ impl App {
                     .wrapping(text::Wrapping::None)
                     .ellipsis(text::Ellipsis::End),
             )
-            .width(Length::Shrink.max((name_width - ip_width).max(34.0)))
+            .width(Length::Shrink.max(name_width))
             .clip(true),
             container(text(label).size(d.typography.meta)).padding([d.space.xs, d.space.md]),
             tooltip::Position::Top,
@@ -457,12 +432,9 @@ impl App {
         .gap(d.space.xs)
         .delay(Duration::from_millis(250))
         .style(design::panel);
-        let mut name = row![name_text]
+        let name = row![name_text]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center);
-        if let Some(ip) = ip {
-            name = name.push(ip_chip(&ip, self.ips_revealed));
-        }
         let state = badge_cell(
             if network.connected {
                 self.t("已连接", "Connected")
@@ -518,7 +490,13 @@ impl App {
                 if virtual_adapter {
                     design::muted
                 } else {
-                    design::physical
+                    |theme| {
+                        if theme.palette().is_dark {
+                            design::physical(theme)
+                        } else {
+                            design::muted(theme)
+                        }
+                    }
                 },
                 type_width,
             ),
@@ -530,7 +508,7 @@ impl App {
                 .clip(true),
             container(ip_chip(
                 &dns.map_or_else(|| "—".to_owned(), ToString::to_string),
-                self.ips_revealed,
+                self.address_visible(),
             ))
             .width(Length::Fixed(d.networks.dns_width))
             .align_x(alignment::Horizontal::Center),
@@ -593,9 +571,12 @@ impl App {
                             fitted_text(&profile.name, 16.0),
                             row![
                                 fitted_text(summary, 12.0),
-                                container(ip_chip(&profile.gateway.base_url, self.ips_revealed))
-                                    .width(Length::Fixed(d.networks.dns_width))
-                                    .clip(true),
+                                container(ip_chip(
+                                    &profile.gateway.base_url,
+                                    self.address_visible()
+                                ))
+                                .width(Length::Fixed(d.networks.dns_width))
+                                .clip(true),
                             ]
                             .spacing(d.space.sm)
                             .align_y(alignment::Vertical::Center),
@@ -895,7 +876,7 @@ impl App {
                             .style(design::text_style(design::muted)),
                         ip_chip(
                             &item.gateway.map_or_else(|| "—".into(), |ip| ip.to_string()),
-                            self.ips_revealed,
+                            self.address_visible(),
                         ),
                     ]
                     .spacing(d.space.sm)

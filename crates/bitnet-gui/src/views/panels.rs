@@ -475,10 +475,12 @@ impl App {
             gap(),
             val(
                 self.t("在线", "Time"),
-                s.session.online_seconds.map(format_duration)
+                s.session
+                    .online_seconds
+                    .map(|t| online_time(t, self.english()))
             )
         ];
-        if !self.english() {
+        {
             metrics = metrics.push(gap()).push(val(
                 self.t("余额", "Bal."),
                 s.session.balance.map(|v| format!("¥{v:.2}")),
@@ -645,8 +647,15 @@ impl App {
                 .into()
             };
             body = body.push(column![
-                row![
+                iced::widget::tooltip(
                     label(&i.name, 13., design::text).width(Length::Fill),
+                    container(text(&i.name).size(13))
+                        .padding(5)
+                        .style(design::panel),
+                    iced::widget::tooltip::Position::Top
+                ),
+                row![
+                    container(info).width(Length::Fill),
                     label(
                         status,
                         12.,
@@ -657,8 +666,7 @@ impl App {
                         }
                     )
                 ]
-                .spacing(6),
-                info
+                .spacing(6)
             ]);
         }
         section(
@@ -742,7 +750,17 @@ impl App {
                     .align_x(alignment::Horizontal::Right)
                     .width(68),
                     Space::new().width(12),
-                    self.health_badge(health, detail, 100.)
+                    self.health_badge(
+                        health,
+                        detail,
+                        if *health == Health::Healthy {
+                            48.
+                        } else if self.english() {
+                            86.
+                        } else {
+                            64.
+                        }
+                    )
                 ]
                 .align_y(alignment::Vertical::Center),
             );
@@ -875,8 +893,19 @@ impl App {
                         10.,
                         if matches!(event.kind.as_str(), "login_success" | "reconnect") {
                             design::success
+                        } else if matches!(
+                            event.kind.as_str(),
+                            "login_failure" | "session_lost" | "error" | "health_degraded"
+                        ) {
+                            design::danger
                         } else {
-                            ink
+                            |theme| {
+                                if theme.palette().is_dark {
+                                    design::muted(theme)
+                                } else {
+                                    Color::from_rgb8(152, 162, 179)
+                                }
+                            }
                         }
                     ),
                     label(title, 12., ink).width(Length::Fill),
@@ -942,7 +971,7 @@ impl App {
             ));
         }
         let actions = quick(
-            self.t("详情", "Details"),
+            self.t("统计详情", "Stats details"),
             Some(Message::Navigate(Page::Statistics)),
         );
         section(
@@ -975,21 +1004,25 @@ impl iced::widget::canvas::Program<Message> for Fold {
         let ink = if cursor.is_over(bounds) {
             design::accent(theme)
         } else {
-            design::muted(theme).scale_alpha(0.36)
+            design::muted(theme).scale_alpha(0.68)
         };
-        let fold = Path::new(|p| {
-            p.move_to(Point::new(0., n));
-            p.line_to(Point::new(n, 0.));
-            p.line_to(Point::new(n, n));
-            p.close();
+        let arrow = Path::new(|p| {
+            let point = |x: f32, y: f32| Point::new(n * x, n * y);
+            for i in 0..=32 {
+                let a = (0.25 + i as f32 * 0.15) * std::f32::consts::PI / 3.;
+                let v = point(0.5 + 0.3 * a.cos(), 0.5 + 0.3 * a.sin());
+                if i == 0 {
+                    p.move_to(v)
+                } else {
+                    p.line_to(v)
+                }
+            }
+            p.line_to(point(0.71, 0.25));
+            p.line_to(point(0.69, 0.08));
+            p.move_to(point(0.71, 0.25));
+            p.line_to(point(0.54, 0.28));
         });
-        frame.fill(&fold, ink.scale_alpha(0.15));
-        for (start, end) in [(0., n), (n * 0.5, n - 2.)] {
-            frame.stroke(
-                &Path::line(Point::new(start, end), Point::new(end, start)),
-                Stroke::default().with_color(ink).with_width(1.4),
-            );
-        }
+        frame.stroke(&arrow, Stroke::default().with_color(ink).with_width(1.4));
         vec![frame.into_geometry()]
     }
 }
@@ -1018,5 +1051,32 @@ impl App {
             "error" => self.t("后台异常", "Engine error"),
             _ => self.t("后台活动", "Engine activity"),
         }
+    }
+}
+
+fn online_time(t: u64, en: bool) -> String {
+    let (d, h, m) = if en {
+        ("d", "h", "m")
+    } else {
+        ("天", "时", "分")
+    };
+    match t {
+        0..3600 => format!("{}{m}", t / 60),
+        3600..86400 => format!("{}{h}{}{m}", t / 3600, t / 60 % 60),
+        _ => format!("{}{d}{}{h}", t / 86400, t / 3600 % 24),
+    }
+}
+
+#[test]
+fn dashboard_time_uses_two_adjacent_units() {
+    for (seconds, zh, en) in [
+        (0, "0分", "0m"),
+        (3599, "59分", "59m"),
+        (3600, "1时0分", "1h0m"),
+        (86399, "23时59分", "23h59m"),
+        (86400, "1天0时", "1d0h"),
+    ] {
+        assert_eq!(online_time(seconds, false), zh);
+        assert_eq!(online_time(seconds, true), en);
     }
 }

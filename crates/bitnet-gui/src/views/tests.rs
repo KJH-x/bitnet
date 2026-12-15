@@ -149,7 +149,7 @@ async fn render_client_surfaces() {
 
     let s = app.snapshot.as_mut().unwrap();
     s.session.auth = AuthState::Authenticated;
-    s.session.username = Some("202612345678901234567890".into());
+    s.session.username = Some("1020250001".into());
     s.state = EngineState::Online;
     s.session.bytes_used = Some(11400000000);
     s.session.online_seconds = Some(153000);
@@ -165,7 +165,7 @@ async fn render_client_surfaces() {
         .collect();
     s.app_version = bitnet_core::APP_VERSION.to_string();
     s.settings.automatic = true;
-    for (i, name) in ["202612345678901234567890", "202401021", "202503085"]
+    for (i, name) in ["1020250001", "202401021", "202503085"]
         .into_iter()
         .enumerate()
     {
@@ -211,6 +211,9 @@ async fn render_client_surfaces() {
     s.health.ipv6_probes.push(serde_json::from_value(serde_json::json!({"target":0,"attempted":1,"succeeded":1,"timed_out":false,"elapsed_ms":342})).unwrap());
     app.log_size = Some((s.scope, 223949));
     s.health.internet = Health::Healthy;
+    for i in &mut s.interfaces {
+        i.dns = vec!["10.0.32.32".parse().unwrap(), "10.0.32.33".parse().unwrap()];
+    }
     s.health.dns = Health::Healthy;
     s.health.ipv6 = Health::Healthy;
     s.last_success_at = Some(bitnet_core::now_secs() - 93720);

@@ -85,6 +85,7 @@ enum Work {
 }
 
 enum Update {
+    Stale,
     Snapshot(Box<Snapshot>),
     Quit,
 }
@@ -159,6 +160,11 @@ impl Resident {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Quit => return false,
+                Update::Stale => {
+                    if let Some(tray) = &mut self.tray {
+                        tray.stale();
+                    }
+                }
                 Update::Snapshot(snapshot) => {
                     let english = snapshot.settings.language == "en";
                     if let Some(tray) = &mut self.tray {
@@ -324,7 +330,7 @@ impl Worker {
         if let Ok(snapshot) = result {
             self.publish(snapshot);
         } else if self.snapshot.take().is_some() {
-            self.publish(Snapshot::new(client.scope));
+            let _ = self.updates.try_send(Update::Stale);
             self.snapshot = None;
         }
     }

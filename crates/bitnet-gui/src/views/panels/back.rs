@@ -117,7 +117,7 @@ impl App {
                             &s.active_binding
                                 .as_ref()
                                 .map_or_else(|| "—".into(), |b| b.source_ip.to_string()),
-                            self.ips_revealed
+                            self.address_visible()
                         )
                     ]
                     .align_y(alignment::Vertical::Center)
@@ -164,7 +164,6 @@ impl App {
                             self.can_run_diagnostics()
                                 .then_some(Message::RunDiagnostics)
                         )
-                        .style(design::solid)
                     ]
                 ]
                 .spacing(8);
@@ -198,11 +197,18 @@ impl App {
                         Message::Run(Command::ForgetNetworkPermission { fingerprint })
                     });
                 let body = column![
-                    line(
-                        format!("{} {}", s.accounts.len(), self.t("个账号", "accounts")),
-                        format!("{} {user}", self.t("默认", "Default")),
-                        design::text
-                    ),
+                    column![
+                        label(
+                            format!("{} {}", s.accounts.len(), self.t("个账号", "accounts")),
+                            12.,
+                            design::muted
+                        ),
+                        label(
+                            format!("{} {user}", self.t("默认", "Default")),
+                            12.,
+                            design::text
+                        )
+                    ],
                     row![
                         quick(
                             self.t("添加账号", "Add"),
@@ -274,29 +280,6 @@ impl App {
                         design::muted,
                     ));
                 }
-                let host = cfg
-                    .gateway
-                    .base_url
-                    .split_once("://")
-                    .map_or(cfg.gateway.base_url.as_str(), |(_, rest)| rest)
-                    .split('/')
-                    .next()
-                    .unwrap_or("—");
-                body = body
-                    .push(Self::rule(false))
-                    .push(
-                        row![
-                            label(self.t("认证点", "Gateway"), 12., design::muted),
-                            gap(),
-                            ip_chip(host, self.ips_revealed)
-                        ]
-                        .align_y(alignment::Vertical::Center),
-                    )
-                    .push(line(
-                        self.t("探针", "Probes"),
-                        format!("{} {probes} · IPv6 {v6}", self.t("健康", "Health")),
-                        design::text,
-                    ));
                 section(
                     self.t("运行记录", "Activity"),
                     body.into(),
@@ -346,11 +329,7 @@ impl App {
                 s.app_version
             )
         };
-        let action = if self.settings_actions.update_release.is_some() {
-            setting(SettingsTab::Updates)
-        } else {
-            Message::CheckUpdates
-        };
+        let action = setting(SettingsTab::Updates);
         let flags = row![
             checkbox(s.settings.automatic)
                 .label(self.t("自动认证", "Auto sign-in"))
@@ -393,7 +372,7 @@ impl App {
                     } else {
                         self.t("检查更新", "Check")
                     },
-                    (enabled && !preview_only() && !pending).then_some(action)
+                    Some(action)
                 )
             ]
             .spacing(4)
@@ -402,15 +381,8 @@ impl App {
         .spacing(7);
         container(column![
             container(
-                row![
-                    label(self.t("客户端", "Client"), 14., design::text),
-                    gap(),
-                    button(label(self.t("软件更新", "Updates"), 12., design::accent))
-                        .style(design::bare_button)
-                        .padding(0)
-                        .on_press(setting(SettingsTab::Updates))
-                ]
-                .align_y(alignment::Vertical::Center)
+                row![label(self.t("客户端", "Client"), 14., design::text),]
+                    .align_y(alignment::Vertical::Center)
             )
             .padding([6, 10])
             .width(Length::Fill)
@@ -423,6 +395,12 @@ impl App {
                 bottom: 4.
             }),
             grow(),
+            container(label(
+                self.t("配置迁移", "Transfer settings"),
+                12.,
+                design::muted
+            ))
+            .padding([2, 10]),
             Self::rule(false),
             container(
                 row![
