@@ -196,12 +196,17 @@ impl Engine {
     fn event(&self, kind: &str, message: &str, account: Option<&str>, duration: Option<u64>) {
         let level = match kind {
             "error" | "login_failure" => "error",
-            "health_degraded" | "session_lost" => "warning",
+            "session_lost" => "warning",
             _ => "info",
         };
-        let details = serde_json::json!({"level":level,"state":self.snapshot.state,"environment":self.snapshot.environment,"auth_state":self.snapshot.session.auth,"network":network_fingerprint(&self.snapshot),"generation":self.snapshot.network_generation,"retry_count":self.snapshot.retry_count,"next_retry_at":self.snapshot.next_retry_at,"error_code":self.snapshot.last_error.as_ref().map(|e|e.code)});
+        let details = self.event_context(level);
         self.write_event(level, kind, message, account, duration, &details);
     }
+
+    fn event_context(&self, level: &str) -> serde_json::Value {
+        serde_json::json!({"level":level,"state":self.snapshot.state,"environment":self.snapshot.environment,"auth_state":self.snapshot.session.auth,"network":network_fingerprint(&self.snapshot),"generation":self.snapshot.network_generation,"retry_count":self.snapshot.retry_count,"next_retry_at":self.snapshot.next_retry_at,"error_code":self.snapshot.last_error.as_ref().map(|e|e.code)})
+    }
+
     fn write_event(
         &self,
         level: &str,
@@ -1281,12 +1286,7 @@ impl Engine {
         command: Command,
         caller: &Caller,
     ) -> Result<ReplyData, AppError> {
-        if self.snapshot.scope == Scope::User && !caller.owner && !caller.administrator {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                "只有当前用户可以修改个人配置",
-            ));
-        }
+        caller.check_scope(self.snapshot.scope)?;
         match command {
             Command::Status => {}
             Command::Check => {
@@ -1831,29 +1831,14 @@ impl Engine {
                 self.gateway = gateway;
                 self.next_check = 0;
             }
-            Command::History { limit } => {
-                return Ok(ReplyData::History(
-                    self.history
-                        .as_ref()
-                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                        .recent(limit)?,
-                ));
-            }
-            Command::HistorySince { after_id } => {
-                return Ok(ReplyData::History(
-                    self.history
-                        .as_ref()
-                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                        .since(after_id)?,
-                ));
-            }
-            Command::HistoryBefore { limit, before_id } => {
-                return Ok(ReplyData::History(
-                    self.history
-                        .as_ref()
-                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                        .recent_before(limit, before_id)?,
-                ));
+            Command::History { .. }
+            | Command::HistorySince { .. }
+            | Command::HistoryBefore { .. } => {
+                return self
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
+                    .read_events(&command);
             }
             Command::LogSize => {
                 let bytes = engine_log_files(&self.paths.log_dir)?
@@ -2034,12 +2019,15 @@ impl Engine {
         if self.snapshot.health.internet == Health::Degraded {
             self.next_health = now_secs() + 30.min(self.snapshot.settings.health_interval_secs);
             self.snapshot.state = EngineState::NetworkDegraded;
-            self.event(
-                "health_degraded",
-                "校园认证仍有效，互联网连接异常；保持现有认证",
-                None,
-                None,
-            );
+            let (message, evidence) =
+                crate::health_probe::degraded_event(&self.snapshot.settings, &self.snapshot.health);
+            let mut details = self.event_context("warning");
+            details["health"] = evidence;
+            self.write_event("warning", "health_degraded", &message, None, None, &details);
+        } else if self.snapshot.health.internet == Health::Healthy
+            && self.snapshot.state == EngineState::NetworkDegraded
+        {
+            self.snapshot.state = EngineState::Online;
         }
     }
     fn record_probe(
@@ -2495,13 +2483,18 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
             .push("native_network_events".into());
     }
     engine.emit();
+    let reader = engine
+        .history
+        .as_ref()
+        .and_then(|_| History::open_reader(&paths.history_file).ok());
     let ipc = if strict_service_startup {
         let (listening_tx, listening_rx) = tokio::sync::oneshot::channel();
-        let ipc = tokio::spawn(crate::ipc::serve_with_readiness(
+        let ipc = tokio::spawn(crate::ipc::serve_engine(
             scope,
             tx,
             state,
-            listening_tx,
+            reader,
+            Some(listening_tx),
         ));
         if listening_rx.await.is_err() {
             ipc.await.map_err(|_| {
@@ -2514,7 +2507,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
         }
         ipc
     } else {
-        tokio::spawn(crate::ipc::serve(scope, tx, state))
+        tokio::spawn(crate::ipc::serve_engine(scope, tx, state, reader, None))
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3445,6 +3438,79 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Busy);
         assert!(engine.snapshot.settings.paused);
     }
+    #[test]
+    fn degraded_event_has_bounded_redacted_evidence_and_recovers_without_reauth() {
+        let (mut engine, _) = isolated("probe-evidence");
+        engine.simulation = false;
+        engine.snapshot.session.auth = AuthState::Authenticated;
+        engine.snapshot.environment = Environment::Campus;
+        engine.snapshot.settings.language = "zh-CN".into();
+        engine.snapshot.settings.health_targets.resize(
+            MAX_HEALTH_TARGETS,
+            "https://private.test/token-secret".into(),
+        );
+        let mut health = HealthStatus {
+            internet: Health::Degraded,
+            checked_at: Some(123),
+            ipv6_status: Ipv6Status::Normal,
+            public_ipv6: Some("2001:db8::5".parse().unwrap()),
+            dns_probe: Some(DnsProbeObservation {
+                host: "private.test".into(),
+                result: DnsProbeResult::Ok,
+                addresses: 1,
+                resolved_addresses: vec!["192.0.2.10".parse().unwrap()],
+                elapsed_ms: 4,
+            }),
+            ..Default::default()
+        };
+        health.health_probes = (1..=MAX_HEALTH_TARGETS)
+            .map(|target| HealthProbeObservation {
+                target,
+                expect: HealthProbeExpectation::Status(204),
+                outcome: ProbeOutcome::UnexpectedStatus,
+                status: Some(302),
+                body_match: None,
+                used_ipv6: Some(false),
+                on_selected_interface: Some(true),
+                elapsed_ms: 23,
+            })
+            .collect();
+        health.health_probes[0].outcome = ProbeOutcome::Timeout;
+        health.health_probes[0].status = None;
+        health.health_probes[0].elapsed_ms = 5000;
+        let context = HealthContext::from(&engine.snapshot);
+        engine.apply_health_result(context, Some(health));
+        let events = engine.history.as_ref().unwrap().recent(1).unwrap();
+        let entry = &events[0];
+        assert_eq!(entry.kind, "health_degraded");
+        assert!(entry.message.contains("Microsoft 超时 (5000 ms)"));
+        assert!(
+            entry.message.contains("Google 返回 HTTP 302") && entry.message.contains("预期 204")
+        );
+        assert!(entry.message.contains("DNS 正常") && entry.message.contains("IPv6 可用"));
+        let details = entry.details.as_ref().unwrap();
+        assert_eq!(details["level"], "warning");
+        assert_eq!(details["health"]["checked_at"], 123);
+        assert_eq!(details["health"]["probes"][0]["outcome"], "timeout");
+        assert_eq!(details["health"]["probes"][1]["status"], 302);
+        assert_eq!(details["health"]["dns"]["elapsed_ms"], 4);
+        let encoded = serde_json::to_string(entry).unwrap();
+        for private in ["private.test", "token-secret", "192.0.2.10", "2001:db8"] {
+            assert!(!encoded.contains(private));
+        }
+        assert!(encoded.len() * 40 + 512 < crate::ipc::MAX_FRAME);
+        assert_eq!(engine.snapshot.state, EngineState::NetworkDegraded);
+        engine.apply_health_result(
+            context,
+            Some(HealthStatus {
+                internet: Health::Healthy,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(engine.snapshot.state, EngineState::Online);
+        assert_eq!(engine.snapshot.session.auth, AuthState::Authenticated);
+    }
+
     #[tokio::test]
     async fn degraded_internet_preserves_authenticated_session() {
         let (mut engine, _) = isolated("degraded");

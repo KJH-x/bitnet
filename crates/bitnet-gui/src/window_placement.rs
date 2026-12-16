@@ -65,7 +65,12 @@ pub(crate) fn restore(window: &(impl HasWindowHandle + ?Sized)) {
 }
 
 /// Move and resize together so the central card stays at the same physical pixel.
-pub(crate) fn anchored(window: &(impl HasWindowHandle + ?Sized), dir: f32, scale: f32) {
+pub(crate) fn anchored(
+    window: &(impl HasWindowHandle + ?Sized),
+    dir: f32,
+    scale: f32,
+    size: iced::Size,
+) {
     let Ok(handle) = window.window_handle() else {
         return;
     };
@@ -75,8 +80,6 @@ pub(crate) fn anchored(window: &(impl HasWindowHandle + ?Sized), dir: f32, scale
     let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
     let mut bounds = RECT::default();
     let dx = ((276. * scale).round() - (6. * scale).round()) as i32 * dir as i32;
-    let dw = (540. * dir * scale).round() as i32;
-    let dh = (256. * dir * scale).round() as i32;
     unsafe {
         if GetWindowRect(hwnd, &mut bounds) != 0 {
             SetWindowPos(
@@ -84,8 +87,8 @@ pub(crate) fn anchored(window: &(impl HasWindowHandle + ?Sized), dir: f32, scale
                 ptr::null_mut(),
                 bounds.left - dx,
                 bounds.top,
-                bounds.right - bounds.left + dw,
-                bounds.bottom - bounds.top + dh,
+                (size.width * scale).round() as i32,
+                (size.height * scale).round() as i32,
                 SWP_NOACTIVATE | SWP_NOZORDER,
             );
         }

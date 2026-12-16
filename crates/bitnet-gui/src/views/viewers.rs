@@ -1,16 +1,61 @@
 use super::*;
 
-use iced::widget::column;
+use crate::dashboard::{LogDetail, LogField};
+use iced::widget::{column, keyed, text_editor};
 
-fn timestamp(at: u64) -> String {
+fn selectable<'a>(
+    id: i64,
+    field: LogField,
+    content: &'a text_editor::Content,
+    font: Font,
+) -> Element<'a, Message> {
+    use text_editor::Binding;
+    text_editor(content)
+        .height(Length::Shrink)
+        .padding(0)
+        .size(12)
+        .font(font)
+        .wrapping(text::Wrapping::WordOrGlyph)
+        .key_binding(|key| {
+            Binding::from_key_press(key).filter(|binding| {
+                matches!(
+                    binding,
+                    Binding::Copy
+                        | Binding::Move(_)
+                        | Binding::Select(_)
+                        | Binding::SelectAll
+                        | Binding::SelectWord
+                        | Binding::SelectLine
+                        | Binding::Unfocus
+                )
+            })
+        })
+        .on_action(move |action| Message::SelectLog(id, field, action))
+        .style(move |theme, status| {
+            let mut style = text_editor::default(theme, status);
+            style.background = Color::TRANSPARENT.into();
+            style.border = Default::default();
+            style.value = match field {
+                LogField::Summary => design::muted(theme),
+                LogField::Json => design::code_text(theme),
+            };
+            style
+        })
+        .into()
+}
+
+pub(super) fn timestamp(at: u64) -> String {
     let Some(dt) = i64::try_from(at)
         .ok()
         .and_then(|t| time::OffsetDateTime::from_unix_timestamp(t).ok())
     else {
         return "—".into();
     };
+    let (dt, zone) = time::UtcOffset::local_offset_at(dt)
+        .map(|offset| (dt.to_offset(offset), ""))
+        .unwrap_or((dt, " UTC"));
     format!(
-        "{:04}-{:02}-{:02} {:02}:{:02}:{:02} UTC",
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}{zone}",
         dt.year(),
         dt.month() as u8,
         dt.day(),
@@ -101,7 +146,7 @@ impl App {
                     section = section.push(table);
                 } else {
                     section = section.push(
-                        iced::widget::scrollable(table.padding(iced::Padding {
+                        scroller(table.padding(iced::Padding {
                             bottom: 10.,
                             ..Default::default()
                         }))
@@ -114,28 +159,57 @@ impl App {
             }
             sections = sections.push(card(section).padding(8).width(Length::Fill));
         }
-        iced::widget::scrollable(sections.padding(iced::Padding {
-            right: 14.,
-            ..Default::default()
-        }))
-        .height(Length::Shrink.max(340.))
-        .into()
+        scroller(sections).height(Length::Shrink.max(340.)).into()
+    }
+
+    pub(crate) fn toggle_log(&mut self, id: i64) {
+        if self.dashboard.expanded.remove(&id).is_some() {
+            return;
+        }
+        let Some(event) = self.dashboard.logs.iter().find(|event| event.id == id) else {
+            return;
+        };
+        let mut summary = format!("{} · {}", timestamp(event.at), self.event_title(event));
+        if let Some(ms) = event.duration_ms {
+            summary.push_str(&format!(" · {ms} ms"));
+        }
+        let json = event
+            .details
+            .as_ref()
+            .and_then(|value| serde_json::to_string_pretty(value).ok());
+        self.dashboard.expanded.insert(
+            id,
+            LogDetail {
+                summary: text_editor::Content::with_text(&summary),
+                font: json.as_deref().map_or_else(design::family, content_font),
+                json: json.as_deref().map(text_editor::Content::with_text),
+            },
+        );
     }
 
     pub(super) fn logs_view(&self) -> Element<'_, Message> {
-        let mut rows = column![].spacing(6);
+        // Stable keys keep the focused editor with its event as new rows arrive.
+        let mut rows = keyed::Column::new().spacing(6).width(Length::Fill);
         if self.dashboard.logs.is_empty() {
-            rows = rows.push(text(if self.busy {
-                self.t("正在读取…", "Loading…")
-            } else {
-                self.t("暂无记录", "No events")
-            }));
+            rows = rows.push(
+                None,
+                text(if self.dashboard.page_read.failed {
+                    self.t("日志读取延迟，正在重试…", "Log updates delayed. Retrying…")
+                } else if self.dashboard.page_read.loading() {
+                    self.t("正在读取…", "Loading…")
+                } else {
+                    self.t("暂无记录", "No events")
+                }),
+            );
         }
         for event in &self.dashboard.logs {
-            let expanded = self.dashboard.expanded.contains(&event.id);
+            let detail = self.dashboard.expanded.get(&event.id);
             let header = row![
-                text(if expanded { "▼" } else { "▶" }).size(12),
-                text(self.event_title(event)).width(Length::Fill).size(14),
+                text(if detail.is_some() { "▼" } else { "▶" }).size(12),
+                text(self.event_title(event))
+                    .width(Length::Fill)
+                    .size(14)
+                    .style(design::text_style(panels::event_ink(event))),
                 text(self.relative_time(Some(event.at)))
                     .size(12)
                     .style(design::text_style(design::muted))
@@ -143,43 +217,68 @@ impl App {
             .align_y(alignment::Vertical::Center)
             .spacing(6);
             let mut body = column![header].spacing(4);
-            if !event.message.is_empty() {
+            if event.kind == "health_degraded"
+                && event
+                    .details
+                    .as_ref()
+                    .and_then(|d| d.get("health"))
+                    .is_none()
+                && event.message == "校园认证仍有效，互联网连接异常；保持现有认证"
+            {
+                body = body.push(
+                    text(self.t(
+                        "校园网已登录。该记录未保存各站点的检测结果。",
+                        "Signed in. This entry has no per-site results.",
+                    ))
+                    .size(12),
+                );
+            } else if !event.message.is_empty() {
                 body = body.push(text(&event.message).size(12));
             }
-            if expanded {
-                let mut info = format!("{} · {}", timestamp(event.at), self.event_title(event));
-                if let Some(ms) = event.duration_ms {
-                    info.push_str(&format!(" · {ms} ms"));
+            let bar = button(body)
+                .width(Length::Fill)
+                .on_press(Message::ExpandLog(event.id))
+                .padding(8)
+                .style(action_style);
+            let mut entry = column![bar].spacing(2);
+            if let Some(detail) = detail {
+                let mut summary = row![selectable(
+                    event.id,
+                    LogField::Summary,
+                    &detail.summary,
+                    design::family()
+                )]
+                .align_y(alignment::Vertical::Center)
+                .spacing(6);
+                if detail.json.is_some() {
+                    summary = summary.push(
+                        button(text(self.t("复制 JSON", "Copy JSON")).size(12))
+                            .padding([3, 6])
+                            .style(action_style)
+                            .on_press(Message::CopyLogJson(event.id)),
+                    );
                 }
-                if let Some(detail) = &event.details {
-                    info.push('\n');
-                    info.push_str(&serde_json::to_string_pretty(detail).unwrap_or_default());
+                let mut fields = column![summary].spacing(6);
+                if let Some(json) = &detail.json {
+                    fields = fields.push(selectable(event.id, LogField::Json, json, detail.font));
                 }
-                let info_font = content_font(&info);
-                body = body.push(
-                    container(
-                        text(info)
-                            .size(12)
-                            .font(info_font)
-                            .wrapping(text::Wrapping::WordOrGlyph),
-                    )
-                    .padding(6)
-                    .width(Length::Fill)
-                    .style(design::code),
+                entry = entry.push(
+                    container(fields)
+                        .padding(8)
+                        .width(Length::Fill)
+                        .style(design::code),
                 );
             }
-            rows = rows.push(
-                button(body)
-                    .width(Length::Fill)
-                    .on_press(Message::ExpandLog(event.id))
-                    .padding(8)
-                    .style(action_style),
-            );
+            rows = rows.push(Some(event.id), entry);
         }
         if self.dashboard.more_logs {
             rows = rows.push(
+                None,
                 button(self.t("加载更早记录", "Load older events"))
-                    .on_press_maybe((!self.busy).then_some(Message::MoreLogs))
+                    .on_press_maybe(
+                        (!self.busy && !self.dashboard.page_read.loading())
+                            .then_some(Message::MoreLogs),
+                    )
                     .style(action_style),
             );
         }

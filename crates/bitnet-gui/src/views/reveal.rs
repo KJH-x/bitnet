@@ -78,7 +78,7 @@ impl App {
         let head = container(text(title).font(design::family_medium()).size(15))
             .padding([6, 10])
             .width(Length::Fill)
-            .style(design::chrome);
+            .style(design::panel_header);
         container(iced::widget::column![
             head,
             Self::rule(false),

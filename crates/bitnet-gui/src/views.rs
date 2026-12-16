@@ -21,6 +21,22 @@ use iced::{
     Color, Length, Rectangle, Size,
 };
 
+fn scroller<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Scrollable<'a, Message> {
+    use iced::widget::scrollable::{self, Direction, Scrollbar};
+    iced::widget::scrollable(content)
+        .direction(Direction::Vertical(
+            Scrollbar::new().width(6).scroller_width(6).spacing(6),
+        ))
+        .style(|theme, status| {
+            let mut style = scrollable::default(theme, status);
+            for rail in [&mut style.vertical_rail, &mut style.horizontal_rail] {
+                rail.border.radius = 4.into();
+                rail.scroller.border.radius = 4.into();
+            }
+            style
+        })
+}
+
 pub(super) fn action_style(theme: &Theme, status: button::Status) -> button::Style {
     design::flat_button(theme, status)
 }
@@ -300,7 +316,7 @@ fn health_badge_label(state: &Health, english: bool) -> &'static str {
 fn health_badge_role(state: &Health) -> fn(&Theme) -> Color {
     match state {
         Health::Healthy => design::success,
-        Health::Degraded => design::physical,
+        Health::Degraded => design::warning,
         Health::Unavailable => design::danger,
         Health::Unknown => design::muted,
     }
@@ -395,6 +411,11 @@ fn content_font(value: &str) -> Font {
     }
 }
 
+fn is_preferred(info: &Ipv6AddressInfo) -> bool {
+    use bitnet_core::Ipv6AddressPresentation::{Preferred, TemporaryPreferred};
+    matches!(info.presentation(), Preferred | TemporaryPreferred)
+}
+
 fn sized_chip<'a>(
     value: &str,
     revealed: Option<&str>,
@@ -429,7 +450,7 @@ fn sized_chip<'a>(
                 Font::MONOSPACE
             })
             .shaping(text::Shaping::Advanced)
-            .style(design::text_style(if preferred && revealed {
+            .style(design::text_style(if preferred {
                 design::success
             } else {
                 design::code_text
@@ -442,7 +463,7 @@ fn sized_chip<'a>(
     })
     .padding([2.0, IP_CHIP_PAD])
     .style(move |theme| {
-        if preferred && revealed {
+        if preferred {
             design::tint(design::success, 0.14)(theme)
         } else {
             design::address(theme)
@@ -501,12 +522,13 @@ fn pair_node<'a>(label: &'a str, value: Element<'a, Message>) -> iced::widget::R
 }
 
 // Preserve the underlying page and its widget state while a modal owns input.
-struct Inactive<'a> {
+struct ViewLayer<'a> {
+    window_root: bool,
     content: Element<'a, Message>,
     inactive: bool,
 }
 
-impl Widget<Message, Theme, iced::Renderer> for Inactive<'_> {
+impl Widget<Message, Theme, iced::Renderer> for ViewLayer<'_> {
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
     }
@@ -536,6 +558,9 @@ impl Widget<Message, Theme, iced::Renderer> for Inactive<'_> {
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
+        if self.window_root {
+            renderer.set_window_radius(design::get().card.radius + 5.0);
+        }
         self.content.as_widget().draw(
             &tree.children[0],
             renderer,
@@ -639,7 +664,11 @@ impl Widget<Message, Theme, iced::Renderer> for Inactive<'_> {
 }
 
 fn layer<'a>(content: Element<'a, Message>, inactive: bool) -> Element<'a, Message> {
-    Element::new(Inactive { content, inactive })
+    Element::new(ViewLayer {
+        content,
+        inactive,
+        window_root: false,
+    })
 }
 
 fn scrim(_: &Theme) -> container::Style {
@@ -780,16 +809,17 @@ impl App {
                 && detail_dialog.is_none()
                 && self.quick_login.is_none()
         });
-        let mut layers = stack([layer(
+        let mut layers = stack([Element::new(ViewLayer {
+            window_root: true,
             content,
-            self.quick_login.is_some()
+            inactive: self.quick_login.is_some()
                 || confirmation.is_some()
                 || health_editor.is_some()
                 || self.account_editing
                 || settings_dialog.is_some()
                 || detail_dialog.is_some()
                 || prompt.is_some(),
-        )]);
+        })]);
         if let Some(entries) = health_editor {
             layers = layers.push(layer(
                 self.health_editor_view(entries),
@@ -826,20 +856,19 @@ impl App {
         if let Some(confirmation) = confirmation {
             layers = layers.push(self.confirmation_view(confirmation));
         }
-        if let Some(banner) = self.notice_banner() {
-            let d = design::get();
-            layers = layers.push(
-                container(iced::widget::opaque(banner))
-                    .center_x(Length::Fill)
-                    .align_bottom(Length::Fill)
-                    .padding(iced::Padding {
-                        top: 0.0,
-                        right: d.content.pad,
-                        bottom: 46.0,
-                        left: d.content.pad,
-                    }),
-            );
-        }
+        let layers: Element<'_, Message> = if !self.notice_in_toolbar() {
+            if let Some(banner) = self.notice_banner() {
+                column![
+                    layers,
+                    container(banner).center_x(Length::Fill).padding([0, 6])
+                ]
+                .into()
+            } else {
+                layers.into()
+            }
+        } else {
+            layers.into()
+        };
         use mouse::Interaction::{
             ResizingDiagonallyDown, ResizingDiagonallyUp, ResizingHorizontally, ResizingVertically,
         };
@@ -939,19 +968,23 @@ impl App {
             .align_y(alignment::Vertical::Center);
         let heading = column![heading, Self::rule(false)].spacing(4);
         let dialog = column![heading].spacing(d.card.gap);
-        let content = if fixed_layout {
+        let content = if fixed_layout
+            && self.page == Page::Settings
+            && self.settings_tab == SettingsTab::Transfer
+        {
+            // The editor manages its own scroll position.
             content
         } else {
-            container(content)
-                .width(max_width as f32 - 2. * d.card.pad)
-                .into()
+            let mut scroll = scroller(content);
+            if !fixed_layout && self.health_detail.is_some() {
+                scroll = scroll.height(if self.compact_dashboard() && footer.is_some() {
+                    Length::Fill.max(330.)
+                } else {
+                    Length::Shrink.max(330.)
+                });
+            }
+            scroll.into()
         };
-        let content = iced::widget::scrollable(content).direction(
-            iced::widget::scrollable::Direction::Both {
-                vertical: Default::default(),
-                horizontal: Default::default(),
-            },
-        );
         let mut dialog = dialog.push(content);
         if let Some(action) = footer {
             dialog = dialog.push(container(action).align_right(Length::Fill));
@@ -969,21 +1002,17 @@ impl App {
         .into()
     }
 
-    fn notice_banner(&self) -> Option<Element<'_, Message>> {
-        if self.page == Page::Dashboard
-            && self.dashboard.back & 1 == 0
-            && self.confirmation.is_none()
+    fn notice_in_toolbar(&self) -> bool {
+        self.page == Page::Dashboard
             && self.health_detail.is_none()
+            && self.confirmation.is_none()
             && !self.account_editing
             && self.quick_login.is_none()
-            && !self.first_use()
-            && self.snapshot_current
-            && self.connection_error.is_none()
-            && self.notice.as_ref().is_none_or(|(error, _)| !error)
-        {
-            // The front of the central card shows an acknowledgement in the metric row.
-            return None;
-        }
+            && self.network_prompt.is_none()
+            && self.health_editor.is_none()
+    }
+
+    fn notice_banner(&self) -> Option<Element<'_, Message>> {
         let activity = if self.connecting {
             Some(self.t("正在连接本机引擎…", "Connecting to the local engine…"))
         } else if self.busy {
@@ -995,7 +1024,14 @@ impl App {
             (
                 *error,
                 message.as_str(),
-                Some((self.t("关闭", "Dismiss"), Message::DismissNotice)),
+                Some((
+                    if self.compact_dashboard() && self.notice_in_toolbar() {
+                        "×"
+                    } else {
+                        self.t("关闭", "Dismiss")
+                    },
+                    Message::DismissNotice,
+                )),
             )
         } else if let Some(error) = &self.connection_error {
             (
@@ -1015,21 +1051,31 @@ impl App {
                     .into(),
             );
         };
-        let mut banner = row![text(message).width(Length::Fill)]
-            .spacing(12)
-            .align_y(alignment::Vertical::Center);
+        let ink = if is_error {
+            design::danger
+        } else {
+            design::success
+        };
+        let mut banner = row![text(message)
+            .line_height(text::LineHeight::Relative(1.2))
+            .size(12)
+            .width(Length::Fill)
+            .style(design::text_style(ink))]
+        .spacing(4)
+        .align_y(alignment::Vertical::Center);
         if let Some((label, message)) = action {
-            banner = banner.push(button(label).on_press(message).style(button::text));
+            banner = banner.push(
+                button(text(label).size(12))
+                    .padding([2, 4])
+                    .on_press(message)
+                    .style(design::bare_button),
+            );
         }
         Some(
             container(banner)
-                .padding([8, 12])
+                .padding([2, 6])
                 .width(Length::Fill.max(WIDE))
-                .style(if is_error {
-                    container::danger
-                } else {
-                    container::success
-                })
+                .style(design::panel)
                 .into(),
         )
     }
@@ -1065,7 +1111,14 @@ impl App {
             Page::Settings if self.settings_tab == SettingsTab::General => 340.,
             _ => 516.,
         };
-        let size = Size::new(width as f32 - 2. * design::get().card.pad, height);
+        let width_budget = self.dashboard.size.map_or_else(
+            || crate::dashboard::minimum(self.compact_dashboard()).width,
+            |s| s.width,
+        );
+        let size = Size::new(
+            (width as f32).min(width_budget - 16.) - 2. * design::get().card.pad,
+            height,
+        );
         let body = match self.page {
             Page::Logs => self.logs_view(),
             Page::Report => self.report_view(),
@@ -1087,11 +1140,12 @@ impl App {
         let dialog = self.dialog(
             title,
             container(body)
-                .width(size.width)
+                .width(Length::Fill)
                 .height(
                     if matches!(
                         self.page,
                         Page::Statistics
+                            | Page::Accounts
                             | Page::Status
                             | Page::Service
                             | Page::Logs
@@ -1104,7 +1158,7 @@ impl App {
                     {
                         Length::Shrink
                     } else {
-                        Length::Fixed(size.height)
+                        Length::Fill.max(size.height)
                     },
                 )
                 .into(),
@@ -1124,7 +1178,8 @@ impl App {
         let d = design::get();
         button(text(self.t("刷新统计", "Refresh statistics")).size(d.typography.body))
             .on_press_maybe(
-                (!self.busy && self.snapshot_current).then_some(Message::Run(Command::Statistics)),
+                (!self.busy && !self.dashboard.stats_read.loading() && self.snapshot_current)
+                    .then_some(Message::Run(Command::Statistics)),
             )
             .padding([d.space.xs + 2.0, d.space.md])
             .style(design::flat_button)
@@ -1154,8 +1209,15 @@ impl App {
         };
         let d = design::get();
         let english = self.english();
+        let compact = self.compact_dashboard();
         let label_width = if english { 116.0 } else { 100.0 };
-        let health_label_width = if english { 52.0 } else { 56.0 };
+        let health_label_width = if compact {
+            label_width
+        } else if english {
+            52.0
+        } else {
+            56.0
+        };
         let badge_width = if english { 88.0 } else { 64.0 };
         let badge_x = label_width + 2.0 * d.space.sm + ip_chip_width(true);
         let health_x = badge_x - d.space.sm - health_label_width;
@@ -1198,7 +1260,11 @@ impl App {
             ),
         ]
         .spacing(d.card.gap)
-        .width(Length::Fixed(health_x - d.space.xl));
+        .width(if compact {
+            Length::Fill
+        } else {
+            Length::Fixed(health_x - d.space.xl)
+        });
 
         let local = &snapshot.connection_ipv6;
         let address = local.addresses.first();
@@ -1257,7 +1323,11 @@ impl App {
             ]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center),
-            row![left, right].spacing(d.space.xl),
+            if compact {
+                Element::from(column![left, right].spacing(d.card.gap))
+            } else {
+                row![left, right].spacing(d.space.xl).into()
+            },
         ]
         .spacing(d.card.gap);
         let (ipv6_caption, role): (_, fn(&Theme) -> Color) = match local.status {
@@ -1267,33 +1337,46 @@ impl App {
         };
         let address_chip = |info: Option<&Ipv6AddressInfo>| {
             let address = info.map_or_else(|| "—".into(), |i| i.address.to_string());
-            fixed_ip_chip(&address, revealed, true)
+            sized_chip(
+                &address,
+                revealed,
+                true,
+                true,
+                info.is_some_and(is_preferred),
+            )
         };
-        let ipv6_row = row![
-            text("IPv6")
-                .size(d.typography.meta)
-                .style(design::text_style(design::muted))
-                .width(Length::Fixed(label_width)),
-            address_chip(address),
-            self.detail_badge(ipv6_caption, role, HealthDetail::Ipv6, badge_width),
-        ]
-        .spacing(d.space.sm)
-        .align_y(alignment::Vertical::Center);
-        let mut ipv6 = column![ipv6_row].spacing(d.space.xs);
+        let caption = text("IPv6")
+            .size(d.typography.meta)
+            .style(design::text_style(design::muted))
+            .width(label_width);
+        let status = self.detail_badge(ipv6_caption, role, HealthDetail::Ipv6, badge_width);
+        let mut ipv6 = if compact {
+            column![
+                row![caption, status]
+                    .spacing(d.space.sm)
+                    .align_y(alignment::Vertical::Center),
+                address_chip(address)
+            ]
+        } else {
+            column![row![caption, address_chip(address), status]
+                .spacing(d.space.sm)
+                .align_y(alignment::Vertical::Center)]
+        }
+        .spacing(d.space.xs);
         for info in local
             .addresses
             .iter()
             .take(if self.ips_revealed { 4 } else { 1 })
             .skip(1)
         {
-            ipv6 = ipv6.push(
-                row![
-                    Space::new().width(Length::Fixed(label_width)),
-                    address_chip(Some(info)),
-                    Space::new().width(Length::Fixed(badge_width)),
-                ]
-                .spacing(d.space.sm),
-            );
+            ipv6 = ipv6.push(container(address_chip(Some(info))).padding(iced::Padding {
+                left: if compact {
+                    0.
+                } else {
+                    label_width + d.space.sm
+                },
+                ..Default::default()
+            }));
         }
         if system_auth {
             summary = summary.push(
@@ -1335,34 +1418,55 @@ impl App {
             );
         }
 
+        let control = |label: &'static str, width: Length| {
+            if compact {
+                action_button(label, Length::Fill).padding([5, 3])
+            } else {
+                action_button(label, width)
+            }
+        };
         let mut actions = row![]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center);
         if offline {
             actions = actions.push(
-                action_button(self.t("登录", "Sign in"), Length::Fill)
+                control(self.t("登录", "Sign in"), Length::Fill)
                     .on_press_maybe(portal_controls.then_some(Message::OpenQuickLogin))
                     .style(design::solid),
             );
             if !snapshot.accounts.is_empty() {
                 actions = actions.push(
-                    action_button(self.t("使用已保存账号", "Use saved account"), Length::Fill)
-                        .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
-                        .style(design::flat_button),
+                    control(
+                        if compact {
+                            self.t("已存账号", "Use saved")
+                        } else {
+                            self.t("使用已保存账号", "Use saved account")
+                        },
+                        Length::Fill,
+                    )
+                    .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
+                    .style(design::flat_button),
                 );
             }
         } else {
             actions = actions.push(
-                action_button(self.t("注销", "Sign out"), 84.)
+                control(self.t("注销", "Sign out"), Length::Fixed(84.))
                     .on_press_maybe(portal_controls.then_some(Message::Ask(Confirmation::Logout)))
                     .style(design::danger_outline),
             );
         }
         if !offline {
-            actions = actions.push(Space::new().width(Length::Fill)).push(
-                action_button(
-                    self.t("重新认证…", "Reauthenticate…"),
-                    if self.english() { 148. } else { 108. },
+            if !compact {
+                actions = actions.push(Space::new().width(Length::Fill));
+            }
+            actions = actions.push(
+                control(
+                    if compact {
+                        self.t("重新认证…", "Re-login…")
+                    } else {
+                        self.t("重新认证…", "Reauthenticate…")
+                    },
+                    Length::Fixed(if self.english() { 148. } else { 108. }),
                 )
                 .on_press_maybe(
                     (portal_controls && !snapshot.accounts.is_empty())
@@ -1372,8 +1476,8 @@ impl App {
             );
         }
         actions = actions.push(
-            action_button(
-                self.t("立即检测", "Check now"),
+            control(
+                self.t("立即检测", if compact { "Check" } else { "Check now" }),
                 if offline {
                     Length::Fill
                 } else {
@@ -1438,6 +1542,88 @@ impl App {
             self.held_ip.as_ref().map(|(value, _)| value.as_str())
         }
     }
+    fn probe_card<'a>(
+        &self,
+        title: &str,
+        target: &str,
+        status: String,
+        ok: bool,
+        result: (&str, &str),
+        elapsed_ms: u64,
+    ) -> Element<'a, Message> {
+        let check = row![
+            iced::widget::canvas(Globe).width(16).height(16),
+            text(title.to_owned())
+                .font(design::family_medium())
+                .size(15)
+        ]
+        .spacing(8)
+        .align_y(alignment::Vertical::Center);
+        let host = text(target.to_owned())
+            .size(13)
+            .width(Length::Fill)
+            .wrapping(text::Wrapping::WordOrGlyph)
+            .style(design::text_style(design::muted));
+        let state = text(format!("● {status}"))
+            .size(13)
+            .style(design::text_style(if ok {
+                design::success
+            } else {
+                design::danger
+            }));
+        let outcome = container(text(result.0.to_owned()).size(12))
+            .padding([2, 7])
+            .style(design::badge(design::muted));
+        let note = text(result.1.to_owned()).size(13).width(Length::Fill);
+        let time = text(format!("◷  {elapsed_ms} ms")).size(13);
+        let content = if self.compact_dashboard() {
+            let mut lines = column![
+                row![container(check).width(Length::Fill), state]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center),
+                host,
+                row![container(outcome).width(Length::Fill), time]
+                    .spacing(6)
+                    .align_y(alignment::Vertical::Center)
+            ]
+            .spacing(5);
+            if !result.1.is_empty() {
+                lines = lines.push(note);
+            }
+            lines
+        } else {
+            column![
+                row![check, host, state]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center),
+                row![outcome, note, time]
+                    .spacing(8)
+                    .align_y(alignment::Vertical::Center)
+            ]
+            .spacing(10)
+        };
+        card(content).into()
+    }
+
+    fn detail_value<'a>(
+        &self,
+        label: &'a str,
+        value: Element<'a, Message>,
+    ) -> Element<'a, Message> {
+        if self.compact_dashboard() {
+            column![
+                text(label)
+                    .size(12)
+                    .style(design::text_style(design::muted)),
+                value
+            ]
+            .spacing(3)
+            .into()
+        } else {
+            pair_node(label, value).into()
+        }
+    }
+
     fn health_detail_dialog(&self, detail: HealthDetail) -> Element<'_, Message> {
         use bitnet_core::{DnsMode, DnsProbeResult, Ipv6ProbeKind};
         let title = match detail {
@@ -1446,6 +1632,8 @@ impl App {
             HealthDetail::Ipv6 => self.t("IPv6 检测详情", "IPv6 check"),
         };
         let d = design::get();
+        let detail_pair =
+            |label: &'static str, value: String| self.detail_value(label, text(value).into());
         let mut evidence = column![].spacing(d.space.sm);
         if let Some(snapshot) = &self.snapshot {
             let health = match detail {
@@ -1456,28 +1644,14 @@ impl App {
                 HealthDetail::Ipv6 => health.ipv6_checked_at,
                 _ => health.checked_at,
             };
-            let checked_at = checked_at
-                .and_then(|seconds| i64::try_from(seconds).ok())
-                .and_then(|seconds| time::OffsetDateTime::from_unix_timestamp(seconds).ok())
-                .map_or_else(
-                    || self.t("尚未检测", "Not checked yet").into(),
-                    |instant| {
-                        let Ok(offset) = time::UtcOffset::local_offset_at(instant) else {
-                            return "—".into();
-                        };
-                        let instant = instant.to_offset(offset);
-                        format!(
-                            "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
-                            instant.year(),
-                            instant.month() as u8,
-                            instant.day(),
-                            instant.hour(),
-                            instant.minute(),
-                            instant.second()
-                        )
-                    },
-                );
-            evidence = evidence.push(pair(self.t("最近检测时间", "Last checked"), checked_at));
+            let checked_at = checked_at.map_or_else(
+                || self.t("尚未检测", "Not checked yet").into(),
+                viewers::timestamp,
+            );
+            evidence = evidence.push(detail_pair(
+                self.t("最近检测时间", "Last checked"),
+                checked_at,
+            ));
             match detail {
                 HealthDetail::Internet => {
                     let targets = snapshot.settings.configured_health_targets();
@@ -1500,17 +1674,19 @@ impl App {
                         let status = probe
                             .status
                             .map_or_else(|| "—".into(), |code| format!("HTTP {code}"));
-                        evidence = evidence.push(card(column![
-                            text(name.to_owned()).size(d.typography.body),
-                            text(format!(
-                                "{} · {} · {} ms",
-                                self.probe_outcome(probe.outcome),
-                                status,
-                                probe.elapsed_ms
-                            ))
-                            .size(d.typography.meta)
-                            .style(design::text_style(design::muted)),
-                        ]));
+                        let transport = match probe.used_ipv6 {
+                            Some(true) => self.t("本机连接 IPv6", "Local socket IPv6"),
+                            Some(false) => self.t("本机连接 IPv4", "Local socket IPv4"),
+                            None => "",
+                        };
+                        evidence = evidence.push(self.probe_card(
+                            self.t("站点检测", "Site check"),
+                            name.split_once("://").map_or(name, |(_, url)| url),
+                            status,
+                            probe.outcome == ProbeOutcome::Match,
+                            (self.probe_outcome(probe.outcome), transport),
+                            probe.elapsed_ms,
+                        ));
                     }
                 }
                 HealthDetail::Dns => {
@@ -1545,19 +1721,19 @@ impl App {
                                 .unwrap_or_default()
                         });
                     evidence = evidence
-                        .push(pair(
+                        .push(detail_pair(
                             self.t("网卡", "Adapter"),
-                            adapter.map_or("—", |item| item.name.as_str()),
+                            adapter.map_or("—", |item| item.name.as_str()).to_owned(),
                         ))
-                        .push(pair(
+                        .push(detail_pair(
                             self.t("IPv4 DNS 设置", "IPv4 DNS mode"),
-                            mode(config.and_then(|c| c.ipv4_mode)),
+                            mode(config.and_then(|c| c.ipv4_mode)).to_owned(),
                         ))
-                        .push(pair(
+                        .push(detail_pair(
                             self.t("IPv6 DNS 设置", "IPv6 DNS mode"),
-                            mode(config.and_then(|c| c.ipv6_mode)),
+                            mode(config.and_then(|c| c.ipv6_mode)).to_owned(),
                         ))
-                        .push(pair_node(
+                        .push(self.detail_value(
                             self.t("当前 DNS 服务器", "Current DNS servers"),
                             chips(&servers),
                         ));
@@ -1568,9 +1744,14 @@ impl App {
                             DnsProbeResult::Empty => self.t("未返回地址", "No addresses returned"),
                             DnsProbeResult::LookupFailed => self.t("查询失败", "Lookup failed"),
                         };
-                        evidence = evidence.push(pair(
-                            self.t("查询结果", "Lookup result"),
-                            format!("{} · {outcome} · {} ms", probe.host, probe.elapsed_ms),
+                        let count = format!("{} {}", probe.addresses, self.t("个地址", "IP(s)"));
+                        evidence = evidence.push(self.probe_card(
+                            self.t("域名解析", "DNS lookup"),
+                            &probe.host,
+                            outcome.to_owned(),
+                            matches!(probe.result, DnsProbeResult::Ok),
+                            (&count, ""),
+                            probe.elapsed_ms,
                         ));
                         if !probe.resolved_addresses.is_empty() {
                             let answers: Vec<_> = probe
@@ -1578,7 +1759,7 @@ impl App {
                                 .iter()
                                 .map(ToString::to_string)
                                 .collect();
-                            evidence = evidence.push(pair_node(
+                            evidence = evidence.push(self.detail_value(
                                 self.t("返回地址", "Returned addresses"),
                                 chips(&answers),
                             ));
@@ -1590,24 +1771,32 @@ impl App {
                                 local: bool|
                      -> Element<'_, Message> {
                         let value = ip.map_or_else(|| "—".into(), |ip| ip.to_string());
-                        let preferred=local && ip.is_some_and(|addr|{
- snapshot.interfaces.iter().flat_map(|i|&i.ipv6_details).find(|i|i.address==addr).map_or(bitnet_core::Ipv6Scope::of(addr)==bitnet_core::Ipv6Scope::Global,|i|matches!(i.presentation(),bitnet_core::Ipv6AddressPresentation::Preferred|bitnet_core::Ipv6AddressPresentation::TemporaryPreferred))
-});
-                        row![
-                            sized_chip(&value, self.address_visible(), true, true, preferred),
-                            text(ip.map_or("", education_network_label))
-                                .size(d.typography.meta)
-                                .style(design::text_style(design::muted)),
-                        ]
-                        .spacing(d.space.sm)
-                        .align_y(alignment::Vertical::Center)
-                        .into()
+                        let preferred = local
+                            && ip.is_some_and(|addr| {
+                                snapshot
+                                    .connection_ipv6
+                                    .addresses
+                                    .iter()
+                                    .chain(snapshot.interfaces.iter().flat_map(|i| &i.ipv6_details))
+                                    .find(|i| i.address == addr)
+                                    .is_some_and(is_preferred)
+                            });
+                        let address =
+                            sized_chip(&value, self.address_visible(), true, true, preferred);
+                        let network = text(ip.map_or("", education_network_label))
+                            .size(d.typography.meta)
+                            .style(design::text_style(design::muted));
+                        row![address, network]
+                            .spacing(d.space.sm)
+                            .align_y(alignment::Vertical::Center)
+                            .wrap()
+                            .into()
                     };
-                    evidence = evidence.push(pair_node(
+                    evidence = evidence.push(self.detail_value(
                         self.t("本机 IPv6", "Local IPv6"),
                         chip(health.local_ipv6, true),
                     ));
-                    evidence = evidence.push(pair_node(
+                    evidence = evidence.push(self.detail_value(
                         self.t("站点所见出口 IPv6", "IPv6 seen by site"),
                         chip(health.confirmed_ipv6(), false),
                     ));
@@ -1692,42 +1881,27 @@ impl App {
                             .map_or(target.as_str(), |(_, rest)| {
                                 rest.split('/').next().unwrap_or(rest)
                             });
-                        let code = probe.status;
-                        let ink = if code.is_some_and(|v| (200..300).contains(&v)) {
-                            design::success
+                        let ok = probe.status.is_some_and(|v| (200..300).contains(&v));
+                        let host = if probe.kind == Ipv6ProbeKind::LargePacket
+                            && !host.contains("1600 B")
+                        {
+                            format!("{host} · 1600 B")
                         } else {
-                            design::danger
+                            host.to_owned()
                         };
-                        evidence = evidence.push(card(
-                            column![
-                                row![
-                                    iced::widget::canvas(Globe).width(16).height(16),
-                                    text(check).font(design::family_medium()).size(15),
-                                    text(host.to_owned())
-                                        .width(Length::Fill)
-                                        .style(design::text_style(design::muted)),
-                                    text(format!("● {status}")).style(design::text_style(ink))
-                                ]
-                                .spacing(8)
-                                .align_y(alignment::Vertical::Center),
-                                row![
-                                    container(text(outcome).size(12))
-                                        .padding([2, 7])
-                                        .style(design::badge(design::muted)),
-                                    text(transport).width(Length::Fill),
-                                    text(format!("◷  {} ms", probe.elapsed_ms))
-                                ]
-                                .spacing(8)
-                                .align_y(alignment::Vertical::Center)
-                            ]
-                            .spacing(10),
+                        evidence = evidence.push(self.probe_card(
+                            check,
+                            &host,
+                            status,
+                            ok,
+                            (outcome, transport),
+                            probe.elapsed_ms,
                         ));
                     }
                 }
             }
         }
-        let mut content =
-            column![iced::widget::scrollable(evidence).height(Length::Shrink.max(285.0))];
+        let mut content = evidence;
         if detail == HealthDetail::Ipv6 {
             if let Some(adapter) = self
                 .snapshot
@@ -2206,12 +2380,20 @@ impl App {
         let maintenance_ready = idle && !preview_only();
         let known = service.is_some_and(|service| service.detail.is_none());
 
-        let width = if self.english() { 124. } else { 104. };
+        let compact = self.compact_dashboard();
+        let width = if compact {
+            86.
+        } else if self.english() {
+            124.
+        } else {
+            104.
+        };
+        let status_width = if compact { 72. } else { 100. };
         let control = |label: &'static str,
                        message: Option<Message>,
                        style: fn(&Theme, button::Status) -> button::Style| {
             action_button(label, width)
-                .padding([d.space.xs + 2.0, d.space.sm])
+                .padding([if compact { 4. } else { d.space.xs + 2.0 }, d.space.sm])
                 .style(if message.is_some() {
                     style
                 } else {
@@ -2226,9 +2408,9 @@ impl App {
         let status = |label| {
             service_status(
                 label,
-                Length::Fixed(100.),
+                Length::Fixed(status_width),
                 13.,
-                [d.space.xs + 2.0, d.space.sm],
+                [if compact { 4. } else { d.space.xs + 2.0 }, d.space.sm],
             )
         };
 
@@ -2243,7 +2425,10 @@ impl App {
             ];
             {
                 actions = actions.push(control(
-                    self.t("卸载后台", "Remove service"),
+                    self.t(
+                        "卸载后台",
+                        if compact { "Remove" } else { "Remove service" },
+                    ),
                     maintenance(MaintenanceAction::ServiceRemove { purge: false }, true),
                     design::danger_outline,
                 ));
@@ -2251,7 +2436,14 @@ impl App {
             actions
         } else if known {
             row![control(
-                self.t("安装服务", "Install service"),
+                self.t(
+                    "安装服务",
+                    if compact {
+                        "Install"
+                    } else {
+                        "Install service"
+                    }
+                ),
                 maintenance(MaintenanceAction::ServiceInstall, known),
                 design::solid,
             )]
@@ -2264,13 +2456,13 @@ impl App {
         };
         let state = |on: bool, yes, no| -> Element<'_, Message> {
             if !known {
-                text("—").width(100).center().into()
+                text("—").width(status_width).center().into()
             } else if on {
                 status(yes)
             } else {
                 text(no)
                     .size(13)
-                    .width(100)
+                    .width(status_width)
                     .align_x(alignment::Horizontal::Center)
                     .style(design::text_style(design::muted))
                     .into()
@@ -2283,7 +2475,7 @@ impl App {
                 self.t("未运行", "Stopped")
             ),
             control(
-                self.t("启动后台", "Start service"),
+                self.t("启动后台", if compact { "Start" } else { "Start service" }),
                 maintenance(
                     MaintenanceAction::ServiceStart,
                     installed && !running && self.can_start_service()
@@ -2291,7 +2483,7 @@ impl App {
                 design::flat_button
             ),
             control(
-                self.t("停止后台", "Stop service"),
+                self.t("停止后台", if compact { "Stop" } else { "Stop service" }),
                 maintenance(MaintenanceAction::ServiceStop, running && known),
                 design::flat_button
             )
@@ -2315,13 +2507,17 @@ impl App {
                 design::flat_button
             )
         ];
-        fn field<'a>(
-            name: &'static str,
-            actions: Element<'a, Message>,
-        ) -> iced::widget::Row<'a, Message> {
-            row![text(name).size(13).width(Length::Fill), actions]
-                .align_y(alignment::Vertical::Center)
-        }
+        let field =
+            |name: &'static str, actions: Element<'static, Message>| -> Element<'static, Message> {
+                let label = text(name).size(13).width(Length::Fill);
+                if compact {
+                    column![label, actions].spacing(3).into()
+                } else {
+                    row![label, actions]
+                        .align_y(alignment::Vertical::Center)
+                        .into()
+                }
+            };
         let mut rows = if !installed && known {
             column![
                 text(self.t("尚未安装", "Not installed"))
@@ -2339,7 +2535,7 @@ impl App {
                     install.into()
                 )
             ]
-            .spacing(10)
+            .spacing(if compact { 6 } else { 10 })
         } else {
             column![
                 field(
@@ -2360,7 +2556,7 @@ impl App {
                     boot.spacing(6).align_y(alignment::Vertical::Center).into()
                 ),
             ]
-            .spacing(10)
+            .spacing(if compact { 6 } else { 10 })
         };
         if let Some(detail) = service.and_then(|s| s.detail.as_deref()) {
             rows = rows.push(text(detail).size(12));
@@ -2470,22 +2666,41 @@ impl App {
             .into(),
             Some(report) => {
                 let assessment = &report.ipv6;
-                let mut content = column![
-                    text(format!(
-                        "IPv6 · {}",
-                        assessment.outcome.label(self.english())
-                    ))
-                    .font(design::family_medium())
-                    .size(d.typography.section_title),
-                    text(&assessment.summary).size(d.typography.body),
+                let mut content = column![row![
+                    text(self.t("本次检测", "Current checks"))
+                        .font(design::family_medium())
+                        .size(d.typography.section_title)
+                        .width(Length::Fill),
+                    text(viewers::timestamp(report.checked_at))
+                        .size(d.typography.meta)
+                        .style(design::text_style(design::muted)),
                 ]
+                .align_y(alignment::Vertical::Center)]
                 .spacing(d.space.sm);
-                if let Some(adapter) = assessment.target.as_ref().and_then(|target| {
-                    assessment
-                        .adapters
-                        .iter()
-                        .find(|adapter| &adapter.target == target)
-                }) {
+                for finding in &report.findings {
+                    content = content.push(
+                        text(finding)
+                            .size(d.typography.body)
+                            .style(design::text_style(design::warning)),
+                    );
+                }
+                for (name, value) in &report.summary {
+                    content = content.push(pair(name, value));
+                }
+                if assessment.recommendation.is_some() {
+                    content = content.push(Self::rule(false));
+                }
+                if let Some(adapter) = assessment
+                    .target
+                    .as_ref()
+                    .filter(|_| !assessment.recovered)
+                    .and_then(|target| {
+                        assessment
+                            .adapters
+                            .iter()
+                            .find(|adapter| &adapter.target == target)
+                    })
+                {
                     content =
                         content.push(pair(self.t("修复网卡", "Repair adapter"), &adapter.name));
                 } else if !assessment.recovered && !assessment.adapters.is_empty() {
@@ -2526,12 +2741,7 @@ impl App {
                     .style(design::flat_button)
                     .on_press(Message::ToggleDiagnosticEvidence),
                 );
-                content = content
-                    .push(pair(
-                        self.t("检测时间", "Checked"),
-                        self.relative_time(Some(report.checked_at)),
-                    ))
-                    .push(repair_actions.wrap());
+                content = content.push(repair_actions.wrap());
                 if self.ipv6_repair.show_evidence {
                     let mut evidence = column![].spacing(d.space.xs);
                     if let Some(before) = self.ipv6_repair.before() {
@@ -2540,11 +2750,7 @@ impl App {
                     for (label, value) in &assessment.evidence {
                         evidence = evidence.push(pair(label, value));
                     }
-                    for finding in &report.findings {
-                        evidence = evidence.push(text(finding).size(d.typography.meta));
-                    }
-                    content = content
-                        .push(iced::widget::scrollable(evidence).height(Length::Shrink.max(148.0)));
+                    content = content.push(evidence);
                 }
                 content.into()
             }
@@ -2876,7 +3082,7 @@ impl App {
         }
 
         container(
-            container(iced::widget::scrollable(
+            container(scroller(
                 container(
                     contents
                         .push(text(detail).size(d.typography.body))

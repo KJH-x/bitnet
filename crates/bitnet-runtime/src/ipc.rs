@@ -13,6 +13,18 @@ pub struct Caller {
     pub administrator: bool,
     pub owner: bool,
 }
+impl Caller {
+    pub(crate) fn check_scope(&self, scope: Scope) -> Result<(), AppError> {
+        if scope == Scope::User && !self.owner && !self.administrator {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                "只有当前用户可以访问个人后台",
+            ));
+        }
+        Ok(())
+    }
+}
+
 pub struct Envelope {
     pub request: Request,
     pub caller: Caller,
@@ -80,7 +92,7 @@ async fn dispatch<S: AsyncRead + AsyncWrite + Unpin>(
     stream: &mut S,
     caller: Caller,
     queue: mpsc::Sender<Envelope>,
-    state: watch::Receiver<Snapshot>,
+    state: Published,
 ) -> Result<(), AppError> {
     let bytes = read_frame(stream).await?;
     let request: Request = serde_json::from_slice(&bytes)
@@ -297,11 +309,28 @@ mod native {
         Ok(status.dwProcessId)
     }
     pub async fn request(scope: Scope, request: &Request) -> Result<ReplyData, AppError> {
-        let file = OpenOptions::new()
-            .access_mode(0x00120183)
-            .custom_flags(0x40000000 | 0x00100000 | 0x00010000)
-            .open(endpoint(scope)?)
-            .map_err(|_| unavailable())?;
+        let path = endpoint(scope)?;
+        let open = || {
+            OpenOptions::new()
+                .access_mode(0x00120183)
+                .custom_flags(0x40000000 | 0x00100000 | 0x00010000)
+                .open(&path)
+        };
+        // Another client can briefly occupy the only listening pipe instance.
+        // Retry opening only, before server verification or any write.
+        let mut file = open();
+        for wait in [10, 30, 60] {
+            if !matches!(&file, Err(e) if e.raw_os_error() == Some(231)) {
+                break;
+            } // ERROR_PIPE_BUSY
+            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            file = open();
+        }
+        let file = file.map_err(|error| match error.raw_os_error() {
+            Some(231) => AppError::new(ErrorCode::Busy, "本地通信管道正忙"),
+            Some(5) => AppError::new(ErrorCode::PermissionDenied, "无权连接本地认证引擎"),
+            _ => unavailable(),
+        })?;
         let mut stream = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
             .map_err(|_| unavailable())?;
         let mut pid = 0;
@@ -323,7 +352,7 @@ mod native {
     pub async fn serve(
         scope: Scope,
         queue: mpsc::Sender<Envelope>,
-        state: watch::Receiver<Snapshot>,
+        state: Published,
         listening: Option<oneshot::Sender<()>>,
     ) -> Result<(), AppError> {
         let mut server = create(scope, true)?;
@@ -367,11 +396,41 @@ mod native {
     }
 }
 
+// History has its own read-only WAL connection. Waiting for a cursor or a
+// SQLite lock never holds a snapshot borrow or the authentication queue.
+#[derive(Clone)]
+struct Published {
+    snapshot: watch::Receiver<Snapshot>,
+    reader: Option<std::sync::Arc<tokio::sync::Mutex<crate::history::History>>>,
+}
+
+impl Published {
+    fn new(snapshot: watch::Receiver<Snapshot>, reader: Option<crate::history::History>) -> Self {
+        Self {
+            snapshot,
+            reader: reader.map(|db| std::sync::Arc::new(tokio::sync::Mutex::new(db))),
+        }
+    }
+
+    async fn events(&self, command: Command) -> Result<ReplyData, AppError> {
+        let reader = self
+            .reader
+            .as_ref()
+            .ok_or_else(unavailable)?
+            .clone()
+            .lock_owned()
+            .await;
+        tokio::task::spawn_blocking(move || reader.read_events(&command))
+            .await
+            .map_err(|_| AppError::new(ErrorCode::Internal, "事件查询已中断"))?
+    }
+}
+
 async fn process_request(
     request: Request,
     caller: Caller,
     queue: mpsc::Sender<Envelope>,
-    state: watch::Receiver<Snapshot>,
+    state: Published,
 ) -> (Reply, Option<oneshot::Sender<()>>) {
     let request_id = request.request_id.clone();
     if request.api_version != API_VERSION || request.request_id.len() > 128 {
@@ -384,35 +443,47 @@ async fn process_request(
             None,
         );
     }
-    if matches!(request.command, Command::Status) {
-        return (
+    let direct = |result| {
+        (
             Reply {
                 api_version: API_VERSION,
-                request_id,
-                result: Ok(ReplyData::Snapshot(Box::new(state.borrow().clone()))),
+                request_id: request_id.clone(),
+                result,
             },
             None,
-        );
+        )
+    };
+    let scope = state.snapshot.borrow().scope;
+    if let Err(error) = caller.check_scope(scope) {
+        return direct(Err(error));
     }
-    // Wait outside the engine queue. Reads still pass the normal caller checks.
+    if matches!(request.command, Command::Status) {
+        return direct(Ok(ReplyData::Snapshot(Box::new(
+            state.snapshot.borrow().clone(),
+        ))));
+    }
     if let Command::HistorySince { after_id } = &request.command {
-        let mut updates = state.clone();
-        if tokio::time::timeout(
+        let mut updates = state.snapshot.clone();
+        let outcome = tokio::time::timeout(
             Duration::from_secs(15),
             updates.wait_for(|s| s.history_cursor > *after_id),
         )
-        .await
-        .is_err()
-        {
-            return (
-                Reply {
-                    api_version: API_VERSION,
-                    request_id,
-                    result: Ok(ReplyData::History(Vec::new())),
-                },
-                None,
-            );
+        .await;
+        match outcome {
+            Err(_) => return direct(Ok(ReplyData::History(Vec::new()))),
+            Ok(Err(_)) => return direct(Err(unavailable())),
+            Ok(Ok(_)) => {}
         }
+    }
+    // If an independent reader could not be opened, keep the engine's
+    // original history path, including its database-unavailable response.
+    if state.reader.is_some()
+        && matches!(
+            request.command,
+            Command::History { .. } | Command::HistoryBefore { .. } | Command::HistorySince { .. }
+        )
+    {
+        return direct(state.events(request.command).await);
     }
     let (answer, wait) = oneshot::channel();
     let (receipt, response_written) = oneshot::channel();
@@ -540,7 +611,7 @@ mod native {
     pub async fn serve(
         scope: Scope,
         queue: mpsc::Sender<Envelope>,
-        state: watch::Receiver<Snapshot>,
+        state: Published,
         listening: Option<oneshot::Sender<()>>,
     ) -> Result<(), AppError> {
         let path = endpoint(scope)?;
@@ -617,21 +688,121 @@ pub async fn serve(
     queue: mpsc::Sender<Envelope>,
     state: watch::Receiver<Snapshot>,
 ) -> Result<(), AppError> {
-    native::serve(scope, queue, state, None).await
+    serve_engine(scope, queue, state, None, None).await
 }
 
-pub(crate) async fn serve_with_readiness(
+pub(crate) async fn serve_engine(
     scope: Scope,
     queue: mpsc::Sender<Envelope>,
-    state: watch::Receiver<Snapshot>,
-    listening: oneshot::Sender<()>,
+    snapshot: watch::Receiver<Snapshot>,
+    reader: Option<crate::history::History>,
+    listening: Option<oneshot::Sender<()>>,
 ) -> Result<(), AppError> {
-    native::serve(scope, queue, state, Some(listening)).await
+    let state = Published::new(snapshot, reader);
+    native::serve(scope, queue, state, listening).await
 }
 
 #[cfg(test)]
 mod history_watch_tests {
     use super::*;
+    fn owner() -> Caller {
+        Caller {
+            owner: true,
+            administrator: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn status_and_event_reads_bypass_saturated_engine_queue() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/runtime-tests")
+            .join(format!("event-reader-{}-{}", std::process::id(), now_ms()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("events.sqlite3");
+        let writer = crate::history::History::open(&path).unwrap();
+        let reader = crate::history::History::open_reader(&path).unwrap();
+        assert!(reader.record("unexpected", "", None, None).is_err());
+        let (tx, rx) = watch::channel(Snapshot::new(Scope::User));
+        let state = Published::new(rx, Some(reader));
+        let (queue, commands) = mpsc::channel(1);
+        let _full = queue.reserve().await.unwrap();
+        let run = |cmd| process_request(Request::new(cmd), owner(), queue.clone(), state.clone());
+        let (busy, _) = run(Command::ObserveIpv6 {
+            check_external: false,
+        })
+        .await;
+        assert_eq!(busy.result.unwrap_err().code, ErrorCode::Busy);
+
+        let first = tokio::spawn(run(Command::HistorySince { after_id: 0 }));
+        tokio::task::yield_now().await;
+        assert!(!first.is_finished());
+        writer
+            .record("login_success", "online", None, None)
+            .unwrap();
+        let id = writer.last_insert_id();
+        tx.send_modify(|s| s.history_cursor = id);
+        let (reply, _) = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            matches!(reply.result, Ok(ReplyData::History(rows)) if rows.len() == 1 && rows[0].id == id)
+        );
+        let (recent, _) = run(Command::History { limit: 4 }).await;
+        assert!(matches!(recent.result, Ok(ReplyData::History(rows)) if rows[0].id == id));
+        let (older, _) = run(Command::HistoryBefore {
+            limit: 4,
+            before_id: id,
+        })
+        .await;
+        assert!(matches!(older.result, Ok(ReplyData::History(rows)) if rows.is_empty()));
+
+        // Hold the reader while a query is pending. The heartbeat still
+        // returns the published snapshot and no command enters the engine.
+        let held = state.reader.as_ref().unwrap().lock().await;
+        let waiting = tokio::spawn(run(Command::History { limit: 4 }));
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished());
+        let (reply, _) = tokio::time::timeout(Duration::from_secs(1), run(Command::Status))
+            .await
+            .unwrap();
+        assert_eq!(reply.result.unwrap().snapshot().unwrap().history_cursor, id);
+        assert!(commands.is_empty());
+        drop(held);
+        assert!(waiting.await.unwrap().0.result.is_ok());
+        drop(state);
+        drop(writer);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn personal_status_and_history_check_the_caller_before_reading_or_waiting() {
+        let (_tx, rx) = watch::channel(Snapshot::new(Scope::User));
+        let state = Published::new(
+            rx,
+            Some(crate::history::History::open(std::path::Path::new(":memory:")).unwrap()),
+        );
+        let (queue, commands) = mpsc::channel(1);
+        for command in [
+            Command::Status,
+            Command::History { limit: 4 },
+            Command::HistorySince { after_id: 0 },
+        ] {
+            let (reply, _) = process_request(
+                Request::new(command),
+                Caller {
+                    owner: false,
+                    administrator: false,
+                },
+                queue.clone(),
+                state.clone(),
+            )
+            .await;
+            assert_eq!(reply.result.unwrap_err().code, ErrorCode::PermissionDenied);
+        }
+        assert!(commands.is_empty());
+    }
+
     #[tokio::test]
     async fn waiting_history_reader_does_not_occupy_the_engine_queue() {
         let (tx, rx) = watch::channel(Snapshot::new(Scope::User));
@@ -643,7 +814,7 @@ mod history_watch_tests {
                 administrator: false,
             },
             queue,
-            rx,
+            Published::new(rx, None),
         ));
         tokio::task::yield_now().await;
         assert!(commands.is_empty());

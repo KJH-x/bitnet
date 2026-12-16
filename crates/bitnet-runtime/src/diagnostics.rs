@@ -38,6 +38,7 @@ pub struct Report {
     pub sections: Vec<Section>,
     pub checked_at: u64,
     pub findings: Vec<String>,
+    pub summary: Vec<(String, String)>,
     pub text: String,
     pub ipv6: Ipv6Assessment,
     html: String,
@@ -57,6 +58,8 @@ struct NativeEvidence {
     reachability: Rows,
     controllers: Rows,
     unavailable: Vec<String>,
+    #[cfg(windows)]
+    partial: bool,
     ipv6: ipv6::NativeIpv6,
 }
 
@@ -105,8 +108,9 @@ pub async fn collect_with_ipv6(
             .iter()
             .any(|item| item == "simulation");
     let fresh = match fresh_health {
-        Some(health) if !simulation => health,
-        _ => probe_ipv6_locally(&snapshot.settings, simulation).await,
+        _ if simulation => snapshot.health.clone(),
+        Some(health) => health,
+        None => probe_ipv6_locally(&snapshot.settings, false).await,
     };
     let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = if simulation {
         (
@@ -120,14 +124,22 @@ pub async fn collect_with_ipv6(
     } else {
         let destinations = ipv6::route_targets(&fresh);
         let native = tokio::task::spawn_blocking(move || native_evidence(&destinations, None));
-        let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = tokio::join!(
+        let interface = snapshot.active_binding.as_ref().and_then(|bound| {
+            snapshot
+                .interfaces
+                .iter()
+                .find(|i| i.index == bound.interface_index)
+        });
+        let (native, dns, probes, reference, repeated_dns_failure, campus_icmp, web) = tokio::join!(
             native,
             check_dns(&snapshot),
             check_targets(),
             ipv6::reference_probe(&fresh, &snapshot.settings),
             ipv6::confirm_dns_failure(&fresh, &snapshot.settings),
             campus_icmp(english),
+            crate::health_probe::run_web(&snapshot.settings, interface),
         );
+        snapshot.health = web;
         (
             native.unwrap_or_else(|_| NativeEvidence {
                 unavailable: vec!["operating-system evidence".into()],
@@ -154,7 +166,7 @@ pub async fn collect_with_ipv6(
         } else {
             None
         };
-    let ipv6 = ipv6::assess(
+    let mut ipv6 = ipv6::assess(
         &native.ipv6,
         fresh,
         selected.as_ref(),
@@ -163,6 +175,7 @@ pub async fn collect_with_ipv6(
         repeated_dns_failure,
         english,
     );
+    ipv6.add_probe_results(&snapshot.settings, english);
     let mut ipv6_rows = ipv6::evidence_rows(&native.ipv6, &ipv6.health, &reference);
     if let Some(resampled) = &resampled {
         ipv6_rows.extend(ipv6::resample_rows(&resampled.ipv6));
@@ -261,6 +274,7 @@ pub(super) fn launch_browser(uri: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(unix)]
 fn capture(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     capture_result(program, args, timeout)
         .and_then(|(ok, output)| (ok == Some(true)).then_some(output))
@@ -435,12 +449,12 @@ fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> Nativ
     let command = format!(
         "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))"
     );
-    std::env::var_os("SystemRoot")
+    let result = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
         .filter(|path| path.is_absolute())
         .and_then(|path| {
-            capture(
+            capture_result(
                 &path,
                 &[
                     "-NoLogo",
@@ -451,14 +465,46 @@ fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> Nativ
                 ],
                 Duration::from_secs(18),
             )
-        })
-        .and_then(|output| serde_json::from_str(output.trim()).ok())
-        .unwrap_or_else(|| NativeEvidence {
-            unavailable: vec![
-                "Windows adapters, routes, proxy settings, processes and sockets".into(),
-            ],
-            ..NativeEvidence::default()
-        })
+        });
+    windows_output(result)
+}
+
+#[cfg(windows)]
+fn windows_output(result: Option<(Option<bool>, String)>) -> NativeEvidence {
+    let Some((exit, output)) = result else {
+        return NativeEvidence {
+            unavailable: vec!["Windows PowerShell: launch, capture or output size error".into()],
+            ..Default::default()
+        };
+    };
+    let mut reason = match exit {
+        None => "Windows PowerShell: 18 s timeout",
+        Some(false) => "Windows PowerShell: execution failed",
+        Some(true) => "Windows PowerShell: invalid or incomplete JSON",
+    }
+    .to_owned();
+    for line in output.lines().rev().filter(|line| !line.trim().is_empty()) {
+        match serde_json::from_str::<NativeEvidence>(line.trim().trim_start_matches('\u{feff}')) {
+            Ok(mut data) => {
+                if data.partial {
+                    data.unavailable
+                        .push(format!("TCP / UDP / ICMP · {reason}"));
+                }
+                return data;
+            }
+            Err(err) if exit == Some(true) => {
+                reason = format!(
+                    "Windows PowerShell: invalid JSON at column {}",
+                    err.column()
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    NativeEvidence {
+        unavailable: vec![reason],
+        ..Default::default()
+    }
 }
 
 #[cfg(unix)]
@@ -1000,12 +1046,107 @@ fn render(
             .into(),
         );
     }
-    if !simulation {
-        findings.push(format!(
-            "IPv6 · {} · {}",
-            ipv6.outcome.label(english),
-            ipv6.summary
-        ));
+    let health = &snapshot.health;
+    let interface = snapshot.active_binding.as_ref().and_then(|bound| {
+        snapshot
+            .interfaces
+            .iter()
+            .find(|i| i.index == bound.interface_index)
+    });
+    let auth = match snapshot.session.auth {
+        AuthState::Authenticated => translate("已登录", "Signed in"),
+        AuthState::Unauthenticated => translate("未登录", "Signed out"),
+        _ => translate("未确认", "Unconfirmed"),
+    };
+    let mut summary = vec![(
+        translate("校园网认证", "Campus sign-in").to_owned(),
+        interface.map_or_else(
+            || auth.into(),
+            |i| format!("{auth} · {} (#{})", i.name, i.index),
+        ),
+    )];
+    let web = crate::health_probe::web_results(&snapshot.settings, health, english);
+    let passed = health
+        .health_probes
+        .iter()
+        .filter(|p| p.outcome == bitnet_core::ProbeOutcome::Match)
+        .count();
+    let total = health.health_probes.len();
+    let site_label = translate("互联网", "Internet");
+    summary.push((
+        if total == 0 {
+            site_label.into()
+        } else {
+            format!("{site_label} · {passed}/{total}")
+        },
+        if total == 0 {
+            translate("未执行站点检测", "No site checks ran").into()
+        } else {
+            web.join("\n")
+        },
+    ));
+    summary.push((
+        translate("系统 DNS", "System DNS").into(),
+        match &health.dns_probe {
+            Some(dns) => format!(
+                "{} · {} · {} {}",
+                dns.host,
+                crate::health_probe::dns_result(dns, english),
+                dns.addresses,
+                translate(
+                    "个地址",
+                    if dns.addresses == 1 {
+                        "address"
+                    } else {
+                        "addresses"
+                    }
+                )
+            ),
+            None => translate("未执行", "Not run").into(),
+        },
+    ));
+    summary.push((
+        format!("IPv6 · {}", ipv6.outcome.label(english)),
+        ipv6.summary.clone(),
+    ));
+    if health.internet == Health::Degraded {
+        use bitnet_core::ProbeOutcome;
+        let web = &health.health_probes;
+        let advice = if web
+            .iter()
+            .any(|p| p.status.is_some_and(|code| (300..400).contains(&code)))
+        {
+            translate(
+                "检测请求被重定向。请检查浏览器是否跳转到登录页，以及代理是否改写了请求。",
+                "A site redirected the request. Check for a sign-in page or a proxy redirect.",
+            )
+        } else if web.iter().any(|p| {
+            matches!(
+                p.outcome,
+                ProbeOutcome::UnexpectedBody | ProbeOutcome::BodyLimit
+            )
+        }) {
+            translate(
+                "已收到网页，内容与检测规则不符。请核对检测地址和正文匹配条件。",
+                "The page content did not match. Review the URL and body matching rule.",
+            )
+        } else if health.dns == Health::Degraded {
+            translate(
+                "系统域名解析异常。请对照报告中各 DNS 服务器的查询结果。",
+                "System DNS failed. Compare the individual resolver results in the report.",
+            )
+        } else if !web.is_empty() && web.iter().all(|p| p.outcome == ProbeOutcome::Timeout) {
+            translate(
+                "所有站点均超时。请核对出口网卡、代理分流和站点响应时间。",
+                "All sites timed out. Check the outbound adapter, proxy rules and site latency.",
+            )
+        } else {
+            translate(
+                "外网检测未通过。请核对站点响应与检测规则。",
+                "Site checks failed. Compare the responses with the configured rules.",
+            )
+        };
+        findings.push(advice.into());
     }
     if snapshot.active_binding.is_none() {
         findings.push(
@@ -1072,29 +1213,27 @@ fn render(
             ]
         }));
     let ipv6_status = snapshot.health.observed_ipv6_status();
-    for detail in [
-        snapshot.health.internet_detail.as_ref(),
-        snapshot.health.dns_detail.as_ref(),
-        snapshot.health.ipv6_detail.as_ref().filter(|_| {
-            ipv6_status == snapshot.health.ipv6_status
-                && ipv6_status != bitnet_core::Ipv6Status::Normal
-        }),
-    ] {
-        if let Some(detail) = detail.filter(|text| !text.is_empty()) {
-            findings.push(detail.clone());
-        }
+    if let Some(detail) = &snapshot.health.dns_detail {
+        findings.push(detail.clone());
     }
     if !native.unavailable.is_empty() {
-        findings.push(
-            translate(
-                "有些系统证据无法读取。",
-                "Some operating-system evidence was unavailable.",
-            )
-            .into(),
-        );
-    }
-    if findings.is_empty() {
-        findings.push(translate("未发现需要处理的问题。", "No issues were found.").into());
+        for source in &native.unavailable {
+            let label = match (english, source.as_str()) {
+                (false, "TCP / UDP / ICMP · Windows PowerShell: 18 s timeout") => {
+                    "连接列表和 ICMP 采集超过 18 秒。网卡和路由已保留。"
+                }
+                (false, "Windows PowerShell: 18 s timeout") => {
+                    "Windows 网络信息采集超过 18 秒。网卡信息取自后台快照。"
+                }
+                (false, "TCP sockets") => "系统未返回完整的 TCP 连接列表。",
+                (false, "adapters") => "系统未返回网卡列表。",
+                _ => source,
+            };
+            findings.push(format!(
+                "{} · {label}",
+                translate("采集未完成", "Incomplete collection")
+            ));
+        }
     }
 
     let mut checks = vec![
@@ -1197,6 +1336,19 @@ fn render(
     let relationship_count = native.relations.len();
     let socket_count = native.sockets.len();
     let sections = [
+        Section {
+            id: "summary",
+            title: translate("本次检测", "Current checks"),
+            columns: if english {
+                &["Check", "Observation"]
+            } else {
+                &["检测项", "实测结果"]
+            },
+            rows: summary
+                .iter()
+                .map(|(name, value)| vec![name.clone(), value.replace('\n', " · ")])
+                .collect(),
+        },
         Section {
             id: "campus",
             title: translate("校园认证路径", "Campus authentication path"),
@@ -1453,7 +1605,7 @@ fn render(
         let _ = write!(
             html,
             "<section><details {}><summary>{} <small>({})</small></summary><div class=\"evidence\" id=\"{}\">",
-            if section.id == "egress" || section.id == "health" {
+            if matches!(section.id, "summary" | "egress" | "health") {
                 "open"
             } else {
                 ""
@@ -1488,6 +1640,7 @@ fn render(
     Report {
         checked_at,
         ipv6,
+        summary,
         findings,
         text: plain,
         sections: sections.into(),
@@ -1555,6 +1708,88 @@ mod tests {
         assert!(report.html.contains("<details open>"));
         assert!(report.text.contains("Simulation mode"));
         assert!(report.text.contains("Default routes and effective metrics"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_and_malformed_output_preserve_the_last_complete_network_sample() {
+        let early =
+            r#"{"partial":true,"adapters":[["Ethernet"]],"ipv6":{"routes":[{"index":18}]}}"#;
+        for status in [None, Some(false), Some(true)] {
+            let json = format!("{early}\r\n{{\"adapters\":");
+            let collected = windows_output(Some((status, json)));
+            assert_eq!(collected.adapters[0][0], "Ethernet");
+            assert_eq!(collected.ipv6.routes.len(), 1);
+            assert!(collected.unavailable[0].contains("TCP / UDP / ICMP"));
+            if status.is_none() {
+                assert!(collected.unavailable[0].contains("18 s timeout"));
+            }
+        }
+        let json = format!("{early}\n{{\"sockets\":[[\"TCP\"]]}}\r\n");
+        let complete = windows_output(Some((Some(true), json)));
+        assert_eq!(complete.sockets[0][0], "TCP");
+        assert!(complete.unavailable.is_empty());
+        assert!(windows_output(Some((None, String::new()))).unavailable[0].contains("timeout"));
+    }
+
+    #[tokio::test]
+    async fn summary_identifies_each_failed_check_without_conflating_ipv6() {
+        use bitnet_core::{HealthProbeExpectation, HealthProbeObservation, ProbeOutcome};
+        let mut snapshot = Snapshot::new(Scope::User);
+        snapshot.session.auth = AuthState::Authenticated;
+        snapshot.health.internet = Health::Degraded;
+        let timeout = HealthProbeObservation {
+            target: 1,
+            expect: HealthProbeExpectation::BodyEquals,
+            outcome: ProbeOutcome::Timeout,
+            status: None,
+            elapsed_ms: 5000,
+            body_match: None,
+            used_ipv6: None,
+            on_selected_interface: None,
+        };
+        let redirect = HealthProbeObservation {
+            target: 2,
+            expect: HealthProbeExpectation::Status(204),
+            outcome: ProbeOutcome::UnexpectedStatus,
+            status: Some(302),
+            elapsed_ms: 23,
+            ..timeout.clone()
+        };
+        snapshot.health.health_probes = vec![timeout, redirect];
+        snapshot.health.ipv6_checked_at = Some(10);
+        snapshot.health.ipv6_probes = vec![serde_json::from_value(serde_json::json!({
+            "target":1,"reported_address":"2001:4860::82","attempted":1,"succeeded":1,
+            "timed_out":false,"status":200,"elapsed_ms":50
+        }))
+        .unwrap()];
+        let report = collect_with_ipv6(Some(snapshot), false, true, None, None).await;
+        assert!(report.ipv6.recovered);
+        assert!(report.findings.iter().any(|v| v.contains("重定向")));
+        assert!(report
+            .ipv6
+            .evidence
+            .iter()
+            .all(|(_, value)| !value.contains("0/0")));
+        assert!(report
+            .ipv6
+            .evidence
+            .iter()
+            .any(|(_, value)| value.contains("未执行")));
+        for fact in [
+            "已登录",
+            "Microsoft 超时 (5000 ms)",
+            "Google 返回 HTTP 302",
+            "预期 204",
+            "公网 IPv6",
+        ] {
+            assert!(report.text.contains(fact), "{fact}");
+            assert!(report.html.contains(fact), "{fact}");
+            assert!(
+                report.summary.iter().any(|(_, v)| v.contains(fact)),
+                "{fact}"
+            );
+        }
     }
 
     #[test]

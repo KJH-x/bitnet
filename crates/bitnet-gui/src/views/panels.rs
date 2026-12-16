@@ -5,6 +5,14 @@ use iced::widget::column;
 type Panel<'a> = Element<'a, Message>;
 type Ink = fn(&Theme) -> Color;
 
+pub(super) fn event_ink(event: &bitnet_core::HistoryEvent) -> Ink {
+    match event.kind.as_str() {
+        "health_degraded" => design::warning,
+        "login_failure" | "session_lost" | "error" => design::danger,
+        _ => design::text,
+    }
+}
+
 fn gap() -> Space {
     Space::new().width(Length::Fill)
 }
@@ -53,7 +61,7 @@ fn section<'a>(title: &'static str, body: Panel<'a>, footer: Panel<'a>) -> Panel
             container(label(title, 14., design::text).font(design::family_medium()))
                 .width(Length::Fill)
                 .padding([6, 10])
-                .style(design::chrome),
+                .style(design::panel_header),
             App::rule(false),
             container(body).padding([7, 10]).width(Length::Fill),
             grow(),
@@ -66,7 +74,7 @@ fn section<'a>(title: &'static str, body: Panel<'a>, footer: Panel<'a>) -> Panel
                     left: 8.,
                     ..Default::default()
                 })
-                .style(design::chrome)
+                .style(design::panel_footer)
         ]
         .height(Length::Fill),
     )
@@ -88,34 +96,52 @@ impl App {
                 msg,
             )
         };
-        let mut bar = row![
-            label(
-                if preview_only() {
-                    self.t("模拟", "Demo")
-                } else {
-                    "BitNet"
-                },
-                15.,
-                design::text
-            ),
-            gap()
-        ]
+        let notice = self
+            .notice_in_toolbar()
+            .then(|| self.notice_banner())
+            .flatten();
+        let replace_toggle = compact && notice.is_some();
+        let mut bar = if let Some(notice) = notice {
+            row![super::scroller(notice)
+                .height(Length::Shrink.max(34.0))
+                .width(Length::Fill)]
+        } else {
+            row![
+                label(
+                    if preview_only() {
+                        self.t("模拟", "Demo")
+                    } else {
+                        "BitNet"
+                    },
+                    15.,
+                    design::text
+                ),
+                gap()
+            ]
+        }
         .align_y(alignment::Vertical::Center)
         .spacing(5);
         if !first && snap.is_some() {
             if !compact {
                 bar = bar.push(ips_eye_button(self.ips_revealed));
             }
-            bar = bar.push(if compact {
-                toolbar(self.t("看板", "Expand"), 40., 58., Message::TogglePanel)
-            } else {
-                toolbar(
-                    self.t("收起看板", "Compact"),
-                    64.,
-                    68.,
+            if !replace_toggle {
+                let (glyph, title) = if compact {
+                    (Glyph::Expand, self.t("展开看板", "Expand"))
+                } else {
+                    (Glyph::Collapse, self.t("收起看板", "Compact"))
+                };
+                bar = bar.push(toolbar_control(
+                    row![
+                        glyph.icon(),
+                        text(title).size(12).wrapping(text::Wrapping::None)
+                    ]
+                    .spacing(4)
+                    .align_y(alignment::Vertical::Center),
+                    88.,
                     Message::TogglePanel,
-                )
-            });
+                ));
+            }
             bar = bar.push(toolbar(
                 if self.dashboard.back & 1 == 0 {
                     self.t("设置", "Settings")
@@ -177,12 +203,12 @@ impl App {
             Some(s) if first => self.onboarding(s),
             Some(s) if compact => self.tile(1, self.identity(s)),
             Some(s) => {
-                let side = |a, b| column![a, b].spacing(6).width(264).height(Length::Fill);
+                let side = |a, b| column![a, b].spacing(5).width(264).height(Length::Fill);
                 let core = column![
                     self.tile(1, self.identity(s)),
                     self.tile(2, self.event_panel())
                 ]
-                .spacing(6)
+                .spacing(5)
                 .width(Length::Fill)
                 .height(Length::Fill);
                 row![
@@ -223,20 +249,21 @@ impl App {
         } else {
             self.reverse(bit, self.snapshot.as_ref().expect("dashboard snapshot"))
         };
-        let flip = button(
-            iced::widget::canvas(Fold)
-                .width(FOOTER_HEIGHT / 2.)
-                .height(FOOTER_HEIGHT / 2.),
-        )
-        .on_press(Message::Turn(bit))
-        .padding(0)
-        .style(design::bare_button);
+        let flip = button(Glyph::Flip.icon())
+            .on_press(Message::Turn(bit))
+            .padding(0)
+            .style(design::bare_button);
         let tile = stack![
             container(body)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true),
             container(flip)
+                .padding(iced::Padding {
+                    right: 7.,
+                    bottom: 9.,
+                    ..Default::default()
+                })
                 .align_right(Length::Fill)
                 .align_bottom(Length::Fill)
         ]
@@ -252,7 +279,7 @@ impl App {
         ))
         .width(Length::Fill)
         .padding(10)
-        .style(design::chrome)];
+        .style(design::panel_header)];
         for (n, desc, action) in [
             (
                 "01",
@@ -351,7 +378,7 @@ impl App {
         } else if disconnected {
             (self.t("未连接网络", "Offline"), design::danger)
         } else if degraded {
-            (self.t("连接受限", "Limited"), design::physical)
+            (self.t("连接受限", "Limited"), design::warning)
         } else if online {
             (self.t("已连接", "Connected"), design::success)
         } else {
@@ -372,7 +399,22 @@ impl App {
         } else if disconnected {
             self.t("请连接 Wi-Fi 或插入网线", "Connect Wi-Fi or Ethernet")
         } else if degraded && bad(&s.health.internet) {
-            self.t("校园网已登录 · 互联网异常", "Signed in · Internet issue")
+            if !s.health.health_probes.is_empty()
+                && s.health
+                    .health_probes
+                    .iter()
+                    .all(|p| p.outcome == ProbeOutcome::Timeout)
+            {
+                self.t(
+                    "校园网已登录 · 外网检测超时",
+                    "Signed in · Checks timed out",
+                )
+            } else {
+                self.t(
+                    "校园网已登录 · 外网检测未通过",
+                    "Signed in · Site checks failed",
+                )
+            }
         } else if degraded && bad(&s.health.dns) {
             self.t("校园网已登录 · DNS 异常", "Signed in · DNS issue")
         } else if degraded {
@@ -392,9 +434,9 @@ impl App {
         let head = container(
             column![
                 row![
-                    label(title, 17., ink).width(Length::FillPortion(3)),
+                    label(title, 17., ink),
                     label(iface, 12., design::text)
-                        .width(Length::FillPortion(2))
+                        .width(Length::Fill)
                         .align_x(alignment::Horizontal::Right)
                 ]
                 .spacing(5)
@@ -405,7 +447,11 @@ impl App {
         )
         .padding([8, 10])
         .width(Length::Fill)
-        .style(design::tint(ink, 0.12));
+        .style(move |theme| {
+            let mut style = design::tint(ink, 0.12)(theme);
+            style.border.radius = iced::border::top(design::get().card.radius - 1.);
+            style
+        });
         let selected = s
             .accounts
             .iter()
@@ -486,24 +532,10 @@ impl App {
                 s.session.balance.map(|v| format!("¥{v:.2}")),
             ));
         }
-        let inline = self.notice.as_ref().filter(|(error, _)| !error);
-        let metrics: Panel = if let Some((_, message)) = inline {
-            button(
-                label(message, 12., design::success)
-                    .width(Length::Fill)
-                    .align_x(alignment::Horizontal::Center),
-            )
-            .on_press(Message::DismissNotice)
+        let metrics = container(metrics)
+            .width(Length::Fill)
             .padding([5, 10])
-            .style(button::text)
-            .into()
-        } else {
-            container(metrics)
-                .width(Length::Fill)
-                .padding([5, 10])
-                .style(design::chrome)
-                .into()
-        };
+            .style(design::chrome);
         body = body.push(metrics);
         let primary = if failed {
             link(self.t("管理账号", "Accounts"), Page::Accounts)
@@ -569,7 +601,7 @@ impl App {
                     .width(Length::Fill)
                     .center_y(FOOTER_HEIGHT)
                     .padding([0, 8])
-                    .style(design::chrome),
+                    .style(design::panel_footer),
             ),
         )
         .height(Length::Fill)
@@ -867,7 +899,7 @@ impl App {
         let mut body = column![].spacing(12);
         if self.dashboard.events.is_empty() {
             body = body.push(label(
-                if self.dashboard.history_error {
+                if self.dashboard.events_read.failed {
                     self.t("读取事件失败", "Events unavailable")
                 } else {
                     self.t("暂无事件", "No recent events")
@@ -878,36 +910,15 @@ impl App {
         }
         for event in &self.dashboard.events {
             let title = self.event_title(event);
-            let ink = if matches!(
-                event.kind.as_str(),
-                "login_failure" | "session_lost" | "error" | "health_degraded"
-            ) {
-                design::danger as Ink
-            } else {
-                design::text
+            let ink = event_ink(event);
+            let dot = match event.kind.as_str() {
+                "login_success" | "reconnect" => design::success as Ink,
+                "login_failure" | "session_lost" | "error" | "health_degraded" => ink,
+                _ => design::muted,
             };
             body = body.push(
                 row![
-                    label(
-                        "●",
-                        10.,
-                        if matches!(event.kind.as_str(), "login_success" | "reconnect") {
-                            design::success
-                        } else if matches!(
-                            event.kind.as_str(),
-                            "login_failure" | "session_lost" | "error" | "health_degraded"
-                        ) {
-                            design::danger
-                        } else {
-                            |theme| {
-                                if theme.palette().is_dark {
-                                    design::muted(theme)
-                                } else {
-                                    Color::from_rgb8(152, 162, 179)
-                                }
-                            }
-                        }
-                    ),
+                    label("●", 10., dot),
                     label(title, 12., ink).width(Length::Fill),
                     label(self.relative_time(Some(event.at)), 12., design::muted)
                 ]
@@ -915,7 +926,11 @@ impl App {
             );
         }
         section(
-            self.t("最近事件", "Recent events"),
+            if self.dashboard.events_read.failed && !self.dashboard.events.is_empty() {
+                self.t("最近事件 · 更新延迟", "Recent events · Delayed")
+            } else {
+                self.t("最近事件", "Recent events")
+            },
             body.into(),
             quick(
                 self.t("全部日志", "Open logs"),
@@ -961,7 +976,7 @@ impl App {
             }
         } else {
             body = body.push(label(
-                if self.dashboard.updated.is_some() {
+                if self.dashboard.stats_read.failed {
                     self.t("读取统计失败", "Statistics unavailable")
                 } else {
                     self.t("正在读取统计", "Loading statistics")
@@ -975,7 +990,11 @@ impl App {
             Some(Message::Navigate(Page::Statistics)),
         );
         section(
-            self.t("运行统计", "Statistics"),
+            if self.dashboard.stats_read.failed && self.statistics.is_some() {
+                self.t("运行统计 · 更新延迟", "Statistics · Delayed")
+            } else {
+                self.t("运行统计", "Statistics")
+            },
             body.into(),
             actions.into(),
         )
@@ -983,9 +1002,18 @@ impl App {
 }
 
 const FOOTER_HEIGHT: f32 = 36.;
-struct Fold;
+enum Glyph {
+    Expand,
+    Collapse,
+    Flip,
+}
+impl Glyph {
+    fn icon(self) -> Panel<'static> {
+        iced::widget::canvas(self).width(16).height(16).into()
+    }
+}
 
-impl iced::widget::canvas::Program<Message> for Fold {
+impl iced::widget::canvas::Program<Message> for Glyph {
     type State = ();
     fn draw(
         &self,
@@ -1007,22 +1035,49 @@ impl iced::widget::canvas::Program<Message> for Fold {
             design::muted(theme).scale_alpha(0.68)
         };
         let arrow = Path::new(|p| {
-            let point = |x: f32, y: f32| Point::new(n * x, n * y);
-            for i in 0..=32 {
-                let a = (0.25 + i as f32 * 0.15) * std::f32::consts::PI / 3.;
-                let v = point(0.5 + 0.3 * a.cos(), 0.5 + 0.3 * a.sin());
-                if i == 0 {
-                    p.move_to(v)
-                } else {
-                    p.line_to(v)
+            let pt = |x: f32, y: f32| Point::new(n * x / 24., n * y / 24.);
+            match self {
+                Self::Expand | Self::Collapse => {
+                    let corners: &[(f32, f32, f32, f32)] = match self {
+                        Self::Expand => &[
+                            (21., 3., -1., 1.),
+                            (3., 21., 1., -1.),
+                            (3., 3., 1., 1.),
+                            (21., 21., -1., -1.),
+                        ],
+                        _ => &[(10., 14., -1., 1.), (14., 10., 1., -1.)],
+                    };
+                    for &(x, y, dx, dy) in corners {
+                        p.move_to(pt(x + 6. * dx, y));
+                        p.line_to(pt(x, y));
+                        p.line_to(pt(x, y + 6. * dy));
+                        p.move_to(pt(x, y));
+                        p.line_to(pt(x + 7. * dx, y + 7. * dy));
+                    }
+                }
+                Self::Flip => {
+                    // Vertically reflected 24-unit path, with two quarter arcs of radius 5.5.
+                    let k = 5.5 * 0.552_284_8;
+                    p.move_to(pt(9., 10.));
+                    p.line_to(pt(4., 15.));
+                    p.line_to(pt(9., 20.));
+                    p.move_to(pt(4., 15.));
+                    p.line_to(pt(14.5, 15.));
+                    p.bezier_curve_to(pt(14.5 + k, 15.), pt(20., 9.5 + k), pt(20., 9.5));
+                    p.bezier_curve_to(pt(20., 9.5 - k), pt(14.5 + k, 4.), pt(14.5, 4.));
+                    p.line_to(pt(11., 4.));
                 }
             }
-            p.line_to(point(0.71, 0.25));
-            p.line_to(point(0.69, 0.08));
-            p.move_to(point(0.71, 0.25));
-            p.line_to(point(0.54, 0.28));
         });
-        frame.stroke(&arrow, Stroke::default().with_color(ink).with_width(1.4));
+        use iced::widget::canvas::{LineCap, LineJoin};
+        frame.stroke(
+            &arrow,
+            Stroke::default()
+                .with_color(ink)
+                .with_width(2. * n / 24.)
+                .with_line_cap(LineCap::Round)
+                .with_line_join(LineJoin::Round),
+        );
         vec![frame.into_geometry()]
     }
 }
@@ -1047,7 +1102,18 @@ impl App {
             "environment_observed" => self.t("网络状态已更新", "Network updated"),
             "online_segment" => self.t("在线时段已记录", "Session recorded"),
             "session_lost" => self.t("连接中断", "Session lost"),
-            "health_degraded" => self.t("网络异常", "Network issue"),
+            "health_degraded" => match event
+                .details
+                .as_ref()
+                .and_then(|d| d.pointer("/health/common_outcome"))
+                .and_then(serde_json::Value::as_str)
+            {
+                Some("timeout") => self.t("外网检测超时", "Site checks timed out"),
+                Some("unexpected_status") => self.t("HTTP 状态码不符", "Unexpected HTTP status"),
+                Some("unexpected_body") => self.t("站点内容不符", "Unexpected site content"),
+                Some("request_failed") => self.t("站点请求失败", "Site requests failed"),
+                _ => self.t("外网检测未通过", "Site checks failed"),
+            },
             "error" => self.t("后台异常", "Engine error"),
             _ => self.t("后台活动", "Engine activity"),
         }

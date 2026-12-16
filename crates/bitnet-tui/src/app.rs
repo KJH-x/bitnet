@@ -692,7 +692,7 @@ fn engine_state(state: &EngineState) -> &'static str {
         EngineState::NeedsCredentials => "缺少账号",
         EngineState::CredentialsUnavailable => "无法读取凭据",
         EngineState::AuthError => "认证失败",
-        EngineState::NetworkDegraded => "网络异常",
+        EngineState::NetworkDegraded => "连接受限",
         EngineState::Stopping => "正在停止",
     }
 }

@@ -94,7 +94,12 @@ struct Work {
 }
 
 impl Work {
-    fn start(requested_scope: Scope, app: &mut App, request: Request) -> Self {
+    fn start(
+        requested_scope: Scope,
+        app: &mut App,
+        request: Request,
+        observer: bitnet_runtime::client::Ipv6Observer,
+    ) -> Self {
         let job = app.management.take_job();
         let scope = app
             .snapshot
@@ -108,32 +113,25 @@ impl Work {
                 return job.run(english).await;
             }
             let scope = if requested_scope == Scope::User && request.is_status() {
-                tokio::task::spawn_blocking(|| Client::frontend_scope(&Client::service_status()))
-                    .await
-                    .map_err(|_| {
-                        bitnet_core::AppError::new(
-                            bitnet_core::ErrorCode::Internal,
-                            "后台状态查询已中断",
-                        )
-                    })?
+                let service = Client::observe_service(current).await;
+                Client::observed_scope(current, &service)
             } else {
                 scope
             };
             let client = Client::frontend(scope);
             if request.is_status() {
-                let snapshot = client.connect_frontend(current != Some(scope)).await?;
+                let snapshot = if current == Some(scope) {
+                    client.poll_status().await?
+                } else {
+                    client.connect_frontend(true).await?
+                };
                 if observe
                     && snapshot
                         .capabilities
                         .iter()
                         .any(|item| item == "observe_ipv6")
                 {
-                    return client
-                        .command(bitnet_core::Command::ObserveIpv6 {
-                            check_external: request == Request::EnterStatus,
-                        })
-                        .await
-                        .map(management::Output::Reply);
+                    tokio::spawn(observer.observe(client, request == Request::EnterStatus));
                 }
                 return Ok(management::Output::Reply(bitnet_core::ReplyData::Snapshot(
                     Box::new(snapshot),
@@ -151,7 +149,13 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, scope: Scope) ->
     let mut events = EventStream::new();
     let mut refresh = tokio::time::interval(Duration::from_secs(2));
     refresh.set_missed_tick_behavior(MissedTickBehavior::Skip);
-    let mut work = Some(Work::start(scope, &mut app, Request::EnterStatus));
+    let observer = bitnet_runtime::client::Ipv6Observer::default();
+    let mut work = Some(Work::start(
+        scope,
+        &mut app,
+        Request::EnterStatus,
+        observer.clone(),
+    ));
     let exit = exit_signal();
     tokio::pin!(exit);
     let mut redraw = true;
@@ -192,7 +196,7 @@ async fn run(terminal: &mut Terminal<CrosstermBackend<Stdout>>, scope: Scope) ->
             }
         }
         if let Some(request) = next {
-            work = Some(Work::start(scope, &mut app, request));
+            work = Some(Work::start(scope, &mut app, request, observer.clone()));
             redraw |= !request.is_status();
         }
     }

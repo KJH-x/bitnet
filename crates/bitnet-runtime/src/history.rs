@@ -1,4 +1,4 @@
-use bitnet_core::{now_secs, AppError, ErrorCode, HistoryEvent, Statistics};
+use bitnet_core::{now_secs, AppError, Command, ErrorCode, HistoryEvent, ReplyData, Statistics};
 use rusqlite::{params, Connection};
 use std::path::Path;
 
@@ -28,6 +28,24 @@ impl History {
         }
         Ok(Self { db })
     }
+    pub(crate) fn open_reader(path: &Path) -> Result<Self, AppError> {
+        let db = Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .map_err(db_error)?;
+        db.busy_timeout(std::time::Duration::from_secs(2))
+            .map_err(db_error)?;
+        Ok(Self { db })
+    }
+
+    pub(crate) fn read_events(&self, command: &Command) -> Result<ReplyData, AppError> {
+        let rows = match *command {
+            Command::History { limit } => self.recent(limit)?,
+            Command::HistorySince { after_id } => self.since(after_id)?,
+            Command::HistoryBefore { limit, before_id } => self.recent_before(limit, before_id)?,
+            _ => return Err(AppError::new(ErrorCode::InvalidInput, "无效的事件查询")),
+        };
+        Ok(ReplyData::History(rows))
+    }
+
     pub fn record(
         &self,
         kind: &str,

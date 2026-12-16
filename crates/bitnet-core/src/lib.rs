@@ -342,8 +342,8 @@ impl Default for GatewayConfig {
     }
 }
 
-const DEFAULT_HEALTH_TEXT_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
-const DEFAULT_HEALTH_STATUS_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
+pub const DEFAULT_HEALTH_TEXT_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
+pub const DEFAULT_HEALTH_STATUS_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
 pub const MAX_HEALTH_TARGETS: usize = 8;
 pub const MAX_IPV6_TARGETS: usize = 8;
 // RFC 8484 GET for the fixed example.com AAAA question.

@@ -1,8 +1,8 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.3.2。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.3.3。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.3.2-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.3.3-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
@@ -110,6 +110,23 @@ minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
 ```
 
 ## 现有证据与待验收
+
+### 0.3.3 Windows x64 开发包
+
+`dist/BitNet-0.3.3-windows-x64/` 使用 Rust 1.98.1、Vello CPU 和静态 CRT。152 个构建输入的 SHA-256 指纹为 `c4e5c81decc27a8a59411bed24d78685fa70112cd8e59b52f8b76fbbb4658c67`，与 `build-source.json` 一致。
+
+| 文件 | 字节数 | SHA-256 前缀 |
+| --- | ---: | --- |
+| `BitNet-0.3.3-windows-x64-Service.msi` | 2,363,392 | `87ca9053d32dd3c0` |
+| `BitNet-0.3.3-windows-x64-Client.msi` | 13,639,680 | `425b35657bcf60b9` |
+| `BitNet-0.3.3-windows-x64-ClientMachine.msi` | 13,635,584 | `43d302684c84c948` |
+| `BitNetSetup-0.3.3-windows-x64.exe` | 28,580,646 | `8d018a95f65c77e3` |
+| `BitNet-0.3.3-windows-x64.zip` | 16,434,967 | `1e387ff0a42f6d8c` |
+| `BitNetPortable-0.3.3-windows-x64.exe` | 7,593,036 | `3a7a79d836250370` |
+
+Minisign 0.12 与本地开发公钥验证了全部 6 个独立签名，重算哈希与 `SHA256SUMS` 一致。3 个 MSI 的只读审计覆盖安装范围、托盘快捷方式、服务身份和数据保护。构建记录为 `development=true`、`installation_tested=false`。正式发布使用独立的 Minisign 2 签名流程。
+
+### 历史构建记录
 
 Windows x64 0.2.6 开发包位于 `dist/BitNet-0.2.6-windows-x64/`，内含 Setup（26.75 MiB，内嵌三个 MSI）、便携 EXE（7.02 MiB）、ZIP（15.31 MiB）、`Client.msi`（12.73 MiB）、`ClientMachine.msi`（12.73 MiB）、`Service.msi`（2.24 MiB），以及 6 个 `.minisig`、`SHA256SUMS`、`build-info.json` 与 `build-source.json`。`SHA256SUMS` 6 行重算一致（Setup `5bb34f25…`、Portable `f10345cd…`、ZIP `a8ea4026…`、Client `24d43253…`、ClientMachine `82b782d3…`、Service `f33b1266…`），用开发公钥验证 6 个签名全部通过；`build-info.json` 记录 `version=0.2.6`、`renderer=vello-cpu`、`source_sha256=5dd113b6fdc658c19a0ecbbe78f80e7171e3881e9889fe5c199d09bc1c07ac73`（127 个应用输入）、`development=true`、`installation_tested=false`。
 

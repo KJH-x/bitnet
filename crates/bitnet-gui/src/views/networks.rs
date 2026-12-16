@@ -235,8 +235,10 @@ impl App {
 
     pub(super) fn adapter_tools(&self) -> Element<'_, Message> {
         let mut tools = row![].spacing(6).align_y(alignment::Vertical::Center);
-        if let Some(toggle) = self.alternate_adapter_toggle() {
-            tools = tools.push(toggle);
+        if !self.compact_dashboard() {
+            if let Some(toggle) = self.alternate_adapter_toggle() {
+                tools = tools.push(toggle);
+            }
         }
         tools.push(super::ips_eye_button(self.ips_revealed)).into()
     }
@@ -350,6 +352,11 @@ impl App {
                     self.t("常用网卡", "Primary adapters")
                 }));
             }
+            let name_width = if self.compact_dashboard() {
+                size.width - 2. * d.card.pad - use_width - 24.
+            } else {
+                name_width
+            };
             rows = rows.push(self.network_row(network, widths, name_width));
         }
         if networks.is_empty() {
@@ -383,7 +390,14 @@ impl App {
             content = content.push(toolbar);
         }
 
-        content = content.push(header).push(Self::rule(false)).push(rows);
+        if self.compact_dashboard() {
+            if let Some(toggle) = self.alternate_adapter_toggle() {
+                content = content.push(toggle);
+            }
+        } else {
+            content = content.push(header).push(Self::rule(false));
+        }
+        content = content.push(rows);
         if total > capacity {
             content =
                 content.push(self.page_controls(total, range, capacity, Message::NetworkPage));
@@ -479,45 +493,69 @@ impl App {
                 .interaction(mouse::Interaction::NotAllowed)
                 .into()
         };
-        let cells = row![
-            chooser,
-            badge_cell(
-                if virtual_adapter {
-                    self.t("虚拟", "Virtual")
-                } else {
-                    self.t("物理", "Physical")
-                },
-                if virtual_adapter {
-                    design::muted
-                } else {
-                    |theme| {
-                        if theme.palette().is_dark {
-                            design::physical(theme)
-                        } else {
-                            design::muted(theme)
-                        }
+        let kind = badge_cell(
+            if virtual_adapter {
+                self.t("虚拟", "Virtual")
+            } else {
+                self.t("物理", "Physical")
+            },
+            if virtual_adapter {
+                design::muted
+            } else {
+                |theme| {
+                    if theme.palette().is_dark {
+                        design::physical(theme)
+                    } else {
+                        design::muted(theme)
                     }
-                },
-                type_width,
-            ),
-            state,
-            container(name)
-                .height(Length::Fixed(22.0))
-                .width(Length::Fixed(name_width))
+                }
+            },
+            type_width,
+        );
+        let cells: Element<'_, Message> = if self.compact_dashboard() {
+            column![
+                row![chooser, name].align_y(alignment::Vertical::Center),
+                row![kind, state, trust].spacing(4),
+                row![
+                    text("DNS")
+                        .size(12)
+                        .style(design::text_style(design::muted)),
+                    ip_chip(
+                        &dns.map_or_else(|| "—".to_owned(), ToString::to_string),
+                        self.address_visible()
+                    )
+                ]
+                .spacing(6)
                 .align_y(alignment::Vertical::Center)
-                .clip(true),
-            container(ip_chip(
-                &dns.map_or_else(|| "—".to_owned(), ToString::to_string),
-                self.address_visible(),
-            ))
-            .width(Length::Fixed(d.networks.dns_width))
-            .align_x(alignment::Horizontal::Center),
-            trust,
-            Space::new().width(Length::Fill),
-        ]
-        .spacing(d.space.sm)
-        .align_y(alignment::Vertical::Center)
-        .padding([d.networks.row_pad_y, d.space.md]);
+                .wrap(),
+            ]
+            .padding(6)
+            .spacing(4)
+            .into()
+        } else {
+            row![
+                chooser,
+                kind,
+                state,
+                container(name)
+                    .height(Length::Fixed(22.0))
+                    .width(Length::Fixed(name_width))
+                    .align_y(alignment::Vertical::Center)
+                    .clip(true),
+                container(ip_chip(
+                    &dns.map_or_else(|| "—".to_owned(), ToString::to_string),
+                    self.address_visible(),
+                ))
+                .width(Length::Fixed(d.networks.dns_width))
+                .align_x(alignment::Horizontal::Center),
+                trust,
+                Space::new().width(Length::Fill),
+            ]
+            .spacing(d.space.sm)
+            .align_y(alignment::Vertical::Center)
+            .padding([d.networks.row_pad_y, d.space.md])
+            .into()
+        };
         let highlight = if network.pinned {
             0.15
         } else if network.active {

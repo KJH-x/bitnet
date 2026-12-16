@@ -27,6 +27,8 @@
 
 ### 产物与权限边界
 
+Windows x64 开发包中的独立文件名为 `BitNet-0.3.3-windows-x64-Client.msi`、`BitNet-0.3.3-windows-x64-ClientMachine.msi` 和 `BitNet-0.3.3-windows-x64-Service.msi`。Setup 内部使用以下短文件名。
+
 `Client.msi` 安装到当前用户 `%LOCALAPPDATA%\Programs\BitNet`，`ClientMachine.msi` 安装到 Program Files（与 Client 同一源文件，`Scope=perMachine`、`ALLUSERS=1`、安装相同文件），`Service.msi` 安装固定服务名 `BitNet`，身份为 `NT SERVICE\BitNet`，系统数据位于 `%ProgramData%\BitNet`。三者 ProductCode 与 UpgradeCode 各自独立；Setup 内嵌三个 MSI 及其签名，发行目录同时提供独立 MSI。个人数据位于 `%LOCALAPPDATA%\BitNet`，与程序文件分开。程序采用静态 CRT，不要求另装 VC++ 运行库。
 
 安装、升级和修复由固定维护动作执行，安装器本身不直接调用 `msiexec` 提权：预检用只读的 `bitmaint --scope user --action setup-probe` 取已装版本、组件、运行实例与服务状态，安装阶段用 `setup-install --mode user|service`，完成阶段用 `setup-finish --mode … --desktop/--launch/--autostart/--start-service`。动作清单与其他维护命令见 [安装维护与签名更新](dev/UPDATES.md)。
@@ -35,10 +37,10 @@
 
 ```powershell
 # 静默安装为个人模式（无需管理员）
-.\BitNetSetup-0.2.6-windows-x64.exe /S /MODE=user
+.\BitNetSetup-0.3.3-windows-x64.exe /S /MODE=user
 
 # 静默安装为系统后台模式（调用者需已具备管理员权限）
-.\BitNetSetup-0.2.6-windows-x64.exe /S /MODE=service
+.\BitNetSetup-0.3.3-windows-x64.exe /S /MODE=service
 ```
 
 标准退出码 0 表示成功，3010 表示需要重启；服务步骤失败时返回失败码，已安装的客户端保留。

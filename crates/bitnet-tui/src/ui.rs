@@ -309,7 +309,7 @@ fn event_label(kind: &str) -> &str {
         "environment_observed" => "网络状态已更新",
         "online_segment" => "在线时段已记录",
         "session_lost" => "认证失效，等待重连",
-        "health_degraded" => "认证有效，网络异常",
+        "health_degraded" => "外网检测未通过",
         _ => kind,
     }
 }

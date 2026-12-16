@@ -208,22 +208,26 @@ pub(super) struct ReferenceProbe {
     pub error: Option<i32>,
     pub source: Option<IpAddr>,
     pub https: bool,
-    pub elapsed_ms: u128,
+    pub tcp_ms: Option<u128>,
+    pub timeout: bool,
+    pub https_result: Option<bitnet_core::Ipv6ProbeObservation>,
 }
 
 pub(super) async fn reference_probe(health: &HealthStatus, settings: &Settings) -> ReferenceProbe {
     let started = std::time::Instant::now();
-    let prior_https = health
-        .ipv6_probes
-        .iter()
-        .any(|probe| probe.literal_https_reachable);
     let https = async {
-        if settings
+        if let Some(i) = settings
             .ipv6_targets
             .iter()
-            .any(|target| target == DNS_FREE_IPV6_TARGET)
+            .position(|target| target == DNS_FREE_IPV6_TARGET)
         {
-            return prior_https;
+            if let Some(probe) = health
+                .ipv6_probes
+                .iter()
+                .find(|p| p.target == i + 1 && !p.is_education())
+            {
+                return Some(probe.clone());
+            }
         }
         // This internal check uses the fixed literal only; the education group
         // is measured by the regular IPv6 observations.
@@ -235,16 +239,18 @@ pub(super) async fn reference_probe(health: &HealthStatus, settings: &Settings) 
         settings.education_probes.clear();
         let mut result = HealthStatus::default();
         health_probe::run_ipv6(&settings, None, &[], &mut result).await;
-        result
-            .ipv6_probes
-            .iter()
-            .any(|probe| probe.literal_https_reachable)
+        result.ipv6_probes.into_iter().next()
     };
-    let tcp = tokio::time::timeout(
-        PROBE_TIMEOUT,
-        tokio::net::TcpStream::connect(SocketAddr::new(REFERENCE.into(), 443)),
-    );
-    let (tcp, https) = tokio::join!(tcp, https);
+    let tcp = async {
+        let result = tokio::time::timeout(
+            PROBE_TIMEOUT,
+            tokio::net::TcpStream::connect(SocketAddr::new(REFERENCE.into(), 443)),
+        )
+        .await;
+        (result, started.elapsed().as_millis())
+    };
+    let ((tcp, tcp_ms), https_result) = tokio::join!(tcp, https);
+    let timeout = tcp.is_err();
     let (connected, source, error) = match tcp {
         Ok(Ok(socket)) => (
             true,
@@ -258,9 +264,70 @@ pub(super) async fn reference_probe(health: &HealthStatus, settings: &Settings) 
         connected,
         error,
         source,
-        https,
-        elapsed_ms: started.elapsed().as_millis(),
+        https: https_result
+            .as_ref()
+            .is_some_and(|p| p.literal_https_reachable),
+        https_result,
+        timeout,
+        tcp_ms: Some(tcp_ms),
     }
+}
+
+impl ReferenceProbe {
+    fn description(&self, english: bool) -> String {
+        let label = |zh, en| t(english, zh, en);
+        let tcp = if self.connected {
+            label("已连接", "connected").into()
+        } else if self.timeout {
+            label("超时", "timeout").into()
+        } else if let Some(code) = self.error {
+            format!("{} {code}", label("系统错误", "OS error"))
+        } else if self.tcp_ms.is_none() {
+            label("未执行", "not run").into()
+        } else {
+            label("连接失败", "failed").into()
+        };
+        let ms = self
+            .tcp_ms
+            .map_or_else(String::new, |v| format!(" ({v} ms)"));
+        let web = self.https_result.as_ref().map_or_else(
+            || label("未执行", "not run").into(),
+            |probe| probe_result(probe, english),
+        );
+        format!("TCP {tcp}{ms} · HTTPS {web}")
+    }
+}
+
+fn probe_result(probe: &bitnet_core::Ipv6ProbeObservation, english: bool) -> String {
+    use bitnet_core::{Ipv6EchoKind, ProbeOutcome};
+    let label = |zh, en| t(english, zh, en);
+    let status = probe
+        .status
+        .map_or_else(String::new, |code| format!("HTTP {code} · "));
+    let result = if probe.literal_https_reachable {
+        label("直连成功", "direct connection OK")
+    } else if probe.confirmed_address().is_some() {
+        label("公网 IPv6", "public IPv6")
+    } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
+        label("返回 IPv4", "IPv4 reply")
+    } else if is_dns_failure(probe.dns_result) {
+        label("域名解析失败", "DNS failure")
+    } else if probe.non_public_target {
+        label("地址不可用", "invalid destination")
+    } else if probe.timed_out {
+        label("超时", "timeout")
+    } else if probe.echo == Some(Ipv6EchoKind::Challenge) {
+        label("验证页面", "challenge page")
+    } else if probe.outcome == Some(ProbeOutcome::Match) {
+        label("可达", "reachable")
+    } else if probe.status.is_some() {
+        label("响应不符", "unexpected reply")
+    } else if probe.attempted == 0 {
+        label("未请求", "not requested")
+    } else {
+        label("请求失败", "request failed")
+    };
+    format!("{status}{result} · {} ms", probe.elapsed_ms)
 }
 
 pub(super) fn route_targets(health: &HealthStatus) -> Vec<IpAddr> {
@@ -606,22 +673,29 @@ pub(super) fn assess(
             .filter(|route| route.index.is_some())
             .count();
         result.evidence.push((
-            label("已找到目标路由", "Destination routes found").into(),
-            format!("{route_count}/{}", native.routes.len()),
+            label("目标路由", "Destination routes").into(),
+            if native.routes.is_empty() {
+                label("未取得路由记录", "No route data collected").into()
+            } else {
+                let mut names = native
+                    .adapters
+                    .iter()
+                    .filter(|a| native.routes.iter().any(|r| r.index == Some(a.index)))
+                    .map(|a| a.name.as_str())
+                    .collect::<Vec<_>>();
+                names.sort_unstable();
+                names.dedup();
+                let count = format!("{route_count}/{}", native.routes.len());
+                if names.is_empty() {
+                    count
+                } else {
+                    format!("{count} · {}", names.join(", "))
+                }
+            },
         ));
-        let confirmed = if reference.https {
-            label("TCP / HTTPS 已验证", "TCP / HTTPS verified")
-        } else if reference.connected {
-            label(
-                "TCP 可达 · HTTPS 未确认",
-                "TCP reachable · HTTPS unconfirmed",
-            )
-        } else {
-            label("不可达或未能确认", "Unreachable or unconfirmed")
-        };
         result.evidence.push((
             label("固定 IPv6 地址", "Fixed IPv6 address").into(),
-            confirmed.into(),
+            reference.description(english),
         ));
         if repeated_dns_failure {
             result.evidence.push((
@@ -631,6 +705,42 @@ pub(super) fn assess(
         }
     }
     result
+}
+
+impl Ipv6Assessment {
+    pub(super) fn add_probe_results(&mut self, settings: &Settings, english: bool) {
+        use bitnet_core::Ipv6ProbeKind::*;
+        let label = |zh, en| t(english, zh, en);
+        for probe in &self.health.ipv6_probes {
+            let configured = probe
+                .target
+                .checked_sub(1)
+                .and_then(|i| settings.ipv6_targets.get(i));
+            if !probe.is_education() && configured.is_some_and(|url| url == DNS_FREE_IPV6_TARGET) {
+                // Covered by the independent TCP/HTTPS comparison.
+                continue;
+            }
+            let kind = match probe.kind {
+                Address => label("地址回显", "Address echo"),
+                TestIpv6 => label("IPv6 连接", "IPv6 connection"),
+                DualStack => label("双栈", "Dual stack"),
+                LargePacket => label("大包 1600 B", "Large packet 1600 B"),
+                Education => label("教育网", "Education"),
+            };
+            let site = match probe.kind {
+                DualStack => Some("ds.test-ipv6.com".to_owned()),
+                Education => probe.probe_id.clone(),
+                _ => configured
+                    .and_then(|s| bitnet_core::parse_ipv6_target(s).ok())
+                    .and_then(|url| url.domain().map(str::to_owned)),
+            }
+            .unwrap_or_else(|| format!("#{}", probe.target));
+            self.evidence.push((
+                kind.into(),
+                format!("{site} · {}", probe_result(probe, english)),
+            ));
+        }
+    }
 }
 
 pub(super) fn evidence_rows(
@@ -745,23 +855,14 @@ pub(super) fn evidence_rows(
             ),
         ])
     }));
-    if health.ipv6_checked_at.is_some() {
+    if reference.tcp_ms.is_some() || reference.https_result.is_some() {
         rows.push(vec![
             "Fixed IPv6 TCP / HTTPS".into(),
             format!("[{REFERENCE}]:443"),
             format!(
-                "TCP {} · HTTPS verified {} · source {} · {} ms{}",
-                if reference.connected {
-                    "connected"
-                } else {
-                    "unconfirmed"
-                },
-                reference.https,
-                show(reference.source),
-                reference.elapsed_ms,
-                reference
-                    .error
-                    .map_or_else(String::new, |code| format!(" · OS error {code}"))
+                "{} · source {}",
+                reference.description(true),
+                show(reference.source)
             ),
         ]);
     }

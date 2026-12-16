@@ -537,13 +537,7 @@ enum Message {
     TurnMid(Instant),
     EditNetwork(NetworkSection),
     EditSetting(SettingsTab),
-    PanelRead(
-        u64,
-        Scope,
-        Option<Statistics>,
-        Option<Vec<bitnet_core::HistoryEvent>>,
-        Option<u64>,
-    ),
+    PanelRead(u64, Scope, dashboard::PanelRead),
     Tick,
     TrayObserved(bool),
     DesktopActivation(Incoming),
@@ -561,7 +555,7 @@ enum Message {
     AccountDeleteReady,
     Navigate(Page),
     ModeChanged(Mode),
-    ServiceObserved(bitnet_core::ServiceStatus),
+    ServiceObserved(Scope, bitnet_core::ServiceStatus),
     StartupMigration(Result<(), AppError>),
     SetServiceAutostart(bool),
     SwitchPersonal,
@@ -644,6 +638,9 @@ enum Message {
     DashboardTick,
     NewLogs(u64, Scope, Option<Vec<bitnet_core::HistoryEvent>>),
     ExpandLog(i64),
+    SelectLog(i64, dashboard::LogField, text_editor::Action),
+    CopyLogJson(i64),
+    LogCopied(bool),
     #[allow(dead_code)] // External viewer retained for optional desktop integrations.
     OpenDiagnostics,
     DiagnosticsOpened(Result<(), AppError>),
@@ -824,6 +821,7 @@ struct RuleDraft {
 
 struct App {
     dashboard: dashboard::State,
+    ipv6_observer: bitnet_runtime::client::Ipv6Observer,
     client: Client,
     mode: Mode,
     snapshot: Option<Snapshot>,
@@ -923,6 +921,7 @@ impl App {
             rule: RuleDraft::default(),
             profile_name: String::new(),
             dashboard: dashboard::State::default(),
+            ipv6_observer: Default::default(),
             statistics: None,
             log_viewer_busy: false,
             log_size: None,
@@ -974,7 +973,7 @@ impl App {
             trust_offset: 0,
         };
         app.dashboard.compact = geometry.is_some_and(gui_preferences::Geometry::compact);
-        let mut tasks = vec![Self::connect(app.client.clone()), Self::observe_service()];
+        let mut tasks = vec![Self::connect(app.client.clone()), app.observe_service()];
         if !preview_only() && !tray_ready {
             tasks.push(Task::perform(
                 Client::retire_legacy_personal_autostart(),
@@ -1281,11 +1280,7 @@ impl App {
         if let Some(id) = self.window {
             return Self::focus_window(id);
         }
-        let size = if self.compact_dashboard() {
-            iced::Size::new(320., 262.)
-        } else {
-            iced::Size::new(860., 480.)
-        };
+        let size = dashboard::minimum(self.compact_dashboard());
         let mut settings = window::Settings {
             icon: window::icon::from_rgba(
                 include_bytes!("../../bitnet-desktop/icons/all-good.rgba").to_vec(),
@@ -1296,6 +1291,8 @@ impl App {
             size,
             min_size: Some(size),
             decorations: false,
+            // Vello supplies per-pixel coverage for the outer corners.
+            transparent: true,
             exit_on_close_request: false,
             ..Default::default()
         };
@@ -1413,12 +1410,8 @@ impl App {
             .is_some_and(|old| old.scope != snapshot.scope)
         {
             self.statistics = None;
-            self.dashboard.events.clear();
-            self.dashboard.logs.clear();
-            self.dashboard.expanded.clear();
-            self.dashboard.more_logs = false;
-            self.dashboard.history_error = false;
-            self.dashboard.updated = None;
+            self.dashboard.reset_queries();
+            self.log_size = None;
         }
         let target = confirmation_target(&snapshot);
         if let Some((fingerprint, _)) = &target {
@@ -1487,19 +1480,11 @@ impl App {
             .as_ref()
             .or_else(|| self.snapshot.as_ref().map(|s| &s.service))
     }
-    fn observe_service() -> Task<Message> {
-        Task::perform(
-            async {
-                tokio::task::spawn_blocking(Client::service_status)
-                    .await
-                    .unwrap_or_else(|_| bitnet_core::ServiceStatus {
-                        installed: true,
-                        detail: Some("Service query was interrupted".into()),
-                        ..Default::default()
-                    })
-            },
-            Message::ServiceObserved,
-        )
+    fn observe_service(&self) -> Task<Message> {
+        let origin = self.mode.into();
+        Task::perform(Client::observe_service(Some(origin)), move |service| {
+            Message::ServiceObserved(origin, service)
+        })
     }
     fn supports_ipv6_observation(&self) -> bool {
         self.snapshot_current
@@ -1511,18 +1496,15 @@ impl App {
             })
     }
 
-    fn refresh_view_ipv6(&self) -> Task<Message> {
+    fn refresh_view_ipv6(&self, check_external: bool) -> Task<Message> {
         if !self.supports_ipv6_observation() {
             return Task::none();
         }
-        let client = self.client.clone();
-        Task::future(async move {
-            client
-                .command(Command::ObserveIpv6 {
-                    check_external: true,
-                })
-                .await
-        })
+        Task::future(
+            self.ipv6_observer
+                .clone()
+                .observe(self.client.clone(), check_external),
+        )
         .discard()
     }
 
@@ -1551,27 +1533,15 @@ impl App {
         self.polling = true;
         let epoch = self.request_epoch;
         let visible = self.window_ready && self.desktop_exit == DesktopExit::Visible;
-        let observe_ipv6 = matches!(self.page, Page::Status | Page::Dashboard)
-            && visible
-            && self.supports_ipv6_observation();
-        Task::perform(
-            {
-                let client = self.client.clone();
-                async move {
-                    if observe_ipv6 {
-                        client
-                            .command(Command::ObserveIpv6 {
-                                check_external: false,
-                            })
-                            .await?
-                            .snapshot()
-                    } else {
-                        client.status().await
-                    }
-                }
-            },
-            move |result| Message::Refreshed(epoch, result),
-        )
+        let client = self.client.clone();
+        let status = Task::perform(async move { client.poll_status().await }, move |result| {
+            Message::Refreshed(epoch, result)
+        });
+        if visible && matches!(self.page, Page::Status | Page::Dashboard) {
+            Task::batch([status, self.refresh_view_ipv6(false)])
+        } else {
+            status
+        }
     }
     fn execute(&mut self, command: Command) -> Task<Message> {
         if self.busy {
@@ -1846,7 +1816,6 @@ impl App {
                     self.dashboard.back ^= self.dashboard.turning;
                     self.dashboard.swapped = true;
                     if self.dashboard.back & self.dashboard.turning & 2 != 0 {
-                        self.dashboard.updated = None;
                         return self.read_dashboard();
                     }
                 }
@@ -1868,21 +1837,20 @@ impl App {
                 self.settings_tab = tab;
                 self.update_inner(Message::Navigate(Page::Settings))
             }
-            Message::PanelRead(epoch, scope, stats, events, log_bytes) => {
-                self.dashboard.reading = false;
-                if epoch == self.request_epoch
-                    && self.snapshot_current
-                    && self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
-                {
-                    if let Some(bytes) = log_bytes {
-                        self.log_size = Some((scope, bytes));
+            Message::PanelRead(epoch, scope, result) => {
+                let initial = matches!(
+                    result,
+                    dashboard::PanelRead::LogPage {
+                        before: None,
+                        rows: Some(_)
                     }
-                    self.statistics = stats;
-                    self.dashboard.history_error = events.is_none();
-                    self.dashboard.events = events.unwrap_or_default();
-                    self.dashboard.updated = Some(Instant::now());
+                );
+                self.panel_read(epoch, scope, result);
+                if initial {
+                    self.follow_logs()
+                } else {
+                    Task::none()
                 }
-                Task::none()
             }
             Message::DesktopActivation(request) => {
                 let intent = request.intent;
@@ -1972,7 +1940,7 @@ impl App {
                 let service = if self.busy || self.polling || self.connecting {
                     Task::none()
                 } else {
-                    Self::observe_service()
+                    self.observe_service()
                 };
                 let status = if self.busy {
                     Task::none()
@@ -2040,7 +2008,7 @@ impl App {
                 let ipv6 = if self.window.is_some()
                     && matches!(self.page, Page::Status | Page::Dashboard)
                 {
-                    self.refresh_view_ipv6()
+                    self.refresh_view_ipv6(true)
                 } else {
                     Task::none()
                 };
@@ -2066,7 +2034,7 @@ impl App {
                         self.connection_error = Some(error);
                     }
                 }
-                if self.dashboard.updated.is_none() {
+                if self.statistics.is_none() && !self.dashboard.stats_read.failed {
                     self.read_dashboard()
                 } else {
                     Task::none()
@@ -2162,15 +2130,11 @@ impl App {
                         self.apply_snapshot(*snapshot);
                         self.show_notice(attention, message);
                     }
-                    Ok(ReplyData::History(mut logs)) => {
-                        self.dashboard.more_logs = logs.len() > LOG_BATCH;
-                        logs.truncate(LOG_BATCH);
-                        self.dashboard.logs.extend(logs);
-                        return self.follow_logs();
-                    }
-                    Ok(ReplyData::LogSize { scope, bytes }) => {
-                        self.log_size = Some((scope, bytes));
-                    }
+                    Ok(
+                        ReplyData::History(_)
+                        | ReplyData::LogSize { .. }
+                        | ReplyData::Statistics(_),
+                    ) => {}
                     Ok(ReplyData::LogsCleared { scope, bytes }) => {
                         self.log_size = Some((scope, 0));
                         self.show_notice(
@@ -2182,7 +2146,6 @@ impl App {
                             ),
                         );
                     }
-                    Ok(ReplyData::Statistics(statistics)) => self.statistics = Some(statistics),
                     Ok(ReplyData::Diagnostics(_)) => {}
                     Ok(ReplyData::Settings(_)) => {}
                     Ok(ReplyData::Ok { message }) => {
@@ -2213,9 +2176,33 @@ impl App {
                 }
             }
             Message::ExpandLog(id) => {
-                if !self.dashboard.expanded.insert(id) {
-                    self.dashboard.expanded.remove(&id);
+                self.toggle_log(id);
+                Task::none()
+            }
+            Message::SelectLog(id, field, action) => {
+                if let Some(detail) = self.dashboard.expanded.get_mut(&id) {
+                    detail.select(field, action);
                 }
+                Task::none()
+            }
+            Message::CopyLogJson(id) => {
+                let Some(json) = self
+                    .dashboard
+                    .expanded
+                    .get(&id)
+                    .and_then(|entry| entry.json.as_ref())
+                else {
+                    return Task::none();
+                };
+                iced::clipboard::write(json.text()).map(|result| Message::LogCopied(result.is_ok()))
+            }
+            Message::LogCopied(ok) => {
+                let message = if ok {
+                    self.t("已复制 JSON", "JSON copied")
+                } else {
+                    self.t("复制失败", "Copy failed")
+                };
+                self.show_notice(!ok, message.into());
                 Task::none()
             }
             Message::DashboardTick => {
@@ -2228,6 +2215,7 @@ impl App {
             Message::NewLogs(epoch, scope, rows) => {
                 self.dashboard.watching = false;
                 if self.page != Page::Logs
+                    || (self.dashboard.page_read.loading() && self.dashboard.logs.is_empty())
                     || epoch != self.request_epoch
                     || !self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
                 {
@@ -2244,10 +2232,7 @@ impl App {
             }
             Message::MoreLogs => {
                 if let Some(last) = self.dashboard.logs.last() {
-                    self.execute(Command::HistoryBefore {
-                        limit: (LOG_BATCH + 1) as u32,
-                        before_id: last.id,
-                    })
+                    self.load_logs(Some(last.id))
                 } else {
                     Task::none()
                 }
@@ -2261,9 +2246,7 @@ impl App {
                     self.dashboard.logs.clear();
                     self.dashboard.more_logs = false;
                     self.dashboard.expanded.clear();
-                    self.execute(Command::History {
-                        limit: (LOG_BATCH + 1) as u32,
-                    })
+                    self.load_logs(None)
                 }
                 Page::Networks => {
                     if self.page != Page::Networks {
@@ -2277,11 +2260,7 @@ impl App {
                 Page::Statistics => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    if self.snapshot_current {
-                        self.execute(Command::Statistics)
-                    } else {
-                        Task::none()
-                    }
+                    self.read_statistics()
                 }
                 Page::Diagnostics => {
                     self.enabling_automatic = false;
@@ -2294,12 +2273,12 @@ impl App {
                     }
                     self.enabling_automatic = false;
                     self.page = page;
-                    Task::batch([self.settings_tab_entered(), Self::observe_service()])
+                    Task::batch([self.settings_tab_entered(), self.observe_service()])
                 }
                 Page::Status | Page::Dashboard => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    self.refresh_view_ipv6()
+                    self.refresh_view_ipv6(true)
                 }
                 _ => {
                     self.enabling_automatic = false;
@@ -2333,18 +2312,15 @@ impl App {
                     }
                     Err(error) => self.error(error),
                 }
-                Self::observe_service()
+                self.observe_service()
             }
-            Message::ServiceObserved(service) => {
-                let scope = Client::frontend_scope(&service);
-                let reliable = service.detail.is_none() || service.running || !service.installed;
+            Message::ServiceObserved(origin, service) => {
+                if origin != self.mode.into() {
+                    return Task::none();
+                }
+                let scope = Client::observed_scope(Some(origin), &service);
                 self.native_service = Some(service);
-                if !reliable
-                    || preview_only()
-                    || self.busy
-                    || self.connecting
-                    || scope == self.mode.into()
-                {
+                if preview_only() || self.busy || self.connecting || scope == self.mode.into() {
                     return Task::none();
                 }
                 if scope == Scope::System {
@@ -2392,6 +2368,7 @@ impl App {
                 self.mode = mode;
                 self.request_epoch = self.request_epoch.wrapping_add(1);
                 self.client = Client::frontend(mode.into());
+                self.ipv6_observer = Default::default();
                 self.snapshot = None;
                 self.snapshot_current = false;
                 self.connection_error = None;
@@ -2409,12 +2386,7 @@ impl App {
                 self.health_detail = None;
                 self.network_offset = 0;
                 self.statistics = None;
-                self.dashboard.events.clear();
-                self.dashboard.logs.clear();
-                self.dashboard.expanded.clear();
-                self.dashboard.more_logs = false;
-                self.dashboard.history_error = false;
-                self.dashboard.updated = None;
+                self.dashboard.reset_queries();
                 self.log_size = None;
                 self.diagnostics = None;
                 self.diagnostics_running = false;
@@ -2441,12 +2413,12 @@ impl App {
                 } else {
                     self.refresh()
                 };
-                Task::batch([status, Self::observe_service()])
+                Task::batch([status, self.observe_service()])
             }
             Message::HealthDetail(detail) => {
                 self.health_detail = detail;
                 if detail == Some(HealthDetail::Ipv6) {
-                    self.refresh_view_ipv6()
+                    self.refresh_view_ipv6(true)
                 } else {
                     Task::none()
                 }
@@ -2460,6 +2432,7 @@ impl App {
                 let task = self.update(Message::AutomaticChanged(true));
                 Task::batch([task, self.open_window()])
             }
+            Message::Run(Command::Statistics) => self.read_statistics(),
             Message::Run(command) => self.execute(command),
             Message::Ask(mut confirmation) => {
                 let mut ready = Task::none();
@@ -2556,7 +2529,7 @@ impl App {
                     self.dashboard.logs.clear();
                     self.dashboard.expanded.clear();
                     self.dashboard.more_logs = false;
-                    self.dashboard.updated = None;
+                    self.dashboard.events_read = Default::default();
                     self.execute(Command::ClearLogs {
                         expected_scope: scope,
                     })
@@ -3492,6 +3465,7 @@ mod tests {
             rule: RuleDraft::default(),
             profile_name: String::new(),
             dashboard: dashboard::State::default(),
+            ipv6_observer: Default::default(),
             statistics: None,
             log_viewer_busy: false,
             log_size: None,
@@ -3916,31 +3890,77 @@ mod tests {
 
     #[test]
     fn dashboard_rejects_results_from_old_scope_or_request() {
+        use dashboard::PanelRead;
         let mut app = login_fixture();
         app.request_epoch = 4;
-        for (epoch, scope) in [(3, Scope::User), (4, Scope::System)] {
-            let _ = app.update(Message::PanelRead(
-                epoch,
-                scope,
-                Some(Statistics::default()),
-                Some(vec![]),
-                Some(23),
-            ));
-            assert!(app.log_size.is_none());
-            assert!(app.statistics.is_none());
-            assert!(app.dashboard.updated.is_none());
-        }
+        app.page = Page::Dashboard;
+        app.dashboard.compact = false;
+        assert_eq!(app.read_dashboard().units(), 2);
+        assert_eq!(app.read_dashboard().units(), 0);
+        let _ = app.update(Message::PanelRead(
+            3,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        ));
+        assert!(app.statistics.is_none());
+        assert_eq!(app.read_dashboard().units(), 0);
         let _ = app.update(Message::PanelRead(
             4,
-            Scope::User,
-            Some(Statistics::default()),
-            None,
-            Some(42),
+            Scope::System,
+            PanelRead::Stats(Some(Statistics::default())),
         ));
-        assert_eq!(app.log_size, Some((Scope::User, 42)));
-        assert!(app.statistics.is_some() && app.dashboard.history_error);
+        assert!(app.statistics.is_none());
+        app.request_epoch = 5;
+        let _ = app.update(Message::PanelRead(4, Scope::User, PanelRead::Events(None)));
+        assert!(!app.dashboard.events_read.failed);
+        assert_eq!(app.read_dashboard().units(), 2);
+        let _ = app.update(Message::PanelRead(
+            5,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        ));
+        assert!(app.statistics.is_some());
         app.apply_snapshot(Snapshot::new(Scope::System));
-        assert!(app.statistics.is_none() && app.dashboard.updated.is_none());
+        assert!(app.statistics.is_none());
+        let _ = app.update(Message::PanelRead(5, Scope::User, PanelRead::Events(None)));
+        assert!(!app.dashboard.events_read.failed);
+    }
+
+    #[test]
+    fn dashboard_keeps_last_good_values_and_accepts_confirmed_empty_history() {
+        use dashboard::PanelRead;
+        let mut app = login_fixture();
+        app.page = Page::Dashboard;
+        app.dashboard.compact = false;
+        let epoch = app.request_epoch;
+        let event = bitnet_core::HistoryEvent {
+            id: 12,
+            at: 7,
+            kind: "login_success".into(),
+            message: String::new(),
+            account: None,
+            duration_ms: None,
+            details: None,
+        };
+        assert_eq!(app.read_dashboard().units(), 2);
+        app.panel_read(epoch, Scope::User, PanelRead::Events(Some(vec![event])));
+        // Statistics is still pending and does not hold back the next event read.
+        assert_eq!(app.read_dashboard().units(), 1);
+        app.panel_read(
+            epoch,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        );
+        app.panel_read(epoch, Scope::User, PanelRead::Events(None));
+        assert_eq!(app.dashboard.events[0].id, 12);
+        assert!(app.dashboard.events_read.failed && !app.dashboard.stats_read.failed);
+        assert!(app.snapshot_current && app.connection_error.is_none());
+        assert_eq!(app.read_dashboard().units(), 2);
+        app.panel_read(epoch, Scope::User, PanelRead::Stats(None));
+        app.panel_read(epoch, Scope::User, PanelRead::Events(Some(vec![])));
+        assert!(app.statistics.is_some() && app.dashboard.stats_read.failed);
+        assert!(app.dashboard.events.is_empty() && !app.dashboard.events_read.failed);
+        assert!(app.snapshot_current && !app.connecting);
     }
 
     #[test]
@@ -4096,10 +4116,13 @@ mod tests {
         ));
         assert!(!app.snapshot_current);
         assert!(!app.can_start_service());
-        let _ = app.update(Message::ServiceObserved(bitnet_core::ServiceStatus {
-            installed: true,
-            ..Default::default()
-        }));
+        let _ = app.update(Message::ServiceObserved(
+            app.mode.into(),
+            bitnet_core::ServiceStatus {
+                installed: true,
+                ..Default::default()
+            },
+        ));
         assert!(app.can_start_service());
         assert!(
             !app.connecting,
@@ -4132,14 +4155,50 @@ mod tests {
         }
     }
     #[test]
+    fn stale_service_samples_and_pending_restarts_leave_input_intact() {
+        let mut app = fixture();
+        app.mode = Mode::System;
+        app.account.password = "fixture-password".into();
+        for (origin, detail) in [(Scope::User, None), (Scope::System, Some("pending".into()))] {
+            let _ = app.update(Message::ServiceObserved(
+                origin,
+                bitnet_core::ServiceStatus {
+                    installed: true,
+                    detail,
+                    ..Default::default()
+                },
+            ));
+            assert_eq!(app.mode, Mode::System);
+            assert!(!app.connecting);
+            assert_eq!(app.account.password, "fixture-password");
+        }
+    }
+
+    #[test]
+    fn data_queries_leave_heartbeat_and_commands_independent() {
+        for page in [Page::Logs, Page::Statistics] {
+            let mut app = login_fixture();
+            let epoch = app.request_epoch;
+            assert_eq!(app.update(Message::Navigate(page)).units(), 1);
+            assert_eq!(app.request_epoch, epoch);
+            assert!(!app.busy);
+            let _ = app.update(Message::Tick);
+            assert!(app.polling && !app.connecting);
+        }
+    }
+
+    #[test]
     fn automatic_fallback_discards_credentials_entered_for_the_old_scope() {
         let mut app = fixture();
         app.mode = Mode::System;
         app.account.password = "fixture-password".into();
-        let _ = app.update(Message::ServiceObserved(bitnet_core::ServiceStatus {
-            installed: true,
-            ..Default::default()
-        }));
+        let _ = app.update(Message::ServiceObserved(
+            app.mode.into(),
+            bitnet_core::ServiceStatus {
+                installed: true,
+                ..Default::default()
+            },
+        ));
         assert!(app.account.password.is_empty());
         assert!(app.confirmation.is_none());
         assert_eq!(app.mode, Mode::User);

@@ -11,6 +11,9 @@ use iced::advanced::{
 struct AddressRows {
     rows: Vec<(String, Rectangle)>,
     scrollables: Vec<Rectangle>,
+    horizontal_overflow: Vec<f32>,
+    bottom: bool,
+    scrolled: bool,
     labels: Vec<(String, Rectangle)>,
 }
 
@@ -30,11 +33,25 @@ impl Operation for AddressRows {
         &mut self,
         _: Option<&Id>,
         bounds: Rectangle,
-        _: Size,
-        _: iced::Vector,
-        _: &mut dyn Scrollable,
+        content: Size,
+        translation: iced::Vector,
+        scroll: &mut dyn Scrollable,
     ) {
+        self.scrolled |= translation.y.abs() > 0.;
+        if self.bottom {
+            use iced::advanced::widget::operation::{scrollable::RelativeOffset, Animation};
+            scroll.snap_to(
+                RelativeOffset {
+                    x: None,
+                    y: Some(1.),
+                },
+                Animation::Instant,
+                bounds,
+                content,
+            );
+        }
         self.scrollables.push(bounds);
+        self.horizontal_overflow.push(content.width - bounds.width);
     }
 }
 
@@ -128,7 +145,7 @@ async fn render_client_surfaces() {
         ..Statistics::default()
     });
     for (id, kind) in [
-        "login_success",
+        "health_degraded",
         "reconnect",
         "environment_observed",
         "session_lost",
@@ -143,7 +160,15 @@ async fn render_client_surfaces() {
             message: String::new(),
             account: None,
             duration_ms: None,
-            details: None,
+            details: (id == 0).then(|| {
+                serde_json::json!({
+                    "auth_state": "authenticated", "level": "warning",
+                    "health":{"probes":[
+                        {"target":1,"outcome":"timeout","elapsed_ms":5000},
+                        {"target":2,"outcome":"unexpected_status","status":302,"elapsed_ms":23}
+                    ],"dns":{"result":"ok","elapsed_ms":4},"ipv6_status":"normal"}
+                })
+            }),
         });
     }
 
@@ -154,6 +179,7 @@ async fn render_client_surfaces() {
     s.session.bytes_used = Some(11400000000);
     s.session.online_seconds = Some(153000);
     s.session.balance = Some(36.5);
+    s.interfaces[0].name = "vEthernet (HoneypotExt)".into();
     s.settings.selected_account = Some("0".into());
     s.network_trusted = true;
     s.capabilities.push("network_permissions".into());
@@ -163,8 +189,10 @@ async fn render_client_surfaces() {
         .iter()
         .map(|ip| Ipv6AddressInfo::unknown(ip.parse().unwrap()))
         .collect();
+    s.connection_ipv6.addresses[0].state = bitnet_core::Ipv6AddressState::Preferred;
     s.app_version = bitnet_core::APP_VERSION.to_string();
     s.settings.automatic = true;
+    s.settings.gui_autostart = false;
     for (i, name) in ["1020250001", "202401021", "202503085"]
         .into_iter()
         .enumerate()
@@ -192,10 +220,10 @@ async fn render_client_surfaces() {
     s.health
         .health_probes
         .push(bitnet_core::HealthProbeObservation {
-            target: 0,
+            target: 1,
             expect: bitnet_core::HealthProbeExpectation::AnySuccess,
             outcome: ProbeOutcome::Match,
-            status: Some(204),
+            status: Some(200),
             body_match: None,
             used_ipv6: Some(false),
             on_selected_interface: Some(true),
@@ -205,7 +233,7 @@ async fn render_client_surfaces() {
         host: "example.test".into(),
         result: bitnet_core::DnsProbeResult::Ok,
         addresses: 1,
-        resolved_addresses: vec![],
+        resolved_addresses: vec!["192.0.2.1".parse().unwrap()],
         elapsed_ms: 9,
     });
     s.health.ipv6_probes.push(serde_json::from_value(serde_json::json!({"target":0,"attempted":1,"succeeded":1,"timed_out":false,"elapsed_ms":342})).unwrap());
@@ -224,6 +252,26 @@ async fn render_client_surfaces() {
     probe.status = Some(200);
     probe.outcome = Some(ProbeOutcome::Match);
     probe.local_is_v6 = Some(true);
+    probe.target = 1;
+    s.interfaces[0].ipv6_details.push(Ipv6AddressInfo {
+        state: bitnet_core::Ipv6AddressState::Preferred,
+        ..Ipv6AddressInfo::unknown(s.health.local_ipv6.unwrap())
+    });
+    for (kind, elapsed_ms) in [
+        (bitnet_core::Ipv6ProbeKind::TestIpv6, 609),
+        (bitnet_core::Ipv6ProbeKind::LargePacket, 814),
+    ] {
+        let mut probe = s.health.ipv6_probes[0].clone();
+        probe.kind = kind;
+        probe.target = 2;
+        probe.elapsed_ms = elapsed_ms;
+        s.health.ipv6_probes.push(probe);
+    }
+    let mut site = s.health.health_probes[0].clone();
+    site.target = 2;
+    site.status = Some(204);
+    site.elapsed_ms = 70;
+    s.health.health_probes.push(site);
     let online = s.clone();
     for (lang, theme) in [(Language::Chinese, "dark"), (Language::English, "light")] {
         app.language = lang;
@@ -232,37 +280,81 @@ async fn render_client_surfaces() {
             diagnostics::collect_with_ipv6(Some(online.clone()), app.english(), true, None, None)
                 .await,
         ));
-        for (page, width, h) in [
-            (Page::Dashboard, 320, 262),
-            (Page::Dashboard, 860, 480),
-            (Page::Dashboard, 862, 480),
-            (Page::Dashboard, 322, 262),
-            (Page::Dashboard, 320, 286),
-            (Page::Dashboard, 840, 480),
-            (Page::Dashboard, 861, 480),
-            (Page::Dashboard, 321, 262),
-            (Page::Status, 840, 600),
-            (Page::Status, 850, 600),
-            (Page::Status, 851, 600),
-            (Page::Status, 852, 600),
-            (Page::Logs, 840, 600),
-            (Page::Report, 840, 600),
-            (Page::Settings, 840, 600),
-            (Page::Settings, 860, 600),
-            (Page::Settings, 861, 600),
-            (Page::Settings, 862, 600),
-            (Page::Settings, 863, 600),
-            (Page::Accounts, 840, 600),
-            (Page::Networks, 840, 600),
-            (Page::Service, 840, 286),
-            (Page::Service, 860, 480),
-            (Page::Service, 900, 286),
-            (Page::Diagnostics, 840, 600),
-            (Page::Statistics, 840, 600),
-            (Page::Health, 840, 600),
+        for (page, w, h, variant) in [
+            (Page::Dashboard, 320, 262, ""),
+            (Page::Dashboard, 860, 480, ""),
+            (Page::Dashboard, 860, 480, "Back"),
+            (Page::Dashboard, 320, 262, "Back"),
+            (Page::Dashboard, 320, 286, ""),
+            (Page::Dashboard, 840, 480, ""),
+            (Page::Dashboard, 861, 480, ""),
+            (Page::Dashboard, 321, 262, ""),
+            (Page::Dashboard, 320, 262, "Notice"),
+            (Page::Settings, 320, 262, ""),
+            (Page::Settings, 320, 262, "Updates"),
+            (Page::Settings, 320, 262, "Import"),
+            (Page::Service, 320, 262, ""),
+            (Page::Status, 320, 262, ""),
+            (Page::Status, 320, 262, "Ipv6Top"),
+            (Page::Status, 320, 262, "Ipv6End"),
+            (Page::Status, 320, 262, "ConnectionEnd"),
+            (Page::Settings, 320, 262, "GeneralEnd"),
+            (Page::Networks, 320, 262, ""),
+            (Page::Accounts, 320, 262, ""),
+            (Page::Status, 860, 480, "Ipv6Long"),
+            (Page::Status, 840, 600, "Internet"),
+            (Page::Status, 840, 600, "Dns"),
+            (Page::Status, 840, 600, ""),
+            (Page::Status, 850, 600, ""),
+            (Page::Status, 851, 600, ""),
+            (Page::Status, 852, 600, ""),
+            (Page::Logs, 840, 600, ""),
+            (Page::Report, 840, 600, ""),
+            (Page::Settings, 840, 600, ""),
+            (Page::Settings, 860, 600, ""),
+            (Page::Settings, 861, 600, ""),
+            (Page::Settings, 862, 600, ""),
+            (Page::Settings, 863, 600, ""),
+            (Page::Accounts, 840, 600, ""),
+            (Page::Networks, 840, 600, ""),
+            (Page::Service, 840, 286, ""),
+            (Page::Service, 860, 480, ""),
+            (Page::Service, 900, 286, ""),
+            (Page::Diagnostics, 840, 600, ""),
+            (Page::Diagnostics, 840, 600, "DiagnosticEvidence"),
+            (Page::Diagnostics, 840, 600, "DiagnosticWarning"),
+            (Page::Statistics, 840, 600, ""),
+            (Page::Health, 840, 600, ""),
         ] {
-            let reverse = page == Page::Dashboard && matches!(width, 862 | 322);
-            let w = if reverse { width - 2 } else { width };
+            let notice = variant == "Notice";
+            let reverse = notice || variant == "Back";
+            let bottom = variant.ends_with("End");
+            app.dashboard.compact = w < 400;
+            app.page = page;
+            app.ipv6_repair.show_evidence =
+                matches!(variant, "DiagnosticEvidence" | "DiagnosticWarning");
+            if variant == "DiagnosticWarning" {
+                let mut failed = online.clone();
+                failed.health.internet = Health::Degraded;
+                let sites = &mut failed.health.health_probes;
+                sites[0].status = None;
+                sites[0].outcome = ProbeOutcome::Timeout;
+                sites[0].elapsed_ms = 5000;
+                sites[1].expect = bitnet_core::HealthProbeExpectation::Status(204);
+                sites[1].status = Some(302);
+                sites[1].outcome = ProbeOutcome::UnexpectedStatus;
+                sites[1].elapsed_ms = 23;
+                failed.health.dns_probe.as_mut().unwrap().elapsed_ms = 4;
+                app.diagnostics = Some(std::sync::Arc::new(
+                    diagnostics::collect_with_ipv6(Some(failed), app.english(), true, None, None)
+                        .await,
+                ));
+            }
+            app.notice = notice.then(|| {
+                let mut saved = online.settings.clone();
+                saved.gui_autostart = true;
+                (false, app.settings_saved_notice(&online.settings, &saved))
+            });
             let mut renderer = <iced::Renderer as Headless>::new(
                 renderer::Settings {
                     font: design::family(),
@@ -276,16 +368,24 @@ async fn render_client_surfaces() {
             .unwrap();
             app.snapshot = Some(online.clone());
             let state = app.snapshot.as_mut().unwrap();
+            state.settings.gui_autostart = notice;
+            app.draft.settings = state.settings.clone();
             if page == Page::Service {
                 state.service = bitnet_core::ServiceStatus {
-                    installed: w > 840,
-                    running: w == 860,
-                    enabled: w == 860,
+                    installed: w > 840 || w == 320,
+                    running: w == 860 || w == 320,
+                    enabled: w == 860 || w == 320,
                     detail: None,
                 };
                 if w == 860 {
                     state.scope = Scope::System;
                 }
+            }
+            if variant == "Ipv6Long" {
+                // Exercise the scrollbar gutter, including a fourth configured check.
+                let mut extra = state.health.ipv6_probes[0].clone();
+                extra.kind = bitnet_core::Ipv6ProbeKind::DualStack;
+                state.health.ipv6_probes.push(extra);
             }
             match (w, h) {
                 (320, 286) => {
@@ -307,25 +407,36 @@ async fn render_client_surfaces() {
                 }
                 _ => {}
             }
-            app.dashboard.compact = w < 400;
             app.dashboard.back = if reverse { 63 } else { 0 };
-            app.page = page;
             app.ips_revealed = matches!(w, 850 | 852);
             app.health_detail = None;
-            if matches!(w, 851 | 852) {
+            if matches!(variant, "Internet" | "Dns") {
+                app.health_detail = Some(if variant == "Internet" {
+                    HealthDetail::Internet
+                } else {
+                    HealthDetail::Dns
+                });
+            }
+            if matches!(w, 851 | 852) || variant.starts_with("Ipv6") {
                 let _ = app.update(Message::HealthDetail(Some(HealthDetail::Ipv6)));
                 assert_eq!(app.health_detail, Some(HealthDetail::Ipv6));
             }
             app.dashboard.logs = app.dashboard.events.clone();
-            app.dashboard.expanded.insert(0);
-            app.settings_tab = match w {
-                860 => SettingsTab::Checks,
-                861 => SettingsTab::Updates,
-                862 => SettingsTab::Diagnostics,
-                863 => SettingsTab::Transfer,
+            app.dashboard.logs[0].message = app.t(
+                "校园网已登录。Microsoft 超时 (5000 ms)。Google 返回 HTTP 302（预期 204，23 ms）。DNS 正常 (4 ms)。IPv6 可用。",
+                "Signed in. Microsoft timed out (5000 ms). Google returned HTTP 302 instead of 204 (23 ms). DNS OK (4 ms). IPv6 available."
+            ).into();
+            app.dashboard.expanded.clear();
+            app.toggle_log(0);
+            app.settings_tab = match (w, variant) {
+                (860, _) => SettingsTab::Checks,
+                (861, _) | (_, "Updates") => SettingsTab::Updates,
+                (862, _) => SettingsTab::Diagnostics,
+                (863, _) | (_, "Import") => SettingsTab::Transfer,
                 _ => SettingsTab::General,
             };
             let size = Size::new(w as f32, h as f32);
+            app.dashboard.size = Some(size);
             let mut view = app.shell();
             let mut tree = Tree::empty();
             tree.diff(view.as_widget_mut());
@@ -333,6 +444,19 @@ async fn render_client_surfaces() {
                 view.as_widget_mut()
                     .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
             assert_eq!(node.size(), size);
+            if bottom {
+                let mut bottom = AddressRows {
+                    bottom: true,
+                    ..Default::default()
+                };
+                view.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &Rectangle::with_size(size),
+                    &renderer,
+                    &mut bottom,
+                );
+            }
             let mut messages = iced::advanced::shell::Bus::new();
             view.as_widget_mut().update(
                 &mut tree,
@@ -358,6 +482,43 @@ async fn render_client_surfaces() {
                 iced::mouse::Cursor::Unavailable,
                 &Rectangle::with_size(size),
             );
+            if w == 320 && page != Page::Dashboard {
+                let mut geometry = AddressRows::default();
+                view.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &Rectangle::with_size(size),
+                    &renderer,
+                    &mut geometry,
+                );
+                if bottom {
+                    assert!(geometry.scrolled, "{page:?} {variant}");
+                }
+                assert!(
+                    geometry.horizontal_overflow.iter().all(|v| *v <= 0.5),
+                    "{page:?} {lang:?}: {:?}",
+                    geometry.horizontal_overflow
+                );
+            }
+            if matches!(variant, "Ipv6Top" | "Ipv6End") && page == Page::Status {
+                let mut ui = AddressRows::default();
+                view.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &Rectangle::with_size(size),
+                    &renderer,
+                    &mut ui,
+                );
+                let (_, footer) = ui
+                    .labels
+                    .iter()
+                    .find(|(s, _)| s == app.t("诊断与修复", "Diagnose and repair"))
+                    .expect("IPv6 diagnostic action");
+                assert!(
+                    footer.height > 10. && footer.y + footer.height < size.height,
+                    "{footer:?}"
+                );
+            }
             if page == Page::Dashboard {
                 let mut labels = AddressRows::default();
                 view.as_widget_mut().operate(
@@ -377,15 +538,23 @@ async fn render_client_surfaces() {
                         "{w} {lang:?} {name}: {bounds:?}"
                     );
                 }
+                if notice {
+                    let (_, bounds) = labels
+                        .labels
+                        .iter()
+                        .find(|(s, _)| s.starts_with(app.t("已启用", "Enabled")))
+                        .expect("startup setting in toolbar");
+                    assert!(bounds.y + bounds.height <= 36., "{bounds:?}");
+                }
                 if h == 286 {
                     assert!(!labels.labels.iter().any(|(v, _)| matches!(
                         v.as_str(),
-                        "看板" | "收起看板" | "Expand" | "Compact"
+                        "展开看板" | "收起看板" | "Expand" | "Compact"
                     )));
                 }
                 if !reverse && ((w == 320 && h == 262) || w == 860) {
                     let title = if w == 320 {
-                        app.t("看板", "Expand")
+                        app.t("展开看板", "Expand")
                     } else {
                         app.t("注销", "Sign out")
                     };
@@ -435,6 +604,38 @@ async fn render_client_surfaces() {
             let (pixels, remainder) = bytes.as_chunks::<4>();
             assert!(remainder.is_empty());
             assert!(pixels.iter().any(|pixel| pixel != &pixels[0]));
+            let verify_window = |image: &[u8], width: u32, scale: f32| {
+                let width = width as usize;
+                let height = image.len() / (4 * width);
+                let alpha = |x: usize, y: usize| image[(y * width + x) * 4 + 3];
+                let radius = (10. * scale).ceil() as usize;
+                assert_eq!(alpha(0, 0), 0);
+                assert_eq!(alpha(radius, 0), 255);
+                assert_eq!(alpha(0, radius), 255);
+                assert!((0..radius).any(|x| (1..255).contains(&alpha(x, 0))));
+                for y in 0..radius {
+                    for x in 0..radius {
+                        let a = alpha(x, y);
+                        assert_eq!(a, alpha(width - 1 - x, y));
+                        assert_eq!(a, alpha(x, height - 1 - y));
+                        assert_eq!(a, alpha(width - 1 - x, height - 1 - y));
+                        assert!(a <= alpha(x + 1, y));
+                    }
+                }
+            };
+            verify_window(&bytes, w, 1.);
+            if page == Page::Dashboard && w == 320 && h == 262 && !reverse {
+                // Bottom and right strokes meet on the same circular arc, clear of the flip icon.
+                let px = |x: usize, y: usize| pixels[y * w as usize + x];
+                for k in 0..7 {
+                    let a = px(313 - k, 255);
+                    let b = px(313, 255 - k);
+                    assert!(
+                        a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 4),
+                        "{k} {a:?} {b:?}"
+                    );
+                }
+            }
             if page == Page::Dashboard && w == 860 {
                 let background = if app.english() {
                     Color::WHITE
@@ -442,13 +643,14 @@ async fn render_client_surfaces() {
                     Color::from_rgb8(20, 22, 26)
                 };
                 // Measure the actual painted top and bottom edges, including the eye.
-                for scale in [1.0_f32, 1.25, 1.5, 2.] {
+                for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.] {
                     let width = (w as f32 * scale) as u32;
                     let rgba = renderer.screenshot(
                         Size::new(width, (h as f32 * scale) as u32),
                         scale,
                         background,
                     );
+                    verify_window(&rgba, width, scale);
                     let pixels = rgba.as_chunks::<4>().0;
                     let edges = |x: f32| {
                         let x = (x * scale) as usize;
@@ -459,9 +661,9 @@ async fn render_client_surfaces() {
                         (*ys.first().unwrap(), *ys.last().unwrap())
                     };
                     let centers = if app.english() {
-                        [656., 708., 778., 832.]
+                        [632., 694., 774., 832.]
                     } else {
-                        [682., 732., 789., 834.]
+                        [658., 720., 789., 834.]
                     };
                     let reference = edges(centers[3]);
                     for center in centers {
@@ -473,11 +675,12 @@ async fn render_client_surfaces() {
                         x: 276.,
                         y: 43.,
                         width: 308.,
-                        height: 212.5,
+                        height: 213.,
                     },
                     0.5,
                 );
                 let flipped = renderer.screenshot(Size::new(w, h), 1., background);
+                verify_window(&flipped, w, 1.);
                 let at = |x: usize, y: usize| 4 * (y * w as usize + x);
                 for y in 43..255 {
                     let side = at(0, y)..at(276, y);
@@ -494,10 +697,10 @@ async fn render_client_surfaces() {
                 let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
                     .join("../../.local/ui030/live");
                 std::fs::create_dir_all(&dir).unwrap();
-                let name = if reverse {
-                    "Back".to_owned()
-                } else {
+                let name = if variant.is_empty() {
                     format!("{page:?}")
+                } else {
+                    variant.to_owned()
                 };
                 std::fs::write(dir.join(format!("{name}-{lang:?}-{w}-{h}.rgba")), bytes).unwrap();
             }
@@ -531,16 +734,143 @@ fn history_cursor_keeps_lookahead_for_the_next_batch() {
             details: None,
         })
         .collect();
-    let _ = app.update(Message::Completed(Ok(ReplyData::History(events))));
+    assert!(!app.busy);
+    let _ = app.update(Message::PanelRead(
+        app.request_epoch,
+        app.snapshot.as_ref().unwrap().scope,
+        crate::dashboard::PanelRead::LogPage {
+            before: None,
+            rows: Some(events),
+        },
+    ));
     assert_eq!(app.dashboard.logs.last().unwrap().id, 2);
     assert!(app.dashboard.more_logs);
     for id in [31, 30, 31] {
         let _ = app.update(Message::ExpandLog(id));
     }
     assert_eq!(
-        app.dashboard.expanded.iter().copied().collect::<Vec<_>>(),
+        app.dashboard.expanded.keys().copied().collect::<Vec<_>>(),
         vec![30]
     );
+}
+
+#[tokio::test]
+async fn log_detail_drag_copy_and_live_insert_preserve_selection() {
+    use iced::{keyboard, mouse, Point};
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::login_fixture();
+    app.page = Page::Logs;
+    let entry = |id| bitnet_core::HistoryEvent {
+        id,
+        at: 100,
+        kind: "health_degraded".into(),
+        message: "sample".into(),
+        account: None,
+        duration_ms: Some(50),
+        details: Some(serde_json::json!({"test_field":"sample result", "total":2})),
+    };
+    app.dashboard.logs.push(entry(9));
+    app.toggle_log(9);
+    let mut tree = Tree::empty();
+    let bounds = Rectangle::with_size(Size::new(512., 500.));
+    let mut dispatch = |app: &mut App, event: iced::Event, cursor: Point| {
+        let mut view = app.logs_view();
+        tree.diff(view.as_widget_mut());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, bounds.size()),
+        );
+        let mut labels = AddressRows::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &bounds,
+            &renderer,
+            &mut labels,
+        );
+        let mut bus = iced::advanced::shell::Bus::new();
+        let mut shell = iced::advanced::Shell::new(
+            &iced::advanced::graphics::core::window::Headless,
+            iced::advanced::shell::Waker::noop(),
+            &mut bus,
+        );
+        view.as_widget_mut().update(
+            &mut tree,
+            &event,
+            Layout::new(&node),
+            mouse::Cursor::Available(cursor),
+            &renderer,
+            &mut shell,
+            &bounds,
+        );
+        let clipboard = shell.clipboard_mut().write.take();
+        drop(view);
+        for (msg, _) in bus.drain() {
+            let _ = app.update(msg);
+        }
+        (labels.labels, clipboard)
+    };
+    let down = iced::Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    let up = iced::Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+    let (labels, _) = dispatch(
+        &mut app,
+        iced::Event::Window(window::Event::RedrawRequested(Instant::now())),
+        Point::ORIGIN,
+    );
+    let button = labels.iter().find(|(s, _)| s.contains("JSON")).unwrap().1;
+    let start = Point::new(9., button.y + button.height + 13.);
+    let end = Point::new(118., start.y + 18.);
+    dispatch(&mut app, down.clone(), start);
+    dispatch(
+        &mut app,
+        iced::Event::Mouse(mouse::Event::CursorMoved { position: end }),
+        end,
+    );
+    dispatch(&mut app, up.clone(), end);
+    let json = || app.dashboard.expanded[&9].json.as_ref().unwrap();
+    let selected = json().selection().unwrap();
+    let original = json().text();
+    assert!(!selected.is_empty() && selected.len() < original.len());
+    let _ = app.update(Message::NewLogs(
+        app.request_epoch,
+        Scope::User,
+        Some(vec![entry(10)]),
+    ));
+    assert_eq!(app.dashboard.logs[0].id, 10);
+    let copy = iced::Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Character("c".into()),
+        modified_key: keyboard::Key::Character("c".into()),
+        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyC),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::COMMAND,
+        text: None,
+        repeat: false,
+    });
+    let (labels, clipboard) = dispatch(&mut app, copy, end);
+    assert!(matches!(clipboard, Some(iced::clipboard::Content::Text(s)) if s == selected));
+    let _ = app.update(Message::SelectLog(
+        9,
+        crate::dashboard::LogField::Json,
+        text_editor::Action::Edit(text_editor::Edit::Insert('x')),
+    ));
+    assert_eq!(
+        app.dashboard.expanded[&9].json.as_ref().unwrap().text(),
+        original
+    );
+    assert_eq!(app.update(Message::CopyLogJson(9)).units(), 1);
+    let bar = labels
+        .iter()
+        .rfind(|(s, _)| s == "sample")
+        .unwrap()
+        .1
+        .center();
+    dispatch(&mut app, down, bar);
+    dispatch(&mut app, up, bar);
+    assert!(app.dashboard.expanded.is_empty());
 }
 
 #[test]

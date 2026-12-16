@@ -5,6 +5,8 @@ use std::{
     time::Duration,
 };
 
+const READ_GRACE: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone)]
 pub struct Client {
     pub scope: Scope,
@@ -39,6 +41,28 @@ impl Client {
         } else {
             Scope::User
         }
+    }
+
+    /// A service in transition does not authorize switching a live client.
+    pub fn observed_scope(current: Option<Scope>, service: &ServiceStatus) -> Scope {
+        if service.installed && !service.running && service.detail.is_some() {
+            current.unwrap_or(Scope::System)
+        } else {
+            Self::frontend_scope(service)
+        }
+    }
+
+    pub async fn observe_service(current: Option<Scope>) -> ServiceStatus {
+        confirm_service(current, || async {
+            tokio::task::spawn_blocking(Self::service_status)
+                .await
+                .unwrap_or_else(|_| ServiceStatus {
+                    installed: true,
+                    detail: Some("Service query was interrupted".into()),
+                    ..Default::default()
+                })
+        })
+        .await
     }
 
     pub fn desktop_start_hidden() -> bool {
@@ -80,7 +104,57 @@ impl Client {
             self.scope
         }
     }
-    pub async fn command(&self, mut command: Command) -> Result<ReplyData, AppError> {
+    pub async fn command(&self, command: Command) -> Result<ReplyData, AppError> {
+        // A full page of detailed health events must fit a 128 KiB IPC frame.
+        // Keep the caller's requested count and advance by the last SQLite id.
+        const PAGE: u32 = 40;
+        let large = match command {
+            Command::History { limit } if limit > PAGE => Some((limit, None)),
+            Command::HistoryBefore { limit, before_id } if limit > PAGE => {
+                Some((limit, Some(before_id)))
+            }
+            _ => None,
+        };
+        if let Some((limit, mut before)) = large {
+            let client = Self::exact(self.effective_scope());
+            let mut remaining = limit.min(1000);
+            let mut all = Vec::new();
+            while remaining > 0 {
+                let take = remaining.min(PAGE);
+                let query = match before {
+                    None => Command::History { limit: take },
+                    Some(before_id) => Command::HistoryBefore {
+                        limit: take,
+                        before_id,
+                    },
+                };
+                let reply = if self.frontend {
+                    retry_read(|| client.command_once(query.clone())).await?
+                } else {
+                    client.command_once(query).await?
+                };
+                let ReplyData::History(rows) = reply else {
+                    return Err(AppError::new(ErrorCode::Incompatible, "无效的历史记录响应"));
+                };
+                let count = rows.len();
+                before = rows.last().map(|row| row.id);
+                all.extend(rows);
+                if count < take as usize {
+                    break;
+                }
+                remaining -= take;
+            }
+            return Ok(ReplyData::History(all));
+        }
+        // HistorySince is already a long poll. Its subscriber resumes from the
+        // last cursor. Keep mutations and long polls out of the retry path.
+        if self.frontend && retryable_query(&command) {
+            return retry_read(|| self.command_once(command.clone())).await;
+        }
+        self.command_once(command).await
+    }
+
+    async fn command_once(&self, mut command: Command) -> Result<ReplyData, AppError> {
         if simulation_only() {
             if self.scope != Scope::User || std::env::var_os("BITNET_DATA_DIR").is_none() {
                 return Err(AppError::new(
@@ -192,13 +266,19 @@ impl Client {
         self.command(Command::Status).await?.snapshot()
     }
 
+    /// Only the published snapshot determines whether the IPC peer is reachable.
+    pub async fn poll_status(&self) -> Result<Snapshot, AppError> {
+        retry_read(|| status_attempt(self.status())).await
+    }
+
     pub async fn connect_frontend(&self, handoff: bool) -> Result<Snapshot, AppError> {
-        let snapshot = match self.status().await {
+        let snapshot = match self.poll_status().await {
             Ok(snapshot) => snapshot,
-            Err(_) => {
+            Err(error) if error.code == ErrorCode::Unavailable => {
                 self.ensure_running().await?;
-                self.status().await?
+                self.poll_status().await?
             }
+            Err(error) => return Err(error),
         };
         if handoff && self.frontend && snapshot.scope == Scope::System && !simulation_only() {
             let personal = Self::exact(Scope::User);
@@ -209,8 +289,10 @@ impl Client {
         Ok(snapshot)
     }
     pub async fn ensure_running(&self) -> Result<(), AppError> {
-        if self.status().await.is_ok() {
-            return Ok(());
+        match status_attempt(self.status()).await {
+            Ok(_) => return Ok(()),
+            Err(error) if error.code == ErrorCode::Unavailable => {}
+            Err(error) => return Err(error),
         }
         if simulation_only() {
             return Err(AppError::new(
@@ -327,4 +409,153 @@ pub fn engine_path() -> Result<PathBuf, AppError> {
     } else {
         "bitengine"
     }))
+}
+
+async fn confirm_service<F: std::future::Future<Output = ServiceStatus>>(
+    current: Option<Scope>,
+    mut sample: impl FnMut() -> F,
+) -> ServiceStatus {
+    let first = sample().await;
+    if current.is_some_and(|scope| Client::observed_scope(current, &first) != scope) {
+        tokio::time::sleep(READ_GRACE).await;
+        sample().await
+    } else {
+        first
+    }
+}
+
+fn retryable_query(command: &Command) -> bool {
+    matches!(
+        command,
+        Command::History { .. }
+            | Command::HistoryBefore { .. }
+            | Command::Statistics
+            | Command::LogSize
+    )
+}
+
+async fn status_attempt<T>(
+    read: impl std::future::Future<Output = Result<T, AppError>>,
+) -> Result<T, AppError> {
+    tokio::time::timeout(Duration::from_secs(2), read)
+        .await
+        .map_err(|_| AppError::new(ErrorCode::Busy, "后台状态查询超时"))?
+}
+
+async fn retry_read<T, F: std::future::Future<Output = Result<T, AppError>>>(
+    mut read: impl FnMut() -> F,
+) -> Result<T, AppError> {
+    match read().await {
+        Err(err) if matches!(err.code, ErrorCode::Busy | ErrorCode::Unavailable) => {
+            tokio::time::sleep(READ_GRACE).await;
+            read().await
+        }
+        result => result,
+    }
+}
+
+/// A slow observation must neither hold up Status nor enqueue another sample.
+#[derive(Default, Clone)]
+pub struct Ipv6Observer(std::sync::Arc<tokio::sync::Mutex<()>>);
+
+impl Ipv6Observer {
+    pub async fn observe(self, client: Client, check_external: bool) {
+        if let Ok(_permit) = self.0.try_lock() {
+            let _ = client
+                .command(Command::ObserveIpv6 { check_external })
+                .await;
+        }
+    }
+}
+
+#[cfg(test)]
+mod polling_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn service_restart_does_not_move_the_frontend_to_another_scope() {
+        let mut polls = 0;
+        let current = Some(Scope::System);
+        let result = confirm_service(current, || {
+            polls += 1;
+            std::future::ready(ServiceStatus {
+                installed: true,
+                running: polls == 2,
+                ..Default::default()
+            })
+        })
+        .await;
+        assert_eq!(polls, 2);
+        assert_eq!(Client::observed_scope(current, &result), Scope::System);
+        let pending = ServiceStatus {
+            installed: true,
+            detail: Some("pending".into()),
+            ..Default::default()
+        };
+        for scope in [Scope::User, Scope::System] {
+            assert_eq!(Client::observed_scope(Some(scope), &pending), scope);
+        }
+    }
+
+    #[tokio::test]
+    async fn transient_queries_wait_one_second_then_recover() {
+        let start = tokio::time::Instant::now();
+        let mut n = 0;
+        let result = retry_read(|| {
+            n += 1;
+            std::future::ready(if n == 1 {
+                Err(AppError::new(ErrorCode::Busy, "busy"))
+            } else {
+                Ok(42)
+            })
+        })
+        .await;
+        assert_eq!(result.unwrap(), 42);
+        assert_eq!(n, 2);
+        assert!(start.elapsed() >= Duration::from_secs(1));
+    }
+
+    #[tokio::test]
+    async fn a_stalled_status_has_a_bounded_lifetime() {
+        let error = status_attempt(std::future::pending::<Result<(), AppError>>())
+            .await
+            .unwrap_err();
+        assert_eq!(error.code, ErrorCode::Busy);
+    }
+
+    #[tokio::test]
+    async fn identity_errors_stop_immediately_and_outages_stop_after_one_retry() {
+        for (code, count) in [
+            (ErrorCode::PermissionDenied, 1),
+            (ErrorCode::Incompatible, 1),
+            (ErrorCode::Unavailable, 2),
+        ] {
+            let mut n = 0;
+            let err = retry_read(|| {
+                n += 1;
+                std::future::ready(Err::<(), _>(AppError::new(code, "offline")))
+            })
+            .await
+            .unwrap_err();
+            assert_eq!(err.code, code);
+            assert_eq!(n, count);
+        }
+    }
+
+    #[test]
+    fn retries_are_limited_to_snapshot_and_short_queries() {
+        assert!(retryable_query(&Command::History { limit: 4 }));
+        assert!(retryable_query(&Command::Statistics));
+        for command in [
+            Command::HistorySince { after_id: 1 },
+            Command::Pause,
+            Command::Shutdown,
+            Command::Check,
+            Command::ObserveIpv6 {
+                check_external: false,
+            },
+        ] {
+            assert!(!retryable_query(&command));
+        }
+    }
 }

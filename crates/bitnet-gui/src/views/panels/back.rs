@@ -386,7 +386,7 @@ impl App {
             )
             .padding([6, 10])
             .width(Length::Fill)
-            .style(design::chrome),
+            .style(design::panel_header),
             Self::rule(false),
             container(content).padding(iced::Padding {
                 top: 4.,
@@ -395,12 +395,6 @@ impl App {
                 bottom: 4.
             }),
             grow(),
-            container(label(
-                self.t("配置迁移", "Transfer settings"),
-                12.,
-                design::muted
-            ))
-            .padding([2, 10]),
             Self::rule(false),
             container(
                 row![
@@ -423,7 +417,7 @@ impl App {
                 right: 26.,
                 ..Default::default()
             })
-            .style(design::chrome)
+            .style(design::panel_footer)
         ])
         .width(Length::Fill)
         .height(Length::Fill)

@@ -121,6 +121,15 @@ impl App {
     }
 
     pub(crate) fn setting_completed(&self, change: &str) -> String {
+        if self.compact_dashboard() && self.page == Page::Dashboard {
+            return if self.english() {
+                change.to_owned()
+            } else if change.starts_with("启用") || change.starts_with("停用") {
+                format!("已{change}")
+            } else {
+                format!("已保存 · {change}")
+            };
+        }
         let completed = self.t("操作已完成", "Operation completed");
         format!("{completed} [{change}]")
     }
@@ -294,7 +303,7 @@ impl App {
             return Task::none();
         }
         self.settings_actions.log_refresh_requested = false;
-        self.execute(bitnet_core::Command::LogSize)
+        self.read_log_size()
     }
 
     pub(crate) fn check_desktop_update(&mut self, trigger: CheckTrigger) -> Task<Message> {

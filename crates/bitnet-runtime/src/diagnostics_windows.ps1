@@ -185,6 +185,26 @@ foreach ($driver in (Get-CimInstance Win32_SystemDriver | Where-Object {
     $result.interception += ,@('Driver', "$($driver.Name)", "$($driver.State)")
 }
 
+# Publish network evidence before optional socket correlation. A slow CIM
+# provider must not discard the adapter and route results on timeout.
+$result['partial'] = $true
+[Console]::Out.WriteLine(($result | ConvertTo-Json -Depth 5 -Compress))
+[Console]::Out.Flush()
+$result.Remove('partial')
+$pingTasks = @()
+$gatewayTargets = @($routes | ForEach-Object {
+    if ($_.NextHop -match '^fe80:' -and $_.NextHop -notmatch '%') { "$($_.NextHop)%$($_.InterfaceIndex)" }
+    else { $_.NextHop }
+} | Where-Object { $_ -and $_ -notin @('0.0.0.0','::') })
+foreach ($target in (($targets + $gatewayTargets) | Select-Object -Unique -First 16)) {
+    $ping = [Net.NetworkInformation.Ping]::new()
+    try {
+        $pingTasks += @{ Address = $target; Ping = $ping; Task = $ping.SendPingAsync("$target", 1100) }
+    } catch {
+        $ping.Dispose()
+        $result.reachability += ,@("$target", 'ICMP', 'unavailable', '—')
+    }
+}
 $tcpError = @()
 $tcp = @(Get-NetTCPConnection -ErrorVariable tcpError -ErrorAction SilentlyContinue)
 if ($tcpError.Count) { $result.unavailable += 'TCP sockets' }
@@ -204,6 +224,13 @@ foreach ($socket in ($udp | Select-Object -First 96)) {
     $result.sockets += ,@('UDP', 'bound', "$($socket.LocalAddress):$($socket.LocalPort)",
         '—', "$($socket.OwningProcess)", (Text ($processes[[int]$socket.OwningProcess])))
 }
+# Index local connections once instead of scanning the socket list for each peer.
+$peers = @{}
+foreach ($entry in $tcp) {
+    if ($entry.State -eq 'Established' -and $entry.LocalAddress -in @('127.0.0.1', '::1')) {
+        $peers["$($entry.LocalAddress)|$($entry.LocalPort)|$($entry.RemoteAddress)|$($entry.RemotePort)"] = $entry
+    }
+}
 foreach ($socket in ($tcp | Where-Object {
     $_.State -eq 'Established' -and (
         $processes[[int]$_.OwningProcess] -match $proxyPattern -or $_.RemoteAddress -in @('127.0.0.1', '::1')
@@ -215,11 +242,7 @@ foreach ($socket in ($tcp | Where-Object {
     $result.sockets += ,@('TCP', 'established', $local,
         $remote, "$($socket.OwningProcess)", $owner)
     if ($socket.RemoteAddress -in @('127.0.0.1', '::1')) {
-        $peer = $tcp | Where-Object {
-            $_.State -eq 'Established' -and $_.LocalAddress -eq $socket.RemoteAddress -and
-            $_.LocalPort -eq $socket.RemotePort -and $_.RemoteAddress -eq $socket.LocalAddress -and
-            $_.RemotePort -eq $socket.LocalPort
-        } | Select-Object -First 1
+        $peer = $peers["$($socket.RemoteAddress)|$($socket.RemotePort)|$($socket.LocalAddress)|$($socket.LocalPort)"]
         if ($peer) {
             $peerName = Text ($processes[[int]$peer.OwningProcess])
             $result.relations += ,@('Local TCP peer', "$owner ($($socket.OwningProcess))", $local,
@@ -232,20 +255,6 @@ foreach ($socket in ($tcp | Where-Object {
     }
 }
 
-$pingTasks = @()
-$gatewayTargets = @($routes | ForEach-Object {
-    if ($_.NextHop -match '^fe80:' -and $_.NextHop -notmatch '%') { "$($_.NextHop)%$($_.InterfaceIndex)" }
-    else { $_.NextHop }
-} | Where-Object { $_ -and $_ -notin @('0.0.0.0','::') })
-foreach ($target in (($targets + $gatewayTargets) | Select-Object -Unique -First 16)) {
-    $ping = [Net.NetworkInformation.Ping]::new()
-    try {
-        $pingTasks += @{ Address = $target; Ping = $ping; Task = $ping.SendPingAsync("$target", 1100) }
-    } catch {
-        $ping.Dispose()
-        $result.reachability += ,@("$target", 'ICMP', 'unavailable', '—')
-    }
-}
 foreach ($pending in $pingTasks) {
     try {
         $reply = $pending.Task.GetAwaiter().GetResult()

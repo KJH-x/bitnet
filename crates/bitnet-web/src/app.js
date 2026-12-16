@@ -29,7 +29,7 @@ const labels = {
 const chineseKinds = {
   reconnect: "会话重连成功", login_success: "校园网登录成功", login_failure: "校园网登录失败",
   environment_observed: "网络状态已更新", online_segment: "在线时段已记录",
-  session_lost: "认证失效，等待重连", health_degraded: "认证有效，网络异常",
+  session_lost: "认证失效，等待重连", health_degraded: "外网检测未通过",
 };
 const englishKinds = {
   reconnect: "Connection restored", login_success: "Signed in to the campus network",

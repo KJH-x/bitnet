@@ -428,6 +428,18 @@ pub fn elevated(theme: &Theme) -> container::Style {
     }
 }
 
+pub fn panel_header(theme: &Theme) -> container::Style {
+    let mut style = chrome(theme);
+    style.border.radius = iced::border::top(get().card.radius - 1.);
+    style
+}
+
+pub fn panel_footer(theme: &Theme) -> container::Style {
+    let mut style = chrome(theme);
+    style.border.radius = iced::border::bottom(get().card.radius - 1.);
+    style
+}
+
 pub fn chrome(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(color(&set(theme).chrome))),
@@ -644,6 +656,14 @@ pub fn tint(f: fn(&Theme) -> Color, alpha: f32) -> impl Fn(&Theme) -> container:
             radius: 0.0.into(),
         },
         ..container::Style::default()
+    }
+}
+
+pub fn warning(theme: &Theme) -> Color {
+    if theme.palette().is_dark {
+        Color::from_rgb8(237, 191, 79)
+    } else {
+        Color::from_rgb8(134, 90, 0)
     }
 }
 

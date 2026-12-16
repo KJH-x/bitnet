@@ -20,6 +20,18 @@ pub(crate) async fn run(
     interface: Option<&NetworkInterface>,
     interfaces: &[NetworkInterface],
 ) -> HealthStatus {
+    let (mut health, ipv6_probes) =
+        tokio::join!(run_web(settings, interface), ipv6_observations(settings));
+    health.ipv6_checked_at = Some(now_secs());
+    health.ipv6_probes = ipv6_probes;
+    update_ipv6_status(&mut health, interface, interfaces, &settings.language);
+    health
+}
+
+pub(crate) async fn run_web(
+    settings: &Settings,
+    interface: Option<&NetworkInterface>,
+) -> HealthStatus {
     let targets = settings.configured_health_targets();
     let timeout = Duration::from_secs(settings.request_timeout_secs);
     let client = reqwest::Client::builder()
@@ -34,8 +46,7 @@ pub(crate) async fn run(
             .enumerate()
             .map(|(index, target)| http_probe(client.as_ref(), index + 1, target, interface)),
     );
-    let (health_probes, dns_probe, ipv6_probes) =
-        tokio::join!(health_probes, dns_probe(), ipv6_observations(settings));
+    let (health_probes, dns_probe) = tokio::join!(health_probes, dns_probe());
     let detail = |zh: &str, en: &str| localized(&settings.language, zh, en);
     let (internet, internet_detail) = if health_probes
         .iter()
@@ -76,20 +87,119 @@ pub(crate) async fn run(
             detail("DNS 查询失败", "DNS lookup failed"),
         ),
     };
-    let mut health = HealthStatus {
+    HealthStatus {
         internet,
         dns,
         checked_at: Some(now_secs()),
-        ipv6_checked_at: Some(now_secs()),
         health_probes,
         dns_probe: Some(dns_probe),
-        ipv6_probes,
         internet_detail,
         dns_detail,
         ..HealthStatus::default()
+    }
+}
+
+pub(crate) fn web_results(settings: &Settings, health: &HealthStatus, en: bool) -> Vec<String> {
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let mut lines = Vec::new();
+    for probe in &health.health_probes {
+        let name = match probe
+            .target
+            .checked_sub(1)
+            .and_then(|i| settings.health_targets.get(i))
+            .map(String::as_str)
+        {
+            Some(bitnet_core::DEFAULT_HEALTH_TEXT_URL) => "Microsoft".into(),
+            Some(bitnet_core::DEFAULT_HEALTH_STATUS_URL) => "Google".into(),
+            _ => format!("{} {}", t("站点", "Site"), probe.target),
+        };
+        if let (ProbeOutcome::UnexpectedStatus, Some(actual)) = (probe.outcome, probe.status) {
+            let expected = match probe.expect {
+                HealthProbeExpectation::Status(code) => code.to_string(),
+                _ => "2xx".into(),
+            };
+            let ms = probe.elapsed_ms;
+            lines.push(if en {
+                format!("{name} returned HTTP {actual} instead of {expected} ({ms} ms)")
+            } else {
+                format!("{name} 返回 HTTP {actual}（预期 {expected}，{ms} ms）")
+            });
+            continue;
+        }
+        let outcome = match probe.outcome {
+            ProbeOutcome::Match => t("正常", "OK"),
+            ProbeOutcome::Timeout => t("超时", "timed out"),
+            ProbeOutcome::RequestFailed => t("请求失败", "request failed"),
+            ProbeOutcome::UnexpectedStatus => t("状态码不符", "unexpected status"),
+            ProbeOutcome::UnexpectedBody => t("正文不符", "unexpected body"),
+            ProbeOutcome::BodyLimit => t("正文过大", "body too large"),
+            ProbeOutcome::InvalidTarget => t("地址无效", "invalid target"),
+        };
+        let status = probe
+            .status
+            .map(|code| format!("HTTP {code} "))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{name} {status}{outcome} ({} ms)",
+            probe.elapsed_ms
+        ));
+    }
+    lines
+}
+
+pub(crate) fn dns_result(probe: &DnsProbeObservation, en: bool) -> String {
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let result = match probe.result {
+        DnsProbeResult::Ok => t("正常", "OK"),
+        DnsProbeResult::Timeout => t("超时", "timeout"),
+        DnsProbeResult::Empty => t("未返回地址", "no addresses"),
+        DnsProbeResult::LookupFailed => t("解析失败", "lookup failed"),
     };
-    update_ipv6_status(&mut health, interface, interfaces, &settings.language);
-    health
+    format!("DNS {result} ({} ms)", probe.elapsed_ms)
+}
+
+// Persist only the observations from this check. A custom URL, expected
+// response body, DNS answers and local/remote IPs can contain private data.
+pub(crate) fn degraded_event(
+    settings: &Settings,
+    health: &HealthStatus,
+) -> (String, serde_json::Value) {
+    let en = settings.language == "en";
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let mut lines = web_results(settings, health, en);
+    let probes = &health.health_probes;
+    if probes.is_empty() {
+        lines.push(t("缺少站点检测结果", "Site results missing").into());
+    }
+    let dns = health.dns_probe.as_ref().map(|probe| {
+        lines.push(dns_result(probe,en));
+        serde_json::json!({"result":probe.result, "elapsed_ms":probe.elapsed_ms, "address_count":probe.addresses})
+    });
+    let ipv6 = match health.ipv6_status {
+        Ipv6Status::Normal | Ipv6Status::GlobalNotPreferred => t("可用", "available"),
+        Ipv6Status::Disabled => t("已停用", "disabled"),
+        Ipv6Status::LinkLocalOnly => t("仅本地链路", "link-local only"),
+        Ipv6Status::GlobalUnreachable => t("未连通", "unreachable"),
+        Ipv6Status::Unknown => t("待确认", "unconfirmed"),
+    };
+    lines.push(format!("IPv6 {ipv6}"));
+    let common = probes
+        .first()
+        .map(|p| p.outcome)
+        .filter(|first| probes.iter().all(|p| p.outcome == *first));
+    let message = format!(
+        "{}{}{}",
+        t("校园网已登录。", "Signed in. "),
+        lines.join(t("。", ". ")),
+        t("。", ".")
+    );
+    (
+        message,
+        serde_json::json!({
+            "checked_at": health.checked_at, "common_outcome": common,
+            "probes": probes, "dns": dns, "ipv6_status": health.ipv6_status,
+        }),
+    )
 }
 
 pub(crate) async fn run_ipv6(
