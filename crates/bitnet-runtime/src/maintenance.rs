@@ -1021,10 +1021,11 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
             change_windows_service_state(false).await?;
         }
         MaintenanceAction::ServiceRemove { purge } => {
-            reboot_required = run(system_plan(
-                "msiexec.exe",
-                &["/x", &service_product()?, "/passive", "/norestart"],
-                900,
+            reboot_required = run(windows_setup::maintenance_plan(
+                windows_setup::Payload::Service,
+                "uninstall",
+                "/x",
+                OsStr::new(&service_product()?),
             )?)
             .await?;
             if purge {
@@ -1032,10 +1033,11 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
             }
         }
         MaintenanceAction::Repair => {
-            reboot_required = run(system_plan(
-                "msiexec.exe",
-                &["/fomus", &service_product()?, "/passive", "/norestart"],
-                900,
+            reboot_required = run(windows_setup::maintenance_plan(
+                windows_setup::Payload::Service,
+                "repair",
+                "/fomus",
+                OsStr::new(&service_product()?),
             )?)
             .await?;
             configure_windows_recovery()?;
@@ -1598,15 +1600,23 @@ struct Plan {
     program: PathBuf,
     args: Vec<OsString>,
     timeout: Duration,
+    #[cfg(windows)]
+    msi: Option<windows_setup::MsiInvocation>,
 }
 fn plan(program: &str, args: &[&str], seconds: u64) -> Plan {
     Plan {
         program: program.into(),
         args: args.iter().map(OsString::from).collect(),
         timeout: Duration::from_secs(seconds),
+        #[cfg(windows)]
+        msi: None,
     }
 }
 async fn run(plan: Plan) -> Result<bool, AppError> {
+    #[cfg(windows)]
+    if let Some(msi) = plan.msi {
+        return msi.run(plan).await;
+    }
     match run_exit_code(plan).await? {
         0 => Ok(false),
         3010 | 1641 => Ok(true),
@@ -1645,6 +1655,10 @@ async fn run_os_tool(plan: Plan, capture: bool) -> Result<(i32, Vec<u8>), AppErr
                 .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin");
         }
         let mut child = command.spawn().map_err(|_| {
+            #[cfg(windows)]
+            if let Some(msi) = plan.msi {
+                return msi.not_started("Could not start Windows Installer");
+            }
             err(
                 ErrorCode::Unavailable,
                 "Could not start the fixed OS maintenance tool",
@@ -1702,10 +1716,12 @@ fn package_plan(package: &Path, scope: Scope) -> Result<Plan, AppError> {
                 "Windows requires an MSI installer",
             ));
         }
-        let mut p = system_plan("msiexec.exe", &["/i"], 900)?;
-        p.args.push(package.as_os_str().into());
-        p.args
-            .extend(["/passive", "/norestart"].map(OsString::from));
+        let component = match scope {
+            Scope::User => windows_setup::Payload::Personal,
+            Scope::System => windows_setup::Payload::Service,
+        };
+        let mut p =
+            windows_setup::maintenance_plan(component, "install", "/i", package.as_os_str())?;
         if scope == Scope::User {
             p.args.push("MSIINSTALLPERUSER=1".into());
         }
@@ -1789,6 +1805,9 @@ fn rollback_packages_plan(packages: &[PathBuf], scope: Scope) -> Result<Plan, Ap
     #[cfg(windows)]
     {
         let mut explicit = base;
+        if let Some(msi) = &mut explicit.msi {
+            msi.action = "rollback";
+        }
         explicit.args.push("BITNET_ALLOW_DOWNGRADE=1".into());
         Ok(explicit)
     }
@@ -2541,6 +2560,9 @@ async fn elevate(scope: Scope, action: MaintenanceAction) -> Result<MaintenanceR
             if action.is_ipv6_maintenance() {
                 return ipv6::elevated_result(&action, code);
             }
+            if let Some(error) = windows_setup::elevated_msi_error(&action, code) {
+                return Err(error);
+            }
             if code != 0 && code != 3010 {
                 return Err(err(ErrorCode::Unavailable, "Elevated maintenance failed"));
             }
@@ -2841,6 +2863,11 @@ mod tests {
         let normal = packages_plan(std::slice::from_ref(&package), Scope::User).unwrap();
         assert!(!normal.args.iter().any(|a| a == "BITNET_ALLOW_DOWNGRADE=1"));
         let rollback = rollback_packages_plan(&[package], Scope::User).unwrap();
+        for (plan, action) in [(&normal, "install"), (&rollback, "rollback")] {
+            assert_eq!(plan.msi.unwrap().action, action);
+            assert!(plan.args.iter().any(|a| a == "MSIFASTINSTALL=1"));
+            assert!(plan.args.iter().any(|a| a == "MSIINSTALLPERUSER=1"));
+        }
         assert!(rollback
             .args
             .iter()

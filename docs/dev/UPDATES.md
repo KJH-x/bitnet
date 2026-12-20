@@ -53,15 +53,47 @@ Windows“停止后台”先禁用服务再停止，因此也阻止 SCM 已排�
 
 ```text
 bitmaint --scope user --action setup-probe [--json|--line]
+bitmaint --scope user --action setup-msi-ready
 bitmaint --scope user --action setup-install --mode user|service [--consent <探测修订>]
+bitmaint --scope user --action setup-remove --mode user|service --consent <探测修订> --interactive
 bitmaint --scope user --action setup-finish --mode user|service --desktop 0|1 --launch 0|1 --autostart 0|1 --start-service 0|1 [--upgrade]
 ```
 
 - `setup-probe` 只读，不需要管理员：返回 `schema_version`、已装版本、组件清单、按角色识别的运行实例和服务状态。`--line` 给安装器单行 `key=value`，`--json` 给结构化结果。
+- `setup-msi-ready` 打开 `Global\_MSIExecute` 并零等待检查，取得所有权后立即释放。空闲返回 0，占用返回 1618，检查失败单独报错。`msiserver` 的运行状态与 `msiexec.exe /V` 进程数均不参与判断。
+- 交互模式在组件或升级确认后检查，占用时可重试或取消。交互和静默模式在解包前复查。维护工具在提权前、提权进程内和关闭客户端前复查。创建桌面快捷方式涉及 MSI，完成页选择该项时也会检查。
 - `setup-install` 在需要管理员时以固定动作请求一次授权，完成后按探测记录恢复原来的图形前端；`--consent` 绑定探测到的修订号，授权期间安装对象变化即拒绝。设置 `BITNET_DATA_DIR` 或 `BITNET_SIMULATE_ONLY` 的模拟环境拒绝执行真实安装。
-- `setup-finish` 只执行完成动作：桌面快捷方式（MSI 的 `DesktopShortcut` 特性）、打开界面、开机自启、启动服务。系统模式下开机自启写服务启动类型，个人模式下写当前用户的登录启动项；升级路径不接受启动、自启或启动服务选项。
+- `setup-finish` 处理快捷方式、开机自启、启动服务和打开界面。系统模式下开机自启写服务启动类型，个人模式下写当前用户的登录启动项。升级路径只接受快捷方式选项。
+- 首装勾选打开界面时，完成动作成功后由发起进程执行一次 `bitnet-tray.exe --show`。UAC 工作进程只返回执行结果。若整个向导已提权，发起进程委托同一用户与会话的非提权 Explorer 启动托盘，委托期限 5 秒。找不到符合条件的桌面时提示手动启动。
+- 安装器核对 GUI 管道服务端所属进程的文件、用户和会话，等待可见 GUI 回应 `PING`，期限 12 秒。启动失败与超时分别通过 `WARN:16` 和 `WARN:32` 提示，保留已完成的安装和首选项，退出码为 0。安装或完成动作本身的错误沿用失败路径。
 - 安装模式来自 `/MODE=user|service` 或模式页；已有安装沿用当前模式。静默安装缺少 `/MODE` 时失败，`/MODE` 与已装模式不一致时拒绝继续。
 - 安装器在替换文件前把旧配置按当前字段白名单规整，并保留原字节作为回退副本；目标引擎确认可用后才清理副本，回退恢复原字节。
+
+### 桌面恢复与卸载
+
+探测修订包含发起者 SID、桌面会话、产品和版本、服务注册与运行状态、引擎 PID 与已核实的客户端进程身份。提权保持原用户及会话。验签暂存后、关闭进程前复核清单。关闭交互程序时等待 5 秒，其他客户端等待 3 秒。超时后按进程创建时间、路径、角色、会话和用户重新核对。其他会话不复用本会话的退出管道。系统服务由 SCM 停止。
+
+升级和失败恢复由发起桌面重建缺失的原有进程。区分个人引擎、仅托盘和可见窗口。个人安装经 UAC 成功后，普通权限的发起方从安装包复核签名和已注册的产品身份，写入当前用户的回退缓存。`WARN:64` 指示该副本写入失败，系统缓存仍可供管理员使用。
+
+`Setup /uninstall` 单独运行，拒绝静默模式和混合参数。向导展示组件版本和进程，默认取消。`setup-remove` 接受固定模式和本次确认的修订，产品代码取自 Windows Installer 的 BitNet 产品族。个人与全局客户端同时注册时，改用各自的卸载入口。系统部署在同一次授权内先移除服务，再移除客户端。配套卸载在关闭进程前暂存与已安装服务精确匹配的已签 MSI。客户端移除失败时，维护工具核对注册状态，按需重装服务并恢复启动策略和运行状态。失败记录进入恢复日志。个人部署保留独立安装的系统后台。卸载成功后保留数据，跳过桌面恢复。
+
+### Windows Installer 事务与日志
+
+三个 MSI 的 Property 表都设置 [`MSIFASTINSTALL=1`](https://learn.microsoft.com/en-us/windows/win32/msi/msifastinstall)，保留 MSI 事务回滚。维护工具的 `/i` 和 `/x` 同步传入该属性。[`/fomus` 修复](https://learn.microsoft.com/en-us/windows/win32/msi/command-line-options) 从已缓存包读取属性。旧版本直接从 Windows 设置发起卸载或修复时，沿用旧包的行为。
+
+[执行互斥量](https://learn.microsoft.com/en-us/windows/win32/msi/-msiexecute-mutex) 反映检查时刻。执行阶段返回 1618 时，跳过被拒绝步骤的包回退，按已执行步骤恢复。已停止的原后台单独恢复。其他 MSI 执行失败按可能写入处理。恢复成功后保留原始失败原因，恢复未完成时提示首个失败步骤并保留暂存目录。
+
+每条由 `bitmaint` 启动的 MSI 命令单独写 `/L*v` 日志。文件名含毫秒时间戳、进程 ID、序号、组件与动作。提权任务写 `%ProgramData%\BitNetMaintenance\logs`，个人任务写 `%LOCALAPPDATA%\BitNet\maintenance\logs`。`recovery-<时间戳>-<进程号>.json` 记录触发错误、恢复结果、保留目录及各步骤结果。普通维护的提权子进程用退出码高位 `0x4d53` 标识 MSI 失败，低 16 位保留错误码。Setup 单独区分预检拒绝、执行阶段 1618 和完成警告，错误文本仅用于显示。
+
+### Windows Setup 中断恢复
+
+GUI 与托盘的退出请求和安装事务共用一个 Tokio 运行时。进程退出并复核后，安装器检查个人设置，再处理服务的停止、替换和启动。系统后台 MSI 独立于客户端提交。若只有后台已经升级，下次运行 Setup 会依照各自的 MSI 注册信息选择回退来源。
+
+旧包按签名、UpgradeCode、ProductCode 和 ProductVersion 校验。跳过不匹配的候选后继续检查其他副本。修复同一产品时，允许复用本次已验签且身份完全匹配的 MSI。仅有不匹配的旧包时允许继续，缺少可信副本的已装组件在失败时保留现场，避免误走首次安装的卸载逻辑。完全缺少旧包且无同版本替代时仍在预检停止。新包验签或产品检查失败会中止安装。
+
+中断记录与原配置一致时可接续原事务。重装、已切换版本或当前设置已变更时，先校验版本关系和当前配置，再将中断记录保存在 `.settings.setup-interrupted-<版本>-<SHA256>.json`。引擎自动清理仅覆盖已完成的设置备份。缺失或损坏的当前设置、版本冲突与备份损坏会阻止覆盖。
+
+提权进程通过退出码传递完成警告，外层维护工具返回成功。NSIS 使用 `--nsis` 在完成页区分客户端、后台、回退受限和中断备份提示。含中文的错误消息按 UTF-16 码元编码为 ASCII 传递，规避本机代码页差异。
 
 ## Windows 离线服务安装链
 

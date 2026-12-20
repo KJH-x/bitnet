@@ -1,11 +1,11 @@
 use super::{
     change_windows_service_state, configure_windows_recovery, copy_bounded, err, program_data,
     reject_links, run_exit_code, secure_directory, sibling, system_plan, updates, wide,
-    windows_autostart, Staging,
+    windows_autostart, Plan, Staging,
 };
 use bitnet_core::{AppError, ErrorCode, Scope};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     path::{Path, PathBuf},
     ptr,
 };
@@ -30,14 +30,14 @@ impl Drop for MsiHandle {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PackageIdentity {
     pub family: String,
     pub product: String,
     pub version: String,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub enum Payload {
     Personal,
     Machine,
@@ -101,14 +101,84 @@ fn package_identity(path: &Path) -> Result<PackageIdentity, AppError> {
 }
 
 pub struct SetupStage(Staging, Scope);
+#[derive(Clone)]
 pub struct VerifiedPackage {
     path: PathBuf,
+    payload: Payload,
     pub identity: PackageIdentity,
+}
+
+/// An installed component may have only stale rollback sources. Keep this
+/// distinct from a fresh install, whose rollback may uninstall the new MSI.
+pub struct PreviousPackage {
+    pub usable: Option<VerifiedPackage>,
+    pub skipped_mismatch: bool,
+}
+
+impl PackageIdentity {
+    fn matches(&self, expected: &Self) -> bool {
+        self.family.eq_ignore_ascii_case(&expected.family)
+            && self.product.eq_ignore_ascii_case(&expected.product)
+            && self.version == expected.version
+    }
+}
+
+fn choose_previous(
+    sources: impl IntoIterator<Item = PathBuf>,
+    expected: &PackageIdentity,
+    replacement: Option<&VerifiedPackage>,
+    mut stage: impl FnMut(usize, &Path) -> Result<Option<VerifiedPackage>, AppError>,
+) -> Result<PreviousPackage, AppError> {
+    let mut skipped_mismatch = false;
+    for (index, path) in sources.into_iter().enumerate() {
+        if let Some(package) = stage(index, &path)? {
+            if package.identity.matches(expected) {
+                return Ok(PreviousPackage {
+                    usable: Some(package),
+                    skipped_mismatch,
+                });
+            }
+        }
+        skipped_mismatch = true;
+    }
+    // A retry after the service MSI committed can reuse the verified incoming
+    // MSI for that exact installed product even if setup-current is stale.
+    let usable = replacement
+        .filter(|msi| msi.identity.matches(expected))
+        .cloned();
+    if usable.is_none() && !skipped_mismatch {
+        return Err(failed(
+            "A signed previous BitNet MSI is missing from the rollback directory",
+        ));
+    }
+    Ok(PreviousPackage {
+        usable,
+        skipped_mismatch,
+    })
+}
+
+/// Older elevated personal installs only populated the administrator cache.
+/// This is an elevation hint. SetupStage still verifies every selected source.
+pub fn personal_rollback_available() -> Result<bool, AppError> {
+    let name = Payload::Personal.filename();
+    Ok([
+        sibling(&format!("rollback/{name}"))?,
+        bitnet_platform::paths(Scope::User)?
+            .data_dir
+            .join("maintenance/setup-current")
+            .join(name),
+    ]
+    .iter()
+    .any(|p| p.is_file() && p.with_extension("msi.minisig").is_file()))
 }
 
 impl SetupStage {
     pub fn new(scope: Scope) -> Result<Self, AppError> {
         Staging::new(scope).map(|stage| Self(stage, scope))
+    }
+
+    pub fn recovery_directory(&self) -> &Path {
+        &self.0.directory
     }
 
     pub fn retain_for_recovery(mut self) {
@@ -119,34 +189,56 @@ impl SetupStage {
     /// material is verified by the build's existing offline trust root.
     pub fn next(&self, payload: Payload) -> Result<VerifiedPackage, AppError> {
         let source = sibling(payload.filename())?;
-        self.stage(&source, &format!("new-{}", payload.filename()))
+        self.stage(payload, &source, &format!("new-{}", payload.filename()))?
+            .ok_or_else(|| {
+                err(
+                    ErrorCode::PermissionDenied,
+                    "The incoming BitNet MSI failed signature verification. Download Setup again.",
+                )
+            })
     }
 
     pub fn previous(
         &self,
         payload: Payload,
         fallback: Option<&Path>,
-    ) -> Result<VerifiedPackage, AppError> {
+        expected: &PackageIdentity,
+        replacement: Option<&VerifiedPackage>,
+    ) -> Result<PreviousPackage, AppError> {
         let bundled = sibling(&format!("rollback/{}", payload.filename()))?;
         let cache = self.0.root.join("setup-current").join(payload.filename());
         let personal_cache = bitnet_platform::paths(Scope::User)?
             .data_dir
             .join("maintenance/setup-current")
             .join(payload.filename());
-        let source = if bundled.is_file() {
-            bundled
-        } else if cache.is_file() {
-            cache
-        } else if matches!(payload, Payload::Personal) && personal_cache.is_file() {
-            personal_cache
-        } else if let Some(fallback) = fallback.filter(|path| path.is_file()) {
-            fallback.to_path_buf()
-        } else {
-            return Err(failed(
-                "A signed previous BitNet MSI is missing from the rollback directory",
-            ));
-        };
-        self.stage(&source, &format!("old-{}", payload.filename()))
+        let mut sources = Vec::new();
+        for path in [
+            Some(bundled),
+            Some(cache),
+            matches!(payload, Payload::Personal).then_some(personal_cache),
+            fallback.map(Path::to_path_buf),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if sources.contains(&path) {
+                continue;
+            }
+            reject_links(&path)?;
+            if path
+                .try_exists()
+                .map_err(|_| failed("Could not inspect the previous MSI"))?
+            {
+                sources.push(path);
+            }
+        }
+        choose_previous(sources, expected, replacement, |index, path| {
+            self.stage(
+                payload,
+                path,
+                &format!("old-{index}-{}", payload.filename()),
+            )
+        })
     }
 
     pub fn cache_current(
@@ -181,87 +273,104 @@ impl SetupStage {
         updates::verify_offline_package(&target)
     }
 
-    fn stage(&self, source: &Path, name: &str) -> Result<VerifiedPackage, AppError> {
+    fn stage(
+        &self,
+        payload: Payload,
+        source: &Path,
+        name: &str,
+    ) -> Result<Option<VerifiedPackage>, AppError> {
         reject_links(source)?;
         let target = self.0.directory.join(name);
         copy_bounded(source, &target)?;
-        let signature = updates::read_small_file(&source.with_extension("msi.minisig"), 8192)?;
+        let source_signature = source.with_extension("msi.minisig");
+        reject_links(&source_signature)?;
+        let signature = updates::read_small_file(&source_signature, updates::MAX_SIGNATURE_BYTES)?;
         let target_signature = target.with_extension("msi.minisig");
         std::io::Write::write_all(&mut updates::create_file(&target_signature)?, &signature)
             .map_err(|_| failed("Could not stage the MSI signature"))?;
-        updates::verify_offline_package(&target)?;
+        if let Err(error) = updates::verify_offline_package(&target) {
+            if error.code == ErrorCode::PermissionDenied {
+                // No invalid MSI may reach the Windows Installer database API.
+                return Ok(None);
+            }
+            return Err(error);
+        }
         let identity = package_identity(&target)?;
-        Ok(VerifiedPackage {
+        Ok(Some(VerifiedPackage {
             path: target,
+            payload,
             identity,
-        })
+        }))
     }
 }
 
 #[derive(Clone, Copy)]
 pub enum InstallOperation {
-    Install { defer_service_start: bool },
-    Repair { defer_service_start: bool },
+    Install,
+    Repair,
     Rollback,
+}
+
+fn install_args(payload: Payload, operation: InstallOperation, path: &Path) -> Vec<OsString> {
+    let mut args = vec![OsString::from("/i"), path.as_os_str().into()];
+    match operation {
+        InstallOperation::Install => {}
+        InstallOperation::Repair => {
+            args.extend(["REINSTALL=ALL", "REINSTALLMODE=vomus"].map(OsString::from));
+        }
+        InstallOperation::Rollback => args.push("BITNET_ALLOW_DOWNGRADE=1".into()),
+    }
+    // Only the transaction owner knows whether the service was running.
+    // Apply its original policy before any start, including rollback.
+    if matches!(payload, Payload::Service) {
+        args.push("BITNET_SETUP_DEFER_START=1".into());
+    }
+    args
 }
 
 pub async fn install(
     package: &VerifiedPackage,
     operation: InstallOperation,
 ) -> Result<(), AppError> {
-    let mut args = vec![OsString::from("/i"), package.path.as_os_str().into()];
-    let properties: &[&str] = match operation {
-        InstallOperation::Install {
-            defer_service_start,
-        } => {
-            if defer_service_start {
-                &["BITNET_SETUP_DEFER_START=1"][..]
-            } else {
-                &[]
-            }
-        }
-        InstallOperation::Repair {
-            defer_service_start,
-        } => {
-            if defer_service_start {
-                &[
-                    "REINSTALL=ALL",
-                    "REINSTALLMODE=vomus",
-                    "BITNET_SETUP_DEFER_START=1",
-                ]
-            } else {
-                &["REINSTALL=ALL", "REINSTALLMODE=vomus"]
-            }
-        }
-        InstallOperation::Rollback => &["BITNET_ALLOW_DOWNGRADE=1"],
+    let args = install_args(package.payload, operation, &package.path);
+    let action = match operation {
+        InstallOperation::Install => "install",
+        InstallOperation::Repair => "repair",
+        InstallOperation::Rollback => "rollback",
     };
-    args.extend(properties.iter().map(OsString::from));
-    msi(args).await
+    msi(package.payload, action, args).await
 }
 
-pub async fn uninstall(product_code: &str) -> Result<(), AppError> {
-    if !is_msi_guid(product_code) {
-        return Err(err(
-            ErrorCode::InvalidInput,
-            "Invalid MSI product identifier",
-        ));
-    }
-    msi(vec!["/x".into(), product_code.into()]).await
-}
-
-pub async fn add_desktop_shortcut(product_code: &str) -> Result<(), AppError> {
-    if !is_msi_guid(product_code) {
-        return Err(err(
-            ErrorCode::InvalidInput,
-            "Invalid MSI product identifier",
-        ));
-    }
-    msi(vec![
-        "/i".into(),
-        product_code.into(),
-        "ADDLOCAL=DesktopShortcut".into(),
-    ])
+pub async fn uninstall(product_code: &str, payload: Payload) -> Result<(), AppError> {
+    msi(
+        payload,
+        "uninstall",
+        vec!["/x".into(), checked_product(product_code)?],
+    )
     .await
+}
+
+pub async fn add_desktop_shortcut(product_code: &str, payload: Payload) -> Result<(), AppError> {
+    msi(
+        payload,
+        "shortcut",
+        vec![
+            "/i".into(),
+            checked_product(product_code)?,
+            "ADDLOCAL=DesktopShortcut".into(),
+        ],
+    )
+    .await
+}
+
+fn checked_product(product_code: &str) -> Result<OsString, AppError> {
+    if !is_msi_guid(product_code) {
+        return Err(err(
+            ErrorCode::InvalidInput,
+            "MSI not started (invalid product identifier)",
+        ));
+    }
+    Ok(product_code.into())
 }
 
 fn is_msi_guid(code: &str) -> bool {
@@ -275,24 +384,231 @@ fn is_msi_guid(code: &str) -> bool {
         })
 }
 
-async fn msi(mut args: Vec<OsString>) -> Result<(), AppError> {
-    args.extend(
-        [
-            "/qn",
-            "/norestart",
-            "REBOOT=ReallySuppress",
-            "MSIRESTARTMANAGERCONTROL=DisableShutdown",
-            "MSIDISABLERMRESTART=1",
-        ]
-        .map(OsString::from),
-    );
-    let mut command = system_plan("msiexec.exe", &[], 900)?;
-    command.args = args;
-    match run_exit_code(command).await? {
-        0 => Ok(()),
-        3010 | 1641 => Err(failed("Windows Installer reported pending filesystem changes. Setup cannot verify this operation without a restart")),
-        _ => Err(failed("Windows Installer did not complete the BitNet operation")),
+// Keep MSI details across the shared Plan runner without interpreting output
+// from a subprocess. Raw property lists and command lines stay out of AppError.
+#[derive(Clone, Copy)]
+pub(super) struct MsiInvocation {
+    payload: Payload,
+    pub(super) action: &'static str,
+    setup: bool,
+}
+
+const NOT_STARTED: &str = "MSI not started ";
+const BUSY: i32 = 1618;
+
+pub fn msi_not_started(error: &AppError) -> bool {
+    error.message.starts_with(NOT_STARTED)
+}
+
+pub fn is_msi_busy(error: &AppError) -> bool {
+    error.code == ErrorCode::Busy && error.message.starts_with("MSI 1618 ")
+}
+
+/// The directory must survive deletion of the MSI stage. In particular, an
+/// elevated migration of a user package must never log to a user-selected path.
+pub fn msi_log_directory() -> Result<PathBuf, AppError> {
+    let elevated = bitnet_platform::service::is_admin();
+    let root = if elevated {
+        program_data()?.join("BitNetMaintenance")
+    } else {
+        bitnet_platform::paths(Scope::User)?
+            .data_dir
+            .join("maintenance")
+    };
+    secure_directory(&root, elevated)?;
+    let logs = root.join("logs");
+    secure_directory(&logs, elevated)?;
+    Ok(logs)
+}
+
+impl MsiInvocation {
+    pub(super) fn not_started(self, reason: &str) -> AppError {
+        AppError::new(
+            ErrorCode::Unavailable,
+            format!(
+                "{NOT_STARTED}({}, {}). {reason}",
+                self.payload.filename(),
+                self.action
+            ),
+        )
     }
+
+    fn plan(self, mut args: Vec<OsString>) -> Result<Plan, AppError> {
+        let mut command = system_plan("msiexec.exe", &[], 900)
+            .map_err(|error| self.not_started(&error.message))?;
+        if self.setup {
+            args.extend(
+                [
+                    "/qn",
+                    "/norestart",
+                    "REBOOT=ReallySuppress",
+                    "MSIRESTARTMANAGERCONTROL=DisableShutdown",
+                    "MSIDISABLERMRESTART=1",
+                ]
+                .map(OsString::from),
+            );
+        } else {
+            args.extend(["/passive", "/norestart"].map(OsString::from));
+        }
+        // /f ignores command-line properties. The MSI Property table covers
+        // native repair and direct removal through Windows Settings.
+        if args[0] != "/fomus" {
+            args.push("MSIFASTINSTALL=1".into());
+        }
+        command.msi = Some(self);
+        command.args = args;
+        Ok(command)
+    }
+
+    fn add_log(self, plan: &mut Plan, directory: &Path) -> Result<PathBuf, AppError> {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let path = directory.join(format!(
+            "{}-{}-{}-{}-{}.log",
+            bitnet_core::now_ms(),
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed),
+            self.payload.filename(),
+            self.action
+        ));
+        // Reserve with CREATE_NEW under the private ACL before handing the
+        // path to Windows Installer. Keep it as a separate argv element.
+        drop(updates::create_file(&path)?);
+        plan.args.push("/L*v".into());
+        plan.args.push(path.as_os_str().into());
+        Ok(path)
+    }
+
+    pub(super) async fn run(self, mut command: Plan) -> Result<bool, AppError> {
+        let log = msi_log_directory()
+            .and_then(|dir| self.add_log(&mut command, &dir))
+            .map_err(|e| self.not_started(&e.message))?;
+        let code = run_exit_code(command).await.map_err(|mut e| {
+            if !msi_not_started(&e) {
+                e.message = format!(
+                    "MSI ({}, {}). {}. Log: {}",
+                    self.payload.filename(),
+                    self.action,
+                    e.message,
+                    log.display()
+                );
+            }
+            e
+        })?;
+        self.outcome(code, &log)
+    }
+
+    fn outcome(self, code: i32, log: &Path) -> Result<bool, AppError> {
+        if code == 0 {
+            return Ok(false);
+        }
+        if matches!(code, 3010 | 1641) && !self.setup {
+            return Ok(true);
+        }
+        let (kind, reason) = msi_failure(code);
+        Err(AppError::new(
+            kind,
+            format!(
+                "MSI {code} ({}, {}). {reason} Log: {}",
+                self.payload.filename(),
+                self.action,
+                log.display()
+            ),
+        ))
+    }
+}
+
+fn msi_failure(code: i32) -> (ErrorCode, &'static str) {
+    match code {
+        3010 | 1641 => (
+            ErrorCode::Unavailable,
+            "Restart Windows before verifying this operation.",
+        ),
+        BUSY => (
+            ErrorCode::Busy,
+            "Another installation is in progress. Wait for it to finish, then retry.",
+        ),
+        1602 => (ErrorCode::Cancelled, "Installation cancelled."),
+        _ => (
+            ErrorCode::Unavailable,
+            "Windows Installer did not complete this operation.",
+        ),
+    }
+}
+
+// The UAC helper has no inherited handles to the caller. Use an "MS" tag
+// distinct from normal CLI exit codes and preserve the 16-bit MSI error.
+const ELEVATED_MSI: u32 = 0x4d53_0000;
+
+pub fn elevated_msi_exit(error: &AppError) -> Option<i32> {
+    let (code, _) = error
+        .message
+        .strip_prefix("MSI ")?
+        .split_once(" (Service.msi, ")?;
+    let code = code.parse::<u16>().ok()?;
+    if matches!(code, 0 | 3010 | 1641) || !error.message.contains(" Log: ") {
+        return None;
+    }
+    Some((ELEVATED_MSI | u32::from(code)) as i32)
+}
+
+pub(super) fn elevated_msi_error(
+    action: &super::MaintenanceAction,
+    status: u32,
+) -> Option<AppError> {
+    use super::MaintenanceAction::*;
+    if status & 0xffff_0000 != ELEVATED_MSI {
+        return None;
+    }
+    let code = (status & 0xffff) as i32;
+    if matches!(code, 0 | 3010 | 1641) {
+        return None;
+    }
+    let operation = match action {
+        ServiceInstall | InstallUpdate | InstallCheckedUpdate { .. } => "install",
+        ServiceRemove { .. } => "uninstall",
+        Repair => "repair",
+        RollbackUpdate => "rollback",
+        _ => return None,
+    };
+    // This process is not elevated. Never create directories or modify
+    // permissions while reporting an error from the privileged helper.
+    let logs = program_data()
+        .unwrap_or_else(|_| PathBuf::from("%ProgramData%"))
+        .join("BitNetMaintenance")
+        .join("logs");
+    let (kind, reason) = msi_failure(code);
+    Some(AppError::new(
+        kind,
+        format!(
+            "MSI {code} (Service.msi, {operation}). {reason} Log directory: {}",
+            logs.display()
+        ),
+    ))
+}
+
+pub(super) fn maintenance_plan(
+    payload: Payload,
+    action: &'static str,
+    switch: &str,
+    target: &OsStr,
+) -> Result<Plan, AppError> {
+    MsiInvocation {
+        payload,
+        action,
+        setup: false,
+    }
+    .plan(vec![switch.into(), target.into()])
+}
+
+async fn msi(payload: Payload, action: &'static str, args: Vec<OsString>) -> Result<(), AppError> {
+    let command = MsiInvocation {
+        payload,
+        action,
+        setup: true,
+    }
+    .plan(args)?;
+    super::run(command).await.map(|_| ())
 }
 
 pub fn service_data_directory() -> Result<PathBuf, AppError> {
@@ -477,6 +793,26 @@ impl ServiceStartup {
         })
     }
 
+    fn before_transition(&self, running: bool) -> Self {
+        if running && self.kind == SERVICE_DISABLED {
+            // SCM accepts a running service whose *next* start is disabled.
+            Self::chosen(false)
+        } else {
+            *self
+        }
+    }
+
+    pub async fn restore(self, running: bool) -> Result<(), AppError> {
+        let initial = self.before_transition(running);
+        initial.apply()?;
+        let outcome = set_service_running(running).await;
+        if initial.kind != self.kind {
+            // Restore disabled even when the start request failed.
+            self.apply()?;
+        }
+        outcome
+    }
+
     pub fn apply(self) -> Result<(), AppError> {
         let service = service_handle(SERVICE_CHANGE_CONFIG)?;
         if unsafe {
@@ -525,6 +861,338 @@ pub fn set_service_recovery() -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restore_can_start_a_previously_running_disabled_service() {
+        for kind in [SERVICE_AUTO_START, SERVICE_DEMAND_START, SERVICE_DISABLED] {
+            let saved = ServiceStartup {
+                kind,
+                delayed: kind == SERVICE_AUTO_START,
+            };
+            assert_eq!(saved.before_transition(false).kind, kind);
+            let initial = saved.before_transition(true);
+            assert_eq!(initial.delayed, saved.delayed);
+            assert_eq!(
+                initial.kind,
+                if kind == SERVICE_DISABLED {
+                    SERVICE_DEMAND_START
+                } else {
+                    kind
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn only_the_setup_owner_may_restart_a_service_even_after_rollback() {
+        for payload in [Payload::Personal, Payload::Machine, Payload::Service] {
+            for action in [
+                InstallOperation::Install,
+                InstallOperation::Repair,
+                InstallOperation::Rollback,
+            ] {
+                let args = install_args(payload, action, Path::new(payload.filename()));
+                let has = |s: &str| args.iter().any(|arg| arg == s);
+                assert_eq!(
+                    has("BITNET_SETUP_DEFER_START=1"),
+                    matches!(payload, Payload::Service)
+                );
+                assert_eq!(
+                    has("REINSTALL=ALL"),
+                    matches!(action, InstallOperation::Repair)
+                );
+                assert_eq!(
+                    has("BITNET_ALLOW_DOWNGRADE=1"),
+                    matches!(action, InstallOperation::Rollback)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn both_msi_sources_set_the_fast_install_property() {
+        for source in [
+            include_str!("../../../../installers/windows/Service.wxs"),
+            include_str!("../../../../installers/windows/Client.wxs"),
+        ] {
+            assert_eq!(
+                source
+                    .matches(r#"<Property Id="MSIFASTINSTALL" Value="1""#)
+                    .count(),
+                1
+            );
+            assert!(!source.contains("DISABLEROLLBACK"));
+        }
+    }
+
+    #[test]
+    fn setup_reserves_distinct_verbose_logs_and_keeps_paths_intact() {
+        let dir = super::super::tests::directory();
+        let logs = dir.0.join("logs with spaces");
+        secure_directory(&logs, false).unwrap();
+        secure_directory(&logs, false).unwrap();
+        let invocation = MsiInvocation {
+            payload: Payload::Machine,
+            action: "install",
+            setup: true,
+        };
+        let mut paths = Vec::new();
+        for _ in 0..2 {
+            let mut cmd = invocation
+                .plan(vec!["/i".into(), "machine package.msi".into()])
+                .unwrap();
+            let path = invocation.add_log(&mut cmd, &logs).unwrap();
+            assert_eq!(path.parent(), Some(logs.as_path()));
+            assert!(path.is_file());
+            assert!(path
+                .to_string_lossy()
+                .ends_with("-ClientMachine.msi-install.log"));
+            assert_eq!(cmd.args[1], "machine package.msi");
+            for flag in [
+                "/qn",
+                "/norestart",
+                "MSIFASTINSTALL=1",
+                "REBOOT=ReallySuppress",
+                "/L*v",
+            ] {
+                assert_eq!(cmd.args.iter().filter(|a| *a == flag).count(), 1);
+            }
+            assert_eq!(cmd.args.last().unwrap(), path.as_os_str());
+            paths.push(path);
+        }
+        assert_ne!(paths[0], paths[1]);
+    }
+
+    #[test]
+    fn native_repair_uses_the_property_table_and_no_command_line_properties() {
+        let product = OsStr::new("{A15D7695-F2DE-4C62-B2C7-C7791F7A94EB}");
+        for (action, switch) in [("uninstall", "/x"), ("repair", "/fomus")] {
+            let cmd = maintenance_plan(Payload::Service, action, switch, product).unwrap();
+            assert_eq!(cmd.args[0], switch);
+            assert_eq!(cmd.args[1], product);
+            assert!(cmd.args.iter().any(|arg| arg == "/passive"));
+            assert!(cmd.args.iter().any(|arg| arg == "/norestart"));
+            assert_eq!(
+                cmd.args.iter().any(|arg| arg == "MSIFASTINSTALL=1"),
+                switch == "/x"
+            );
+            assert_eq!(cmd.msi.unwrap().action, action);
+        }
+    }
+
+    #[test]
+    fn msi_outcomes_keep_exit_code_context_and_separate_retry_conditions() {
+        let invocation = MsiInvocation {
+            payload: Payload::Service,
+            action: "rollback",
+            setup: true,
+        };
+        let log = Path::new(r"C:\protected logs\service.log");
+        assert!(!invocation.outcome(0, log).unwrap());
+        for (code, kind) in [
+            (1618, ErrorCode::Busy),
+            (1602, ErrorCode::Cancelled),
+            (1603, ErrorCode::Unavailable),
+            (1641, ErrorCode::Unavailable),
+            (3010, ErrorCode::Unavailable),
+        ] {
+            let error = invocation.outcome(code, log).unwrap_err();
+            assert_eq!(error.code, kind);
+            assert!(error
+                .message
+                .starts_with(&format!("MSI {code} (Service.msi, rollback).")));
+            assert!(error.message.ends_with(&format!("Log: {}", log.display())));
+            assert_eq!(is_msi_busy(&error), code == 1618);
+            assert!(!msi_not_started(&error));
+        }
+        let maintenance = MsiInvocation {
+            setup: false,
+            ..invocation
+        };
+        for code in [1641, 3010] {
+            assert!(maintenance.outcome(code, log).unwrap());
+        }
+        assert!(!is_msi_busy(&err(ErrorCode::Busy, "maintenance lock")));
+        assert!(!msi_not_started(&err(
+            ErrorCode::InvalidInput,
+            "unrelated input"
+        )));
+        assert!(msi_not_started(&checked_product("invalid").unwrap_err()));
+    }
+
+    #[test]
+    fn only_tagged_msi_failures_cross_the_uac_process_boundary() {
+        use super::super::MaintenanceAction::*;
+        let log = Path::new(r"C:\fixture\service.log");
+        for (action, operation, code) in [
+            (ServiceInstall, "install", 1618),
+            (ServiceRemove { purge: false }, "uninstall", 1602),
+            (InstallUpdate, "install", 1603),
+            (Repair, "repair", 1612),
+            (RollbackUpdate, "rollback", 1625),
+        ] {
+            let invocation = MsiInvocation {
+                payload: Payload::Service,
+                action: operation,
+                setup: false,
+            };
+            let failure = invocation.outcome(code, log).unwrap_err();
+            let status = elevated_msi_exit(&failure).unwrap() as u32;
+            assert_ne!(status, code as u32);
+            let reported = elevated_msi_error(&action, status).unwrap();
+            assert_eq!(reported.code, failure.code);
+            assert_eq!(is_msi_busy(&reported), code == 1618);
+            assert!(reported
+                .message
+                .starts_with(&format!("MSI {code} (Service.msi, {operation}).")));
+            assert!(reported.message.ends_with(r"BitNetMaintenance\logs"));
+            assert!(elevated_msi_error(&FlushDnsCache, status).is_none());
+            assert!(elevated_msi_error(&ServiceStart, status).is_none());
+            assert!(elevated_msi_exit(&invocation.not_started("test")).is_none());
+        }
+        for other in [
+            0,
+            1,
+            5,
+            1618,
+            3010,
+            ELEVATED_MSI,
+            ELEVATED_MSI | 3010,
+            u32::MAX,
+        ] {
+            assert!(elevated_msi_error(&Repair, other).is_none());
+        }
+        assert!(elevated_msi_exit(&err(ErrorCode::Busy, "maintenance lock")).is_none());
+    }
+
+    #[tokio::test]
+    async fn an_msi_spawn_failure_is_distinct_from_a_failed_install() {
+        let dir = super::super::tests::directory();
+        let mut cmd =
+            maintenance_plan(Payload::Personal, "uninstall", "/x", OsStr::new("fixture")).unwrap();
+        cmd.program = dir.0.join("absent.exe");
+        let error = run_exit_code(cmd).await.unwrap_err();
+        assert!(msi_not_started(&error));
+        assert!(!is_msi_busy(&error));
+        assert!(error.message.contains("Client.msi, uninstall"));
+    }
+
+    fn fixture(version: &str) -> VerifiedPackage {
+        VerifiedPackage {
+            path: PathBuf::from(format!("service-{version}.msi")),
+            payload: Payload::Service,
+            identity: PackageIdentity {
+                family: "{7FBA8135-7341-4F91-A39E-615190032EA2}".into(),
+                product: format!("product-{version}"),
+                version: version.into(),
+            },
+        }
+    }
+
+    #[test]
+    fn stale_service_cache_after_partial_install_uses_verified_same_product() {
+        let installed = fixture("0.3.3");
+        let stale = fixture("0.3.2");
+        let result = choose_previous(
+            [stale.path.clone()],
+            &installed.identity,
+            Some(&installed),
+            |_, _| Ok(Some(stale.clone())),
+        )
+        .unwrap();
+        assert!(result.skipped_mismatch);
+        assert_eq!(result.usable.unwrap().path, installed.path);
+    }
+
+    #[test]
+    fn invalid_previous_packages_are_never_selected_or_confused_with_fresh_installs() {
+        let old = fixture("0.3.2");
+        let new = fixture("0.3.3");
+        let mut wrong_scope = old.clone();
+        wrong_scope.identity.family = "other".into();
+        let mut wrong_product = old.clone();
+        wrong_product.identity.product = "other".into();
+        let mut wrong_version = old.clone();
+        wrong_version.identity.version = "0.3.1".into();
+        for candidate in [
+            None,
+            Some(wrong_scope),
+            Some(wrong_product),
+            Some(wrong_version),
+        ] {
+            let result = choose_previous([old.path.clone()], &old.identity, Some(&new), |_, _| {
+                Ok(candidate.clone())
+            })
+            .unwrap();
+            assert!(result.skipped_mismatch && result.usable.is_none());
+        }
+        let recovered = choose_previous(
+            [new.path.clone(), old.path.clone()],
+            &old.identity,
+            None,
+            |index, _| Ok((index == 1).then(|| old.clone())),
+        )
+        .unwrap();
+        assert!(recovered.skipped_mismatch);
+        assert_eq!(recovered.usable.unwrap().path, old.path);
+        assert!(choose_previous([], &old.identity, Some(&new), |_, _| unreachable!()).is_err());
+        assert!(
+            choose_previous([old.path.clone()], &old.identity, None, |_, _| Err(failed(
+                "I/O failure"
+            )))
+            .is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "requires two locally signed service MSI fixtures and an isolated BITNET_DATA_DIR"]
+    fn signed_setup_retry_stages_only_the_installed_service_version() {
+        let data = std::env::var_os("BITNET_DATA_DIR").expect("isolated test directory");
+        assert!(Path::new(&data).is_absolute());
+        let paths = std::env::var_os("BITNET_TEST_SETUP_MSIS").unwrap();
+        let inputs: Vec<_> = std::env::split_paths(&paths).collect();
+        let [old, new] = inputs.as_slice() else {
+            panic!("expected old and new service MSI paths")
+        };
+        let stage = SetupStage::new(Scope::User).unwrap();
+        let installed = stage
+            .stage(Payload::Service, new, "incoming.msi")
+            .unwrap()
+            .unwrap();
+        let cached = stage
+            .stage(Payload::Service, old, "cache.msi")
+            .unwrap()
+            .unwrap();
+        assert_ne!(cached.identity.product, installed.identity.product);
+        assert_eq!(cached.identity.family, installed.identity.family);
+        assert_ne!(cached.identity.version, installed.identity.version);
+        let dir = &stage.0.directory;
+        let mismatch = dir.join("mismatch.msi");
+        std::fs::copy(old, &mismatch).unwrap();
+        std::fs::copy(
+            new.with_extension("msi.minisig"),
+            mismatch.with_extension("msi.minisig"),
+        )
+        .unwrap();
+        assert!(stage
+            .stage(Payload::Service, &mismatch, "bad.msi")
+            .unwrap()
+            .is_none());
+        let mut count = 0;
+        let result = choose_previous(
+            [mismatch, old.clone(), new.clone()],
+            &installed.identity,
+            None,
+            |index, path| {
+                count += 1;
+                stage.stage(Payload::Service, path, &format!("candidate-{index}.msi"))
+            },
+        )
+        .unwrap();
+        assert_eq!(count, 3);
+        assert!(result.skipped_mismatch);
+        assert_eq!(result.usable.unwrap().identity, installed.identity);
+    }
 
     #[test]
     fn windows_installer_arguments_accept_only_exact_product_ids() {

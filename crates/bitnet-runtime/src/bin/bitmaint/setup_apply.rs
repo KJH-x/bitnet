@@ -1,12 +1,15 @@
 use super::{
+    setup_msi,
     setup_probe::{self, approved_roots, unavailable, Inventory, Package, Product},
     setup_processes::{self, ApprovedRoot, ExitState, Role, RootKind},
+    setup_recovery::{Changes, Recovery},
 };
 use bitnet_core::{AppError, Command, ErrorCode, Scope, APP_VERSION};
 use bitnet_runtime::{
     client::Client,
     maintenance::windows_setup::{
-        self, InstallOperation, Payload, ServiceStartup, SetupStage, UserStartup, VerifiedPackage,
+        self, InstallOperation, PackageIdentity, Payload, PreviousPackage, ServiceStartup,
+        SetupStage, UserStartup, VerifiedPackage,
     },
     persistence::{mark_setup_settings_complete, prepare_setup_settings, SetupSettingsBackup},
 };
@@ -31,6 +34,9 @@ use windows_sys::Win32::{
         WindowsAndMessaging::SW_HIDE,
     },
 };
+
+#[path = "setup_remove.rs"]
+mod remove;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
@@ -65,20 +71,105 @@ struct Finish {
 
 enum Operation {
     Install { consent: Option<String> },
+    Remove { consent: String },
     Finish(Finish),
 }
 
-pub(super) fn parse_and_run(args: &[String]) -> Option<Result<(), AppError>> {
+// Process exit codes are the authenticated result channel from the UAC worker.
+// Reserve a narrow success-with-warnings range, separate from MSI and Win32 errors.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(super) struct Warnings(u32);
+
+impl Warnings {
+    const CLIENT: u32 = 1;
+    const SERVICE: u32 = 2;
+    const LIMITED: u32 = 4;
+    const SETTINGS: u32 = 8;
+    // Launch is owned by the initiating desktop, never by the UAC worker.
+    const OPEN_FAILED: u32 = 16;
+    const WINDOW_TIMEOUT: u32 = 32;
+    const USER_CACHE: u32 = 64;
+    const WORKER_BASE: u32 = 0x4254_0000;
+
+    fn from_worker(code: u32) -> Option<Self> {
+        match code {
+            0 => Some(Self::default()),
+            code if code & !15 == Self::WORKER_BASE && code & 15 != 0 => Some(Self(code & 15)),
+            _ => None,
+        }
+    }
+
+    pub(super) fn emit(self, args: &[String]) {
+        if self.0 == 0 {
+            return;
+        }
+        if args.iter().any(|arg| arg == "--worker") {
+            std::process::exit((Self::WORKER_BASE | self.0) as i32);
+        }
+        if args.last().is_some_and(|s| s == "--nsis") {
+            print!("WARN:{}", self.0);
+            return;
+        }
+        for (flag, message) in [
+            (
+                Self::OPEN_FAILED,
+                "BitNet is installed. Open BitNet from the Start menu.",
+            ),
+            (
+                Self::WINDOW_TIMEOUT,
+                "BitNet is installed. Its window did not respond in time.",
+            ),
+            (Self::USER_CACHE, "BitNet is installed. Run the next upgrade as administrator to access its rollback package."),
+            (Self::CLIENT, "Skipped a mismatched client rollback MSI."),
+            (Self::SERVICE, "Skipped a mismatched service rollback MSI."),
+            (
+                Self::LIMITED,
+                "The affected component had no automatic rollback.",
+            ),
+            (
+                Self::SETTINGS,
+                "Kept current settings and archived a previous setup backup.",
+            ),
+        ] {
+            if self.0 & flag != 0 {
+                println!("Warning: {message}");
+            }
+        }
+    }
+}
+
+// nsExec /MBCS decodes the pipe using the local code page. Keep the wire
+// format ASCII even for localized configuration errors.
+pub(super) fn error_text(args: &[String], message: &str) -> String {
+    if message.is_ascii() || args.last().is_none_or(|s| s != "--nsis") {
+        return message.to_owned();
+    }
+    use std::fmt::Write;
+    let mut out = String::from("U16:");
+    for unit in message.encode_utf16().take(240) {
+        let _ = write!(out, "{unit:04X}");
+    }
+    out
+}
+
+pub(super) fn parse_and_run(args: &[String]) -> Option<Result<Warnings, AppError>> {
     let [scope, user, action, verb, options @ ..] = args else {
         return None;
     };
     if scope != "--scope"
         || user != "user"
         || action != "--action"
-        || !matches!(verb.as_str(), "setup-install" | "setup-finish")
+        || !matches!(
+            verb.as_str(),
+            "setup-install" | "setup-finish" | "setup-remove"
+        )
     {
         return None;
     }
+    let options = match options {
+        [rest @ .., flag] if flag == "--nsis" => rest,
+        _ => options,
+    };
     Some(dispatch(verb, options))
 }
 
@@ -86,7 +177,7 @@ fn invalid() -> AppError {
     AppError::new(ErrorCode::InvalidInput, "Invalid setup options")
 }
 
-fn dispatch(verb: &str, args: &[String]) -> Result<(), AppError> {
+fn dispatch(verb: &str, args: &[String]) -> Result<Warnings, AppError> {
     let [mode_flag, mode_name, options @ ..] = args else {
         return Err(invalid());
     };
@@ -111,6 +202,13 @@ fn dispatch(verb: &str, args: &[String]) -> Result<(), AppError> {
         options.truncate(rest.len());
     }
     let operation = match (verb, options.as_slice()) {
+        ("setup-remove", ["--consent", revision])
+            if hex_digest(revision) && (interactive || elevated_worker) =>
+        {
+            Operation::Remove {
+                consent: (*revision).to_owned(),
+            }
+        }
         ("setup-install", []) => Operation::Install { consent: None },
         ("setup-install", ["--consent", revision]) if hex_digest(revision) => Operation::Install {
             consent: Some((*revision).to_owned()),
@@ -153,6 +251,14 @@ fn dispatch(verb: &str, args: &[String]) -> Result<(), AppError> {
             "Setup cannot modify Windows from a simulation environment",
         ));
     }
+    if matches!(
+        operation,
+        Operation::Install { .. }
+            | Operation::Remove { .. }
+            | Operation::Finish(Finish { desktop: true, .. })
+    ) {
+        setup_msi::check()?;
+    }
     let current = setup_probe::inventory()?;
     if caller_revision.is_some_and(|expected| session_revision(&current) != expected) {
         return Err(AppError::new(
@@ -160,13 +266,44 @@ fn dispatch(verb: &str, args: &[String]) -> Result<(), AppError> {
             "Setup elevation must preserve the original Windows user and session",
         ));
     }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|_| unavailable("Could not create the Windows setup runtime"))?;
+    let removing = matches!(operation, Operation::Remove { .. });
     let needs_admin = match &operation {
-        Operation::Install { consent } => mode == Mode::Machine || consent.is_some(),
+        Operation::Remove { consent } => {
+            remove::validate(mode, &current, consent)?;
+            mode == Mode::Machine
+                || current.processes.verified.iter().any(|p| {
+                    p.root == RootKind::Client
+                        && (p.user_sid != current.processes.current_user_sid
+                            || p.session != current.processes.current_session)
+                })
+        }
+        Operation::Install { consent } => {
+            mode == Mode::Machine
+                || consent.is_some()
+                || (interactive
+                    && !bitnet_platform::service::is_admin()
+                    && current.user.is_some()
+                    && has_linked_administrator_token()
+                    && !windows_setup::personal_rollback_available()?)
+        }
         Operation::Finish(options) => {
             mode == Mode::Machine && (options.desktop || options.autostart || options.start_service)
         }
     };
-    if needs_admin && !bitnet_platform::service::is_admin() {
+    let launch = matches!(&operation, Operation::Finish(options) if options.launch);
+    // Only the initiator owns desktop restoration. This also covers a
+    // wizard that was already elevated when the user opened it.
+    let original =
+        if !elevated_worker && (removing || matches!(operation, Operation::Install { .. })) {
+            Some(runtime.block_on(current.processes.current_frontends(&roots(&current)?)))
+        } else {
+            None
+        };
+    let outcome = if needs_admin && !bitnet_platform::service::is_admin() {
         if !interactive {
             return Err(AppError::new(
                 ErrorCode::PermissionDenied,
@@ -177,69 +314,88 @@ fn dispatch(verb: &str, args: &[String]) -> Result<(), AppError> {
         command.extend(options);
         let revision = session_revision(&current);
         command.extend(["--worker", &revision]);
-        let frontends = if matches!(operation, Operation::Install { .. }) {
-            Some(current.processes.current_frontends(&roots(&current)?))
-        } else {
-            None
+        let mirror = mode == Mode::Personal && matches!(operation, Operation::Install { .. });
+        run_elevated(&command).map(|mut warnings| {
+            // Keep the privileged stage out of the user's writable cache.
+            if mirror && cache_personal_package().is_err() {
+                warnings.0 |= Warnings::USER_CACHE;
+            }
+            warnings
+        })
+    } else {
+        match operation {
+            Operation::Remove { consent } => {
+                runtime.block_on(remove::run(mode, &current, &consent))
+            }
+            Operation::Install { consent } => {
+                runtime.block_on(apply(mode, &current, consent.as_deref()))
+            }
+            Operation::Finish(options) => {
+                runtime.block_on(finish(mode, options, &current))?;
+                Ok(Warnings::default())
+            }
+        }
+    };
+    if removing && outcome.is_ok() {
+        return outcome;
+    }
+    if let Some(state) = original {
+        if outcome
+            .as_ref()
+            .is_err_and(|e| setup_msi::refused(e) || e.code == ErrorCode::Cancelled)
+        {
+            return outcome;
+        }
+        let restored = runtime.block_on(restore_frontends(state));
+        return match outcome {
+            Ok(warnings) => complete(Ok(warnings), true, false, || restored),
+            Err(mut error) => {
+                if restored.is_err() {
+                    error
+                        .message
+                        .push_str(" Open BitNet manually after recovery.");
+                }
+                Err(error)
+            }
         };
-        let installed = run_elevated(&command);
-        if let Some(frontends) = frontends {
-            let package = if installed.is_ok() {
-                Some(mode.client())
-            } else {
-                registered_client().or_else(|| current.client().map(|entry| entry.package))
-            };
-            if let Some(package) = package {
-                if let Err(error) = restore_frontends(frontends, package, installed.is_ok()) {
-                    installed?;
-                    return Err(error);
-                }
-            }
-        }
-        if installed.is_ok() {
-            if let Operation::Finish(options) = operation {
-                if options.launch {
-                    start_gui(mode)?;
-                }
-            }
-        }
-        return installed;
     }
+    complete(outcome, launch, elevated_worker, || {
+        let dir = mode
+            .client()
+            .directory()
+            .map_err(|_| io::ErrorKind::NotFound)?;
+        let root = ApprovedRoot::current_user_client(&dir)?;
+        runtime.block_on(setup_processes::open_client(&root))
+    })
+}
 
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|_| unavailable("Could not create the Windows setup runtime"))?;
-    match operation {
-        Operation::Install { consent } => {
-            let do_restore = !elevated_worker && !bitnet_platform::service::is_admin();
-            let state = do_restore
-                .then(|| roots(&current).map(|roots| current.processes.current_frontends(&roots)))
-                .transpose()?;
-            let package = current.client().map(|entry| entry.package);
-            let result = runtime.block_on(apply(mode, current, consent.as_deref()));
-            if let Some(state) = state {
-                if let Some(package) = if result.is_ok() {
-                    Some(mode.client())
-                } else {
-                    registered_client().or(package)
-                } {
-                    if let Err(error) = restore_frontends(state, package, result.is_ok()) {
-                        result?;
-                        return Err(error);
-                    }
-                }
-            }
-            result
-        }
-        Operation::Finish(options) => {
-            runtime.block_on(finish(mode, options, &current))?;
-            if options.launch && !elevated_worker && !bitnet_platform::service::is_admin() {
-                start_gui(mode)?;
-            }
-            Ok(())
+fn cache_personal_package() -> Result<(), AppError> {
+    let stage = SetupStage::new(Scope::User)?;
+    let package = stage.next(Payload::Personal)?;
+    check_package(&package, Package::User)?;
+    verify_installed(Package::User, &package)?;
+    stage.cache_current(Payload::Personal, &package)
+}
+
+fn complete(
+    outcome: Result<Warnings, AppError>,
+    launch: bool,
+    worker: bool,
+    open: impl FnOnce() -> io::Result<()>,
+) -> Result<Warnings, AppError> {
+    let mut warnings = outcome?;
+    if launch && !worker {
+        // The MSI and completion preferences are already committed. A desktop
+        // failure must not replay them or request a second authorization.
+        if let Err(error) = open() {
+            warnings.0 |= if error.kind() == io::ErrorKind::TimedOut {
+                Warnings::WINDOW_TIMEOUT
+            } else {
+                Warnings::OPEN_FAILED
+            };
         }
     }
+    Ok(warnings)
 }
 
 fn hex_digest(value: &str) -> bool {
@@ -254,7 +410,7 @@ fn session_revision(inventory: &Inventory) -> String {
     format!("{:x}", digest.finalize())
 }
 
-fn run_elevated(parts: &[&str]) -> Result<(), AppError> {
+fn run_elevated(parts: &[&str]) -> Result<Warnings, AppError> {
     let executable =
         std::env::current_exe().map_err(|_| unavailable("Could not find setup helper"))?;
     // The bundled helper is initially extracted under the current account.
@@ -308,14 +464,45 @@ fn run_elevated(parts: &[&str]) -> Result<(), AppError> {
             "The authorized setup operation could not be verified",
         ));
     }
-    if result != 0 {
-        let message = std::fs::read_to_string(result_path)
-            .ok()
-            .filter(|error| error.len() <= 512 && !error.is_empty())
-            .unwrap_or_else(|| "The authorized setup operation failed".to_owned());
-        return Err(AppError::new(ErrorCode::Unavailable, message));
+    if let Some(warnings) = Warnings::from_worker(result) {
+        return Ok(warnings);
     }
-    Ok(())
+    if let Some(refusal) = setup_msi::worker_refusal(result) {
+        return Err(refusal);
+    }
+    // The worker exit code decides the outcome. Its diagnostic file is
+    // in a user-writable directory, so keep the read bounded and display-only.
+    let message = worker_message(&result_path)
+        .unwrap_or_else(|| "The authorized setup operation failed".to_owned());
+    if result == 1618 {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            if message.starts_with("MSI 1618 ") {
+                message
+            } else {
+                format!("MSI 1618 {message}")
+            },
+        ));
+    }
+    Err(AppError::new(
+        ErrorCode::Unavailable,
+        format!("Setup failed. {message}"),
+    ))
+}
+
+fn worker_message(path: &Path) -> Option<String> {
+    use std::io::Read;
+    let mut message = String::new();
+    let file = File::options()
+        .read(true)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+        .ok()?;
+    if !file.metadata().ok()?.is_file() {
+        return None;
+    }
+    file.take(4097).read_to_string(&mut message).ok()?;
+    (!message.is_empty() && message.len() <= 4096).then_some(message)
 }
 
 pub(super) fn record_worker_error(args: &[String], error: &AppError) {
@@ -363,33 +550,29 @@ fn roots(inventory: &Inventory) -> Result<Vec<ApprovedRoot>, AppError> {
     )
 }
 
-fn registered_client() -> Option<Package> {
-    [Package::Machine, Package::User]
-        .into_iter()
-        .find(|package| setup_probe::product(*package).is_ok_and(|product| product.is_some()))
-}
-
-fn restore_frontends(
-    state: setup_processes::FrontendState,
-    package: Package,
-    tray_can_show: bool,
-) -> Result<(), AppError> {
-    if !state.gui && !state.tray {
+async fn restore_frontends(mut state: setup_processes::FrontendState) -> io::Result<()> {
+    if !state.gui && !state.tray && !state.personal_engine {
         return Ok(());
     }
-    let root = ApprovedRoot::new(&package.directory()?, RootKind::Client)
-        .map_err(|_| unavailable("Could not verify the desktop installation for restoration"))?;
-    setup_processes::restore_current_frontends(&state, &root, tray_can_show)
-        .map_err(|_| unavailable("Setup could not restore the previous desktop state"))
-}
-
-fn start_gui(mode: Mode) -> Result<(), AppError> {
-    let executable = mode.client().directory()?.join("bitnet-tray.exe");
-    std::process::Command::new(executable)
-        .arg("--show")
-        .spawn()
-        .map(|_| ())
-        .map_err(|_| unavailable("Setup could not open BitNet"))
+    // Resolve the registered product after rollback, not the incoming
+    // version. A failed preflight can also leave the originals untouched.
+    let current = setup_probe::inventory().map_err(|_| io::ErrorKind::NotFound)?;
+    let installed = current.client().ok_or(io::ErrorKind::NotFound)?;
+    let dir = installed
+        .package
+        .directory()
+        .map_err(|_| io::ErrorKind::NotFound)?;
+    let root = ApprovedRoot::current_user_client(&dir)?;
+    let running = current
+        .processes
+        .current_frontends(std::slice::from_ref(&root))
+        .await;
+    state.gui &= !running.gui;
+    state.tray &= !running.tray;
+    state.personal_engine &= !running.personal_engine;
+    let tray_can_show =
+        setup_probe::version(&installed.version).is_ok_and(|v| v >= semver::Version::new(0, 2, 6));
+    setup_processes::restore_current_frontends(&state, &root, tray_can_show).await
 }
 
 fn payload(package: Package) -> Payload {
@@ -400,24 +583,14 @@ fn payload(package: Package) -> Payload {
     }
 }
 
-fn check_package(
-    package: &VerifiedPackage,
-    expected: Package,
-    previous: Option<&Product>,
-) -> Result<(), AppError> {
+fn check_package(package: &VerifiedPackage, expected: Package) -> Result<(), AppError> {
     let id = &package.identity;
-    let matches = id.family.eq_ignore_ascii_case(expected.family())
-        && match previous {
-            Some(old) => {
-                id.product.eq_ignore_ascii_case(&old.code)
-                    && setup_probe::version(&id.version)? == setup_probe::version(&old.version)?
-            }
-            None => setup_probe::version(&id.version)? == setup_probe::version(APP_VERSION)?,
-        };
-    if !matches {
+    if !id.family.eq_ignore_ascii_case(expected.family())
+        || setup_probe::version(&id.version)? != setup_probe::version(APP_VERSION)?
+    {
         return Err(AppError::new(
             ErrorCode::PermissionDenied,
-            "The signed MSI does not match the expected BitNet product or version",
+            "The incoming MSI has the wrong BitNet product or version. Download Setup again.",
         ));
     }
     Ok(())
@@ -427,29 +600,36 @@ fn previous(
     stage: &SetupStage,
     installed: Option<&Product>,
     fallback: Option<&Path>,
-) -> Result<Option<VerifiedPackage>, AppError> {
-    installed
-        .map(|entry| {
-            let saved = stage.previous(payload(entry.package), fallback)?;
-            check_package(&saved, entry.package, Some(entry))?;
-            Ok(saved)
-        })
-        .transpose()
+    replacement: Option<&VerifiedPackage>,
+    warnings: &mut Warnings,
+) -> Result<Option<PreviousPackage>, AppError> {
+    let Some(entry) = installed else {
+        return Ok(None);
+    };
+    let expected = PackageIdentity {
+        family: entry.package.family().to_owned(),
+        product: entry.code.clone(),
+        version: entry.version.clone(),
+    };
+    let old = stage.previous(payload(entry.package), fallback, &expected, replacement)?;
+    if old.skipped_mismatch {
+        warnings.0 |= if entry.package == Package::Service {
+            Warnings::SERVICE
+        } else {
+            Warnings::CLIENT
+        };
+    }
+    if old.usable.is_none() {
+        warnings.0 |= Warnings::LIMITED;
+    }
+    Ok(Some(old))
 }
 
-fn operation(
-    package: &VerifiedPackage,
-    installed: Option<&Product>,
-    service: bool,
-) -> InstallOperation {
+fn operation(package: &VerifiedPackage, installed: Option<&Product>) -> InstallOperation {
     if installed.is_some_and(|old| package.identity.product.eq_ignore_ascii_case(&old.code)) {
-        InstallOperation::Repair {
-            defer_service_start: service,
-        }
+        InstallOperation::Repair
     } else {
-        InstallOperation::Install {
-            defer_service_start: service,
-        }
+        InstallOperation::Install
     }
 }
 
@@ -458,31 +638,16 @@ fn validate_consent(
     inventory: &Inventory,
     consent: Option<&str>,
 ) -> Result<(), AppError> {
-    if inventory.processes.verified.iter().any(|entry| {
-        entry.root == RootKind::Client
-            && matches!(entry.role, Role::Gui | Role::Tray)
-            && (entry.session != inventory.processes.current_session
-                || entry.user_sid != inventory.processes.current_user_sid)
-    }) {
-        return Err(unavailable(
-            "BitNet is open in another Windows session. Setup cannot restore that desktop session after closing it",
-        ));
-    }
-    if ((mode == Mode::Machine && inventory.service.running)
+    let required = (mode == Mode::Machine && inventory.service.running)
         || inventory
             .processes
             .verified
             .iter()
-            .any(|entry| entry.root == RootKind::Client))
-        && !consent.is_some_and(|revision| {
-            inventory
-                .process_revision()
-                .is_ok_and(|actual| revision == actual)
-        })
-    {
+            .any(|p| p.root == RootKind::Client);
+    if (required || consent.is_some()) && consent != Some(&inventory.process_revision()?) {
         return Err(AppError::new(
             ErrorCode::Busy,
-            "BitNet processes changed. Reopen Setup and approve the current process list",
+            "BitNet components or processes changed. Reopen Setup and check the current list",
         ));
     }
     Ok(())
@@ -500,6 +665,7 @@ async fn close_clients(inventory: &Inventory, roots: &[ApprovedRoot]) -> Result<
         .filter(|entry| matches!(entry.role, Role::Gui | Role::Tray))
     {
         let exited = setup_processes::request_exit(entry, roots, Duration::from_secs(5))
+            .await
             .map_err(|_| unavailable("Could not request a verified BitNet process to exit"))?;
         if exited == ExitState::Exited {
             continue;
@@ -601,9 +767,18 @@ impl SettingsChange {
 
 async fn rollback_package(
     expected: Package,
-    old: Option<&VerifiedPackage>,
+    old: Option<&PreviousPackage>,
     attempted: &VerifiedPackage,
 ) -> Result<(), AppError> {
+    // Never treat a pre-existing component with no trusted source as a fresh install.
+    let old = old
+        .map(|source| {
+            source
+                .usable
+                .as_ref()
+                .ok_or_else(|| unavailable("No matching rollback MSI for this component"))
+        })
+        .transpose()?;
     match (setup_probe::product(expected)?, old) {
         (Some(current), Some(previous))
             if current
@@ -611,13 +786,7 @@ async fn rollback_package(
                 .eq_ignore_ascii_case(&previous.identity.product) =>
         {
             // Reapply the verified old source, including after an interrupted same-version repair.
-            windows_setup::install(
-                previous,
-                InstallOperation::Repair {
-                    defer_service_start: false,
-                },
-            )
-            .await
+            windows_setup::install(previous, InstallOperation::Repair).await
         }
         (_, Some(previous)) => windows_setup::install(previous, InstallOperation::Rollback).await,
         (Some(current), None)
@@ -625,7 +794,7 @@ async fn rollback_package(
                 .code
                 .eq_ignore_ascii_case(&attempted.identity.product) =>
         {
-            windows_setup::uninstall(&current.code).await
+            windows_setup::uninstall(&current.code, payload(expected)).await
         }
         (None, None) => Ok(()),
         _ => Err(unavailable("The installed package changed during rollback")),
@@ -641,47 +810,71 @@ async fn rollback_package(
     }
 }
 
-async fn apply(mode: Mode, inventory: Inventory, consent: Option<&str>) -> Result<(), AppError> {
-    inventory.validate_upgrade(mode.value())?;
-    validate_consent(mode, &inventory, consent)?;
-    let roots = roots(&inventory)?;
-    let client = mode.client();
-    let system = mode == Mode::Machine;
-    let scope = if bitnet_platform::service::is_admin() {
+fn service_source(inventory: &Inventory) -> Result<Option<PathBuf>, AppError> {
+    Ok(inventory
+        .client()
+        .map(|entry| entry.package.directory())
+        .transpose()?
+        .map(|dir| dir.join(r"packages\Service.msi")))
+}
+
+fn setup_stage() -> Result<SetupStage, AppError> {
+    SetupStage::new(if bitnet_platform::service::is_admin() {
         Scope::System
     } else {
         Scope::User
-    };
-    let stage = SetupStage::new(scope)?;
+    })
+}
+
+async fn apply(
+    mode: Mode,
+    inventory: &Inventory,
+    consent: Option<&str>,
+) -> Result<Warnings, AppError> {
+    inventory.validate_upgrade(mode.value())?;
+    validate_consent(mode, inventory, consent)?;
+    let roots = roots(inventory)?;
+    let client = mode.client();
+    let system = mode == Mode::Machine;
+    let stage = setup_stage()?;
+    let mut warnings = Warnings::default();
     let new_client = stage.next(payload(client))?;
-    check_package(&new_client, client, None)?;
+    check_package(&new_client, client)?;
     let old_client_entry = if system {
         inventory.machine.as_ref()
     } else {
         inventory.user.as_ref()
     };
-    let old_client = previous(&stage, old_client_entry, None)?;
+    let old_client = previous(
+        &stage,
+        old_client_entry,
+        None,
+        Some(&new_client),
+        &mut warnings,
+    )?;
     let legacy_entry = if system {
         inventory.user.as_ref()
     } else {
         None
     };
-    let previous_legacy = previous(&stage, legacy_entry, None)?;
+    let previous_legacy = previous(&stage, legacy_entry, None, None, &mut warnings)?;
     let legacy_startup = legacy_entry.map(|_| UserStartup::read()).transpose()?;
     let new_service = if system {
         let msi = stage.next(Payload::Service)?;
-        check_package(&msi, Package::Service, None)?;
+        check_package(&msi, Package::Service)?;
         Some(msi)
     } else {
         None
     };
-    let service_source = inventory
-        .client()
-        .map(|entry| entry.package.directory())
-        .transpose()?
-        .map(|dir| dir.join(r"packages\Service.msi"));
+    let service_source = service_source(inventory)?;
     let old_service = if system {
-        previous(&stage, inventory.system.as_ref(), service_source.as_deref())?
+        previous(
+            &stage,
+            inventory.system.as_ref(),
+            service_source.as_deref(),
+            new_service.as_ref(),
+            &mut warnings,
+        )?
     } else {
         None
     };
@@ -692,11 +885,24 @@ async fn apply(mode: Mode, inventory: Inventory, consent: Option<&str>) -> Resul
         ServiceStartup::chosen(false)
     };
 
-    let mut service_touched = false;
-    let mut client_touched = false;
-    let mut removed_legacy = false;
+    let mut changes = Changes::default();
     let mut service_config = None;
-    let mut user_config = None;
+    // Staging and signature checks can take long enough for another
+    // deployment or a service restart. Recheck before closing any client.
+    let fresh = setup_probe::inventory()?;
+    fresh.validate_upgrade(mode.value())?;
+    validate_consent(mode, &fresh, Some(&inventory.process_revision()?))?;
+    setup_msi::check()?;
+    close_clients(inventory, &roots).await?;
+    let client_dir = Package::User.directory()?;
+    let path = client_dir
+        .parent()
+        .and_then(Path::parent)
+        .ok_or_else(|| unavailable("Could not find the user's BitNet data directory"))?
+        .join(r"BitNet\settings.json");
+    let previous_version = inventory.client().map_or("", |entry| &entry.version);
+    let user_config = SettingsChange::prepare(path, previous_version)?;
+
     let apply_result = async {
         if let Some(package) = &new_service {
             if inventory.service.running {
@@ -705,37 +911,33 @@ async fn apply(mode: Mode, inventory: Inventory, consent: Option<&str>) -> Resul
             let path = windows_setup::service_data_directory()?.join("settings.json");
             let previous_version = inventory.system.as_ref().map_or("", |entry| &entry.version);
             service_config = Some(SettingsChange::prepare(path, previous_version)?);
-            service_touched = true;
-            windows_setup::install(package, operation(package, inventory.system.as_ref(), true))
-                .await?;
+            Changes::record(
+                &mut changes.service,
+                windows_setup::install(package, operation(package, inventory.system.as_ref()))
+                    .await,
+            )?;
             verify_installed(Package::Service, package)?;
             windows_setup::set_service_recovery()?;
-            start_policy.apply()?;
             if inventory.service.running {
                 if let Some(settings) = &mut service_config {
                     settings.lock = None;
                 }
-                windows_setup::set_service_running(true).await?;
+            }
+            start_policy.restore(inventory.service.running).await?;
+            if inventory.service.running {
                 verify_service().await?;
             }
         }
-        close_clients(&inventory, &roots).await?;
-        let client_dir = Package::User.directory()?;
-        let path = client_dir
-            .parent()
-            .and_then(Path::parent)
-            .ok_or_else(|| unavailable("Could not find the user's BitNet data directory"))?
-            .join(r"BitNet\settings.json");
-        let previous_version = inventory.client().map_or("", |entry| &entry.version);
-        user_config = Some(SettingsChange::prepare(path, previous_version)?);
-
-        client_touched = true;
-        windows_setup::install(&new_client, operation(&new_client, old_client_entry, false))
-            .await?;
+        Changes::record(
+            &mut changes.client,
+            windows_setup::install(&new_client, operation(&new_client, old_client_entry)).await,
+        )?;
         verify_installed(client, &new_client)?;
         if let Some(legacy) = legacy_entry {
-            removed_legacy = true;
-            windows_setup::uninstall(&legacy.code).await?;
+            Changes::record(
+                &mut changes.legacy,
+                windows_setup::uninstall(&legacy.code, Payload::Personal).await,
+            )?;
             if setup_probe::product(Package::User)?.is_some() {
                 return Err(unavailable(
                     "The previous per-user BitNet registration remains",
@@ -750,52 +952,71 @@ async fn apply(mode: Mode, inventory: Inventory, consent: Option<&str>) -> Resul
     .await;
 
     if let Err(error) = apply_result {
-        let mut recovered = true;
-        if system && bitnet_platform::service::status().running {
-            recovered &= windows_setup::set_service_running(false).await.is_ok();
+        let mut recovery = Recovery::default();
+        if changes.service && bitnet_platform::service::status().running {
+            recovery.record(
+                "stop replacement service",
+                windows_setup::set_service_running(false).await,
+            );
         }
-        for settings in [service_config, user_config].into_iter().flatten() {
-            recovered &= settings.restore().is_ok();
+        if let Some(settings) = service_config {
+            recovery.record("system settings", settings.restore());
         }
-        if removed_legacy {
-            if let Some(old) = &previous_legacy {
-                recovered &= windows_setup::install(old, InstallOperation::Rollback)
-                    .await
-                    .is_ok();
+        recovery.record("user settings", user_config.restore());
+        if changes.legacy {
+            let result = match previous_legacy.as_ref().and_then(|p| p.usable.as_ref()) {
+                Some(old) => windows_setup::install(old, InstallOperation::Rollback).await,
+                None => Err(unavailable("No matching per-user rollback MSI")),
+            };
+            recovery.record("per-user MSI", result);
+            if let Some(startup) = legacy_startup {
+                recovery.record(
+                    "per-user startup",
+                    Package::User
+                        .directory()
+                        .and_then(|root| startup.move_to(&root)),
+                );
             }
-            if let (Some(startup), Ok(root)) = (legacy_startup, Package::User.directory()) {
-                recovered &= startup.move_to(&root).is_ok();
-            }
         }
-        if client_touched {
-            recovered &= rollback_package(client, old_client.as_ref(), &new_client)
-                .await
-                .is_ok();
+        if changes.client {
+            recovery.record(
+                "client MSI",
+                rollback_package(client, old_client.as_ref(), &new_client).await,
+            );
         }
         if let Some(package) = &new_service {
-            if service_touched {
-                recovered &= rollback_package(Package::Service, old_service.as_ref(), package)
-                    .await
-                    .is_ok();
+            if changes.service {
+                recovery.record(
+                    "service MSI",
+                    rollback_package(Package::Service, old_service.as_ref(), package).await,
+                );
             }
             if inventory.system.is_some() {
-                recovered &= start_policy.apply().is_ok();
-                if inventory.service.running {
-                    recovered &= windows_setup::set_service_running(true).await.is_ok();
-                } else if bitnet_platform::service::status().running {
-                    recovered &= windows_setup::set_service_running(false).await.is_ok();
+                if changes.service {
+                    recovery.record(
+                        "service recovery policy",
+                        windows_setup::set_service_recovery(),
+                    );
                 }
+                // The service may have been stopped before MSI rejected this
+                // transaction. Restore its original state even in that case.
+                recovery.record(
+                    "service state",
+                    start_policy.restore(inventory.service.running).await,
+                );
             }
         }
-        if recovered {
-            return Err(error);
+        let complete = recovery.complete();
+        let failure = recovery.finish(error, stage.recovery_directory());
+        if !complete {
+            stage.retain_for_recovery();
         }
-        stage.retain_for_recovery();
-        return Err(unavailable(
-            "Setup could not verify complete rollback. Recovery packages remain in the protected BitNet maintenance directory",
-        ));
+        return Err(failure);
     }
-    for settings in [&service_config, &user_config].into_iter().flatten() {
+    for settings in service_config.iter().chain([&user_config]) {
+        if settings.backup.archived_interrupted_install() {
+            warnings.0 |= Warnings::SETTINGS;
+        }
         settings.finish().map_err(|_| unavailable(
             "BitNet was installed but its previous settings backup could not be marked for automatic cleanup",
         ))?;
@@ -804,7 +1025,7 @@ async fn apply(mode: Mode, inventory: Inventory, consent: Option<&str>) -> Resul
     if let Some(package) = &new_service {
         stage.cache_current(Payload::Service, package)?;
     }
-    Ok(())
+    Ok(warnings)
 }
 
 fn verify_installed(package: Package, expected: &VerifiedPackage) -> Result<(), AppError> {
@@ -850,7 +1071,7 @@ async fn finish(mode: Mode, options: Finish, inventory: &Inventory) -> Result<()
         ));
     }
     if options.desktop {
-        windows_setup::add_desktop_shortcut(&client.code).await?;
+        windows_setup::add_desktop_shortcut(&client.code, payload(client.package)).await?;
     }
     if !options.upgrade {
         match mode {
@@ -879,6 +1100,123 @@ async fn finish(mode: Mode, options: Finish, inventory: &Inventory) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_initiator_opens_once_only_after_successful_finish() {
+        for launch in [false, true] {
+            for worker in [false, true] {
+                let mut opened = 0;
+                let result = complete(Ok(Warnings::default()), launch, worker, || {
+                    opened += 1;
+                    Ok(())
+                })
+                .unwrap();
+                assert_eq!(opened, i32::from(launch && !worker));
+                assert_eq!(result.0, 0);
+            }
+        }
+        assert!(complete(Err(invalid()), true, false, || panic!("failed finish")).is_err());
+    }
+
+    #[test]
+    fn failed_open_is_distinct_from_msi_failure_and_window_timeout() {
+        for (error, flag) in [
+            (io::ErrorKind::NotFound, Warnings::OPEN_FAILED),
+            (io::ErrorKind::TimedOut, Warnings::WINDOW_TIMEOUT),
+        ] {
+            let result =
+                complete(Ok(Warnings::default()), true, false, || Err(error.into())).unwrap();
+            assert_eq!(result.0, flag);
+            assert!(Warnings::from_worker(Warnings::WORKER_BASE | flag).is_none());
+        }
+    }
+
+    #[test]
+    fn setup_worker_status_keeps_failures_separate_from_completion_warnings() {
+        for flags in 1..=15 {
+            assert_eq!(
+                Warnings::from_worker(Warnings::WORKER_BASE | flags),
+                Some(Warnings(flags))
+            );
+        }
+        assert_eq!(Warnings::from_worker(0), Some(Warnings::default()));
+        for code in [
+            1,
+            3,
+            9,
+            10,
+            101,
+            1603,
+            1618,
+            3010,
+            0xc0000409,
+            Warnings::WORKER_BASE,
+            Warnings::WORKER_BASE | 16,
+        ] {
+            assert_eq!(Warnings::from_worker(code), None);
+        }
+    }
+
+    #[test]
+    fn elevated_diagnostics_are_bounded_and_support_localized_paths() {
+        let directory =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/maintenance-tests");
+        std::fs::create_dir_all(&directory).unwrap();
+        let path = directory.join(format!("worker-message-{}.txt", std::process::id()));
+        for message in [
+            "",
+            "MSI 1618 (Service.msi, install). Log: 日志",
+            &"a".repeat(4097),
+        ] {
+            std::fs::write(&path, message).unwrap();
+            assert_eq!(
+                worker_message(&path).as_deref(),
+                (1..=4096).contains(&message.len()).then_some(message)
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn setup_localized_errors_cross_the_nsis_pipe_as_ascii() {
+        let message = "上一轮安装的设置备份仍在保留，请先完成或恢复上一轮安装";
+        assert_eq!(error_text(&[], message), message);
+        let text = error_text(&["--nsis".into()], message);
+        assert!(text.is_ascii());
+        let payload = text.strip_prefix("U16:").unwrap();
+        let words = (0..payload.len())
+            .step_by(4)
+            .map(|i| u16::from_str_radix(&payload[i..i + 4], 16).unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(String::from_utf16(&words).unwrap(), message);
+    }
+
+    #[test]
+    fn removal_requires_explicit_interactive_consent() {
+        let revision = "1".repeat(64);
+        for flags in [
+            vec!["--interactive"],
+            vec!["--consent", &revision],
+            vec!["--consent", "not-a-revision", "--interactive"],
+            vec![
+                "--consent",
+                &revision,
+                "--product",
+                "other",
+                "--interactive",
+            ],
+        ] {
+            let args = ["--mode", "user"]
+                .into_iter()
+                .chain(flags)
+                .map(String::from)
+                .collect::<Vec<_>>();
+            assert_eq!(
+                dispatch("setup-remove", &args).unwrap_err().code,
+                ErrorCode::InvalidInput
+            );
+        }
+    }
 
     #[test]
     fn setup_inputs_remain_closed_before_installation() {

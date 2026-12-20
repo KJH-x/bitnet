@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::ClientOptions,
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -170,6 +170,7 @@ pub(super) struct Snapshot {
 pub(super) struct FrontendState {
     pub gui: bool,
     pub tray: bool,
+    pub personal_engine: bool,
     session: u32,
     user_sid: String,
 }
@@ -284,8 +285,8 @@ fn process_sid(process: HANDLE) -> io::Result<String> {
     Ok(text)
 }
 
-fn current_process_is_elevated() -> io::Result<bool> {
-    let token = process_token(unsafe { GetCurrentProcess() })?;
+fn process_is_elevated(process: HANDLE) -> io::Result<bool> {
+    let token = process_token(process)?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0;
     if unsafe {
@@ -469,7 +470,7 @@ enum DesktopRequest {
     Quit,
 }
 
-fn desktop_request(
+async fn desktop_request(
     identity: &ProcessIdentity,
     request: DesktopRequest,
     timeout: Duration,
@@ -486,49 +487,54 @@ fn desktop_request(
         r"\\.\pipe\BitNet{role}-v1-{}-{}",
         identity.session, identity.user_sid
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            tokio::time::timeout(timeout, async {
-                let mut pipe = ClientOptions::new().open(&pipe_name)?;
-                let (mut pid, mut session) = (0, 0);
-                if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0
-                    || pid != identity.pid
-                    || unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut session) }
-                        == 0
-                    || session != identity.session
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                let (command, expected): (&[u8], Vec<u8>) = match request {
-                    DesktopRequest::Ping => (b"PING\n", b"PONG\n".to_vec()),
-                    DesktopRequest::Quit => (b"QUIT\n", format!("ACK {pid}\n").into_bytes()),
-                };
-                pipe.write_all(command).await?;
-                for byte in expected {
-                    if pipe.read_u8().await? != byte {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })
-            .await
-        })?
+    tokio::time::timeout(timeout, async {
+        let pipe = ClientOptions::new().open(&pipe_name)?;
+        exchange(pipe, identity, request).await
+    })
+    .await?
+}
+
+async fn exchange(
+    mut pipe: NamedPipeClient,
+    identity: &ProcessIdentity,
+    request: DesktopRequest,
+) -> io::Result<bool> {
+    let (mut pid, mut session) = (0, 0);
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0
+        || pid != identity.pid
+        || unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut session) } == 0
+        || session != identity.session
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (command, expected): (&[u8], Vec<u8>) = match request {
+        DesktopRequest::Ping => (b"PING\n", b"PONG\n".to_vec()),
+        DesktopRequest::Quit => (b"QUIT\n", format!("ACK {pid}\n").into_bytes()),
+    };
+    pipe.write_all(command).await?;
+    for byte in expected {
+        if pipe.read_u8().await? != byte {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Snapshot {
-    pub(super) fn current_frontends(&self, roots: &[ApprovedRoot]) -> FrontendState {
+    pub(super) async fn current_frontends(&self, roots: &[ApprovedRoot]) -> FrontendState {
         let mut state = FrontendState {
             gui: false,
             tray: false,
+            personal_engine: false,
             session: self.current_session,
             user_sid: self.current_user_sid.clone(),
         };
         for identity in self.verified.iter().filter(|identity| {
-            identity.session == state.session && identity.user_sid == state.user_sid
+            identity.root == RootKind::Client
+                && identity.session == state.session
+                && identity.user_sid == state.user_sid
         }) {
-            if matches!(identity.role, Role::Gui | Role::Tray) {
+            if matches!(identity.role, Role::Gui | Role::Tray | Role::Engine) {
                 if let Ok(Some(_handle)) = revalidate(identity, roots, false) {
                     match identity.role {
                         Role::Gui => {
@@ -537,9 +543,11 @@ impl Snapshot {
                                 DesktopRequest::Ping,
                                 Duration::from_millis(500),
                             )
+                            .await
                             .unwrap_or(false)
                         }
                         Role::Tray => state.tray = true,
+                        Role::Engine => state.personal_engine = true,
                         _ => {}
                     }
                 }
@@ -550,7 +558,7 @@ impl Snapshot {
 }
 
 /// Request graceful desktop shutdown and wait on the verified process itself.
-pub(super) fn request_exit(
+pub(super) async fn request_exit(
     identity: &ProcessIdentity,
     roots: &[ApprovedRoot],
     timeout: Duration,
@@ -560,15 +568,18 @@ pub(super) fn request_exit(
     };
     if !matches!(identity.role, Role::Gui | Role::Tray)
         || identity.session != session(std::process::id())?
+        || identity.user_sid != process_sid(unsafe { GetCurrentProcess() })?
     {
-        return Ok(ExitState::StillRunning);
+        // Never send another desktop a request on our own session's pipe.
+        return wait(&process, timeout);
     }
     let deadline = Instant::now() + timeout;
     let _ = desktop_request(
         identity,
         DesktopRequest::Quit,
         timeout.min(Duration::from_secs(2)),
-    );
+    )
+    .await;
     wait(&process, deadline.saturating_duration_since(Instant::now()))
 }
 
@@ -601,32 +612,40 @@ pub(super) fn force_exit(
     wait(&process, timeout)
 }
 
-/// The original, unelevated participant restores only its own desktop state.
-pub(super) fn restore_current_frontends(
+#[path = "setup_launch.rs"]
+mod launch;
+
+pub(super) async fn open_client(root: &ApprovedRoot) -> io::Result<()> {
+    launch::start(root, launch::DesktopAction::Window).await
+}
+
+/// Only the initiating user session may restore its own desktop.
+pub(super) async fn restore_current_frontends(
     state: &FrontendState,
     root: &ApprovedRoot,
     tray_can_show: bool,
 ) -> io::Result<()> {
-    if !state.gui && !state.tray {
-        return Ok(());
-    }
+    use launch::DesktopAction;
     if root.kind != RootKind::Client
         || state.session != session(std::process::id())?
         || state.user_sid != process_sid(unsafe { GetCurrentProcess() })?
-        || current_process_is_elevated()?
+        || root.user_sid.as_ref() != Some(&state.user_sid)
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let (role, args): (_, &[&str]) = if !state.gui {
-        (Role::Tray, &[])
-    } else if tray_can_show {
-        (Role::Tray, &["--show"])
-    } else {
-        (Role::Gui, &["--show"])
-    };
-    std::process::Command::new(root.image(role)?)
-        .args(args)
-        .spawn()?;
+    if state.personal_engine {
+        launch::start(root, DesktopAction::PersonalEngine).await?;
+    }
+    if state.gui {
+        let action = if tray_can_show {
+            DesktopAction::Window
+        } else {
+            DesktopAction::LegacyWindow
+        };
+        launch::start(root, action).await?;
+    } else if state.tray {
+        launch::start(root, DesktopAction::TrayOnly).await?;
+    }
     Ok(())
 }
 
@@ -657,17 +676,18 @@ mod tests {
         assert!(Role::from_image("bitnet-gui.exe.backup").is_none());
     }
 
-    #[test]
-    fn frontend_recovery_rejects_a_different_session() {
+    #[tokio::test]
+    async fn frontend_recovery_rejects_a_different_session() {
         let path = std::env::current_exe().unwrap();
         let root = ApprovedRoot::current_user_client(path.parent().unwrap()).unwrap();
         let inventory = snapshot(&[]).unwrap();
-        let mut state = inventory.current_frontends(&[]);
+        let mut state = inventory.current_frontends(&[]).await;
         assert!(!state.gui && !state.tray);
         state.gui = true;
         state.session ^= 1;
         assert_eq!(
             restore_current_frontends(&state, &root, true)
+                .await
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -696,15 +716,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shutdown_cannot_act_on_unapproved_image_or_stale_process_identity() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_cannot_act_on_unapproved_image_or_stale_process_identity() {
+        for role in [Role::Tui, Role::Gui, Role::Tray] {
+            exercise_shutdown(role).await;
+        }
+    }
+
+    async fn exercise_shutdown(role: Role) {
         let test_image = std::env::current_exe().unwrap();
         let directory = test_image
             .parent()
             .unwrap()
             .join(format!("setup-process-test-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        let image = directory.join(Role::Tui.image());
+        let image = directory.join(role.image());
         std::fs::copy(test_image, &image).unwrap();
         let child = Command::new(&image)
             .args([
@@ -752,7 +778,7 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            request_exit(exact, &roots, Duration::ZERO).unwrap(),
+            request_exit(exact, &roots, Duration::ZERO).await.unwrap(),
             ExitState::StillRunning
         );
         assert!(fixture.child.try_wait().unwrap().is_none());

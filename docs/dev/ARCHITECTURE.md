@@ -58,13 +58,17 @@ Unix 本地 socket 通过内核 peer credentials 验证身份；系统控制目�
 
 配置采用 schema version、revision 和原子替换；旧 revision 写入被拒绝。账户密文与非敏感配置分开。SQLite 仅保存事件和统计，保留期限与总条数有上限。升级、卸载保留数据时不得重新生成机器密钥或改服务身份。
 
-Windows 安装器跨版本升级前，由 `persistence::setup_settings` 在持有作用域引擎锁的前提下按当前字段白名单规整配置：保留有效字段、丢弃已删除字段与未知键，写回前校验 schema version；回退副本留在受保护的配置目录，目标引擎确认网络订阅、凭据与 IPC 可用后才清理。回退路径恢复原字节，不尝试重新解释旧字段。
+Windows 安装器跨版本升级前，由 `persistence::setup_settings` 在持有作用域引擎锁的前提下按当前字段白名单规整配置：保留有效字段、丢弃已删除字段与未知键，写回前校验 schema version；回退副本留在受保护的配置目录，目标引擎确认网络订阅、凭据与 IPC 可用后才清理。回退路径恢复原字节。安装中断后，重试依据每个产品的 MSI 注册版本选择回退来源。待恢复的设置与当前设置分开保留，详见[中断恢复](UPDATES.md#windows-setup-中断恢复)。
 
 结构日志包含级别、状态、脱敏网络指纹、重试次数和下次时间；保留期限与 5 MiB × 5 文件双重限额生效。系统模式尝试写 Windows Application Event Log，Unix 由服务管理器收集输出；持久文件与 SQLite 为主要诊断证据。数据库升级仅追加非敏感字段。
 
 ## 发布原则
 
-默认用户安装免管理员；系统后台安装和升级按次授权。Windows 发行三个 MSI：per-user 的 `Client.msi`、per-machine 的 `ClientMachine.msi`（与 Client 同一源文件、`Scope=perMachine`）和 per-machine 的 `Service.msi`；NSIS Setup 内嵌三者并按安装模式选择，MSI 是安装文件和服务的唯一归属方，Setup 自身不做提权动作。安装与完成阶段通过闭口的 `bitmaint` 动作（`setup-probe`、`setup-install`、`setup-finish`）执行，接受固定动作名与固定参数，不接受任意路径、命令或下载地址。更新需要可信项目签名和完整性验证，下载源不可用不影响现有认证。真实签名根、发布地址和 macOS 项目身份在正式发布前由维护者绑定，缺失时安全关闭更新，不能假报成功。
+Windows 个人模式默认以当前用户权限安装。系统后台安装和升级按操作请求授权。NSIS Setup 内嵌三个 MSI，按模式选择。`Client.msi` 面向当前用户，`ClientMachine.msi` 以 `Scope=perMachine` 构建同一份客户端源文件，`Service.msi` 安装系统后台。各 MSI 管理自己的文件和服务注册。
+
+Setup 用固定的 `bitmaint` 动作执行检查、安装和收尾，包括 `setup-probe`、`setup-msi-ready`、`setup-install`、`setup-finish` 和 `setup-remove`。提权由维护工具按操作请求。动作和参数均使用白名单，文件路径、下载地址与命令由维护工具确定。首装时打开客户端由向导发起方负责。托盘在用户桌面中运行，GUI 在窗口就绪且可见时响应探测。提权与启动结果的处理见[安装维护](UPDATES.md)。
+
+更新需要可信项目签名和完整性验证。更新源离线时，认证继续独立运行。维护者在发布前绑定签名根、发布地址和 macOS 项目身份，缺少必要配置时更新返回失败。
 
 ## 关键接口契约
 
@@ -84,6 +88,8 @@ Windows 安装器跨版本升级前，由 `persistence::setup_settings` 在持�
 - `paths(scope: Scope) -> Result<AppPaths, AppError>`；`AppPaths { data_dir, config_file, credentials_file, history_file, log_dir }`
 - `CredentialStore::open(scope, data_dir) -> Result<Self, AppError>`；`load() -> Result<Vec<AccountSecret>, AppError>`；`save(&[AccountSecret]) -> Result<(), AppError>`
 - `network::interfaces() -> Result<Vec<NetworkInterface>, AppError>`；网络变化通知宜用 channel 或单调 generation，轮询为显式兜底
+- Windows 服务接收停止或关机控制后，以 `watch` 保留停止信号。引擎主循环与只读网络请求可即时唤醒，已在执行的登录、凭据和配置写入按原流程完成。引擎关闭 IPC、网卡监听和存储后，Windows 服务在已接到停止信号时对 Tokio 剩余工作使用 500 ms 的销毁等待上限。该上限仅覆盖运行时销毁阶段。
+- `%ProgramData%\BitNet\logs\engine.jsonl` 中的 `service_timing` 记录 `runtime_enter`、`loop_exit`、`cancel_requested`、`online_closed`、`stop_event_written`、`ipc_closed`、`network_watch_dropped`、`engine_dropped`、`runtime_drop_begin`、`runtime_drop_end` 和 `dispatcher_returned`。`since_stop_ms` 从控制处理函数收到请求起算，`stop_report_ms` 记录上报停止前的耗时。`thread_cpu_us` 为线程累计 CPU 时间，取同一 PID、TID 的差值。`dispatcher_returned` 在报告停止后写入，进程提前结束时可能缺失。文件写入失败时尝试写入 Windows 应用程序事件日志。
 - `service::status() -> ServiceStatus`；`is_admin() -> bool`；`run(callback)`：平台守护回调不得记录或持久化明文凭据；测试期间绝不安装或启动宿主服务
 
 ### 运行时 SDK（GUI/CLI）

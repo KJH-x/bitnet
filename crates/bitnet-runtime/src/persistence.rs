@@ -47,8 +47,9 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     fs::create_dir_all(parent)
         .map_err(|_| AppError::new(ErrorCode::PermissionDenied, "无法创建数据目录"))?;
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
-    let temporary = path.with_extension(format!(
-        "{}-{}-{}.tmp",
+    // Keep the sibling short even when the destination includes an archive hash.
+    let temporary = parent.join(format!(
+        ".bitnet-{}-{}-{}.tmp",
         std::process::id(),
         bitnet_core::now_ms(),
         NEXT_TEMP.fetch_add(1, Ordering::Relaxed)

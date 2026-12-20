@@ -6,7 +6,7 @@
 
 ## Windows
 
-普通用户运行 `BitNetSetup-<版本>-windows-<架构>.exe`。安装器以普通用户权限启动，只有系统后台相关动作才逐次请求管理员授权。
+普通用户运行 `BitNetSetup-<版本>-windows-<架构>.exe`。安装器以普通用户权限启动。系统组件维护、授权关闭进程和读取受保护的回退包时会请求管理员权限。
 
 ### 安装模式
 
@@ -23,24 +23,46 @@
 
 已有安装：欢迎 → 升级或修复确认（显示已装版本与安装包版本）→ 发现运行实例时的进程确认 → 复制文件 → 完成。升级与修复跳过模式页和组件页，沿用已安装模式。
 
-完成页默认勾选全部选项：打开界面、启动后台服务（仅系统后台模式）、开机自启、添加桌面快捷方式。开机自启在系统后台模式下设置服务启动类型，在个人模式下设置当前用户的登录启动项，界面不区分这两种情况。静默安装不打开界面，其余完成动作照常执行。发现运行实例时先列出将被关闭的进程，确认后由安装器关闭再替换文件；涉及其他登录会话的图形前端时，安装器在停止前说明该会话无法自动恢复。
+首装完成页默认勾选「打开 BitNet 界面」「开机自启」「添加桌面快捷方式」。系统后台模式还会勾选「启动后台服务」。开机自启在系统后台模式下设置服务启动类型，在个人模式下设置当前用户的登录启动项。
+
+勾选「打开 BitNet 界面」后，托盘负责打开主窗口。开发版安装向导会等待窗口响应。若看到启动失败或等待超时提示，已安装的组件和设置会保留。窗口仍未出现时，可从开始菜单打开 BitNet。
+
+静默安装跳过打开界面。升级与修复的完成页仅提供桌面快捷方式选项。安装器列出需要关闭的进程，经确认后关闭并替换文件。其他登录会话的图形前端需要在对应会话中手动打开。
+
+### 卸载
+
+Windows「设置 → 应用」保留独立的客户端和后台卸载项。需要一起移除配套组件时，在安装程序所在目录执行以下命令。
+
+```powershell
+.\BitNetSetup-0.3.4-windows-x64.exe /uninstall
+```
+
+向导列出组件版本和运行进程。选择“是”后，系统安装通过一次管理员授权依次卸载后台和客户端。个人安装保留单独安装的系统后台。卸载保留账号和设置。
+
+配套卸载需要已安装版本的后台回退包。若向导提示缺少该包，可把原版 `Service.msi` 与 `Service.msi.minisig` 放进安装程序旁的 `rollback` 目录，或使用 Windows 的独立卸载项。`/uninstall` 仅支持交互使用，请单独传入。
 
 ### 产物与权限边界
 
-Windows x64 开发包中的独立文件名为 `BitNet-0.3.3-windows-x64-Client.msi`、`BitNet-0.3.3-windows-x64-ClientMachine.msi` 和 `BitNet-0.3.3-windows-x64-Service.msi`。Setup 内部使用以下短文件名。
+Windows x64 开发包中的独立文件名为 `BitNet-0.3.4-windows-x64-Client.msi`、`BitNet-0.3.4-windows-x64-ClientMachine.msi` 和 `BitNet-0.3.4-windows-x64-Service.msi`。Setup 内部使用以下短文件名。
 
 `Client.msi` 安装到当前用户 `%LOCALAPPDATA%\Programs\BitNet`，`ClientMachine.msi` 安装到 Program Files（与 Client 同一源文件，`Scope=perMachine`、`ALLUSERS=1`、安装相同文件），`Service.msi` 安装固定服务名 `BitNet`，身份为 `NT SERVICE\BitNet`，系统数据位于 `%ProgramData%\BitNet`。三者 ProductCode 与 UpgradeCode 各自独立；Setup 内嵌三个 MSI 及其签名，发行目录同时提供独立 MSI。个人数据位于 `%LOCALAPPDATA%\BitNet`，与程序文件分开。程序采用静态 CRT，不要求另装 VC++ 运行库。
 
-安装、升级和修复由固定维护动作执行，安装器本身不直接调用 `msiexec` 提权：预检用只读的 `bitmaint --scope user --action setup-probe` 取已装版本、组件、运行实例与服务状态，安装阶段用 `setup-install --mode user|service`，完成阶段用 `setup-finish --mode … --desktop/--launch/--autostart/--start-service`。动作清单与其他维护命令见 [安装维护与签名更新](dev/UPDATES.md)。
+开发分支的安装程序在确认组件、升级或修复后，先检查 Windows Installer 是否正忙，再请求关闭 BitNet。遇到错误 1618 时，等待其他软件安装完成，选择“重试”。选择“取消”会保留原有运行状态。静默安装遇到占用时直接返回 1618。
 
-升级保留账户、设置、历史与启动项。升级前安装器把旧配置按当前字段白名单规整：保留有效字段，丢弃已删除字段与未知键，并在回退副本中保留原字节；缺少本次涉及的前版安装包时停在预检。降级需要显式回退计划，普通升级路径拒绝较旧版本。
+如果其他安装抢先进入执行阶段，BitNet 会尝试恢复已更改的组件、设置和后台运行状态。错误提示中的 `Report` 指向恢复记录，`Log` 指向对应组件的 MSI 详细日志。以管理员身份执行的日志位于 `%ProgramData%\BitNetMaintenance\logs`，普通用户日志位于 `%LOCALAPPDATA%\BitNet\maintenance\logs`。日志可能含本机用户名和路径，分享前请核对内容。
+
+开发分支的 MSI 跳过创建系统还原点，保留 Windows Installer 事务回滚。安装器通过固定的 `bitmaint` 动作检查、安装和完成设置，详见[安装维护与签名更新](dev/UPDATES.md)。
+
+升级保留账号、设置、历史与启动项。安装器校验现有设置，备份原文件后移除已删除字段与未知键。中断后重装时，安装器会保留有效的当前设置，并在原目录单独保存中断时的备份。普通升级拒绝降级。
+
+开发分支的 Setup 会跳过签名、产品或版本不匹配的旧回退包，并在完成页提示受影响的组件。若找到匹配副本，仍可自动回退。只有不匹配的副本时继续安装，相关组件在本轮安装期间缺少自动回退能力。完全缺少旧包且安装包中也没有与已装产品完全匹配的副本时，预检会提示补齐旧包。即将安装的 MSI 必须通过验签、产品和版本检查。
 
 ```powershell
 # 静默安装为个人模式（无需管理员）
-.\BitNetSetup-0.3.3-windows-x64.exe /S /MODE=user
+.\BitNetSetup-0.3.4-windows-x64.exe /S /MODE=user
 
 # 静默安装为系统后台模式（调用者需已具备管理员权限）
-.\BitNetSetup-0.3.3-windows-x64.exe /S /MODE=service
+.\BitNetSetup-0.3.4-windows-x64.exe /S /MODE=service
 ```
 
 标准退出码 0 表示成功，3010 表示需要重启；服务步骤失败时返回失败码，已安装的客户端保留。

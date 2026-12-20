@@ -5,7 +5,7 @@ use crate::{
 };
 use bitnet_core::*;
 use bitnet_gateway::GatewayClient;
-use bitnet_platform::{credentials::CredentialStore, AppPaths};
+use bitnet_platform::{credentials::CredentialStore, service, AppPaths};
 use fs2::FileExt;
 use std::{
     fs::{File, OpenOptions},
@@ -233,21 +233,7 @@ impl Engine {
         if !self.simulation && self.snapshot.scope == Scope::System {
             crate::os_log::write(level, message);
         }
-        let _ = std::fs::create_dir_all(&self.paths.log_dir);
-        let path = self.paths.log_dir.join(ENGINE_LOG_FILES[0]);
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
-            for files in ENGINE_LOG_FILES.windows(2).rev() {
-                let from = self.paths.log_dir.join(files[0]);
-                let to = self.paths.log_dir.join(files[1]);
-                if to.exists() {
-                    let _ = std::fs::remove_file(&to);
-                }
-                let _ = std::fs::rename(from, to);
-            }
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(file, "{value}");
-        }
+        let _ = append_engine_log(&self.paths.log_dir, &value);
     }
     fn close_online_window(&mut self) {
         if let Some((started, confirmed)) = self.online_window.take() {
@@ -571,7 +557,7 @@ impl Engine {
         }
         self.snapshot.state = EngineState::Checking;
         self.emit();
-        let session = self.gateway_status().await?;
+        let session = read_until_stop(self.gateway_status(), service::stopped()).await??;
         // A private default gateway is normal on campus too. Only report an
         // upstream router when the gateway actually observes a different IP.
         let routed = session
@@ -732,6 +718,9 @@ impl Engine {
             }) {
                 self.snapshot.state = EngineState::AuthError;
             } else if selected.is_some() {
+                if service::is_stopping() {
+                    return Ok(());
+                }
                 self.login_selected(selected.as_deref()).await?;
             } else {
                 self.snapshot.state = EngineState::NeedsCredentials;
@@ -1291,7 +1280,7 @@ impl Engine {
             Command::Status => {}
             Command::Check => {
                 let result = self.check(true).await;
-                self.health_check().await;
+                read_until_stop(self.health_check(), service::stopped()).await?;
                 result?;
             }
             Command::ProbeIpv6 => {
@@ -1308,13 +1297,16 @@ impl Engine {
                                 && adapter.index == binding.interface_index
                         })
                     });
-                    crate::health_probe::run_ipv6(
-                        &self.snapshot.settings,
-                        interface,
-                        &interfaces,
-                        &mut health,
+                    read_until_stop(
+                        crate::health_probe::run_ipv6(
+                            &self.snapshot.settings,
+                            interface,
+                            &interfaces,
+                            &mut health,
+                        ),
+                        service::stopped(),
                     )
-                    .await;
+                    .await?;
                 }
                 self.snapshot.health = health;
                 self.last_health_finished = Some(Instant::now());
@@ -2182,6 +2174,53 @@ fn log_rank(level: &str) -> u8 {
     }
 }
 
+fn append_engine_log(
+    directory: &std::path::Path,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join(ENGINE_LOG_FILES[0]);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+        for files in ENGINE_LOG_FILES.windows(2).rev() {
+            let from = directory.join(files[0]);
+            let to = directory.join(files[1]);
+            if to.exists() {
+                let _ = std::fs::remove_file(&to);
+            }
+            let _ = std::fs::rename(from, to);
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut line = value.to_string();
+    line.push('\n');
+    file.write_all(line.as_bytes())
+}
+
+// Lifecycle diagnostics live in the rotated log, not the network history.
+// They must be available after the engine, IPC and tracing have shut down.
+#[cfg(windows)]
+pub fn service_phase(stage: &'static str) {
+    let Some(details) = service::service_timing(stage) else {
+        return;
+    };
+    let record = service_record(details);
+    if !bitnet_platform::paths(Scope::System).is_ok_and(|paths| {
+        crate::maintenance::reject_links(&paths.log_dir.join(ENGINE_LOG_FILES[0])).is_ok()
+            && append_engine_log(&paths.log_dir, &record).is_ok()
+    }) {
+        crate::os_log::write("info", &record.to_string());
+    }
+}
+
+#[cfg(windows)]
+fn service_record(details: serde_json::Value) -> serde_json::Value {
+    let at = now_ms();
+    serde_json::json!({
+        "at": at / 1000, "at_ms": at, "level": "info",
+        "kind": "service_timing", "message": details["stage"], "details": details,
+    })
+}
+
 fn engine_log_files(
     directory: &std::path::Path,
 ) -> Result<Vec<(std::path::PathBuf, u64)>, AppError> {
@@ -2440,6 +2479,19 @@ fn ignored_network(settings: &Settings, interface: Option<&NetworkInterface>) ->
     matching.iter().any(|r| r.priority == priority && r.ignore)
 }
 
+// Cancel only read-only I/O. In particular, check(true) may progress from
+// reading gateway status to logging in, and credential changes need cleanup.
+async fn read_until_stop<T>(
+    read: impl std::future::Future<Output = T>,
+    stopped: impl std::future::Future<Output = ()>,
+) -> Result<T, AppError> {
+    tokio::select! {
+        biased;
+        _ = stopped => Err(AppError::new(ErrorCode::Cancelled, "后台正在停止")),
+        value = read => Ok(value),
+    }
+}
+
 pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     if scope == Scope::System && !crate::maintenance::system_service_supported() {
         return Err(AppError::new(
@@ -2449,6 +2501,8 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     }
     let paths = bitnet_platform::paths(scope)?;
     let _instance = InstanceLock::acquire(&paths.data_dir)?;
+    #[cfg(windows)]
+    service_phase("runtime_enter");
     let (tx, mut requests) = mpsc::channel::<Envelope>(24);
     let (publish, state) = watch::channel(Snapshot::new(scope));
     let mut engine = Engine::open(scope, simulation, publish)?;
@@ -2538,9 +2592,15 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     let mut next_prune = now_secs() + 3600;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    loop {
+    let service_stop = service::stopped();
+    tokio::pin!(service_stop);
+    // Check the latch before every iteration while keeping select! fair
+    // between commands, periodic work and network events.
+    while !service::is_stopping() {
         tokio::select! {
+            _ = &mut service_stop => break,
             envelope=requests.recv()=>{
+                if service::is_stopping() { break; }
                 let Some(envelope)=envelope else{break};
                 let request_id=envelope.request.request_id;
                 let verification=matches!(&envelope.request.command,Command::VerifyAccount{..}|Command::SwitchAccount{..});
@@ -2573,13 +2633,14 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 }else{network_events_open=false;}
             },
             _=tick.tick()=>{
-                if bitnet_platform::service::is_stopping(){break;}
+                if service::is_stopping(){break;}
                 let current=now_secs();
                 if current.saturating_sub(last_tick)>5{engine.next_check=0;engine.next_health=0;engine.stable_checks=0;engine.event("resume_check","系统恢复或时钟发生变化，重新检查网络",None,None);}
                 last_tick=current;
                 if engine.next_check<=now_secs(){
                     let mut event=changes.receiver.clone();event.borrow_and_update();
                     let result=if network_events_open&&!simulation{tokio::select!{result=engine.check(true)=>result,_=event.changed()=>{engine.next_check=now_secs()+2;Ok(())}}}else{engine.check(true).await};
+                    if service::is_stopping() { break; }
                     if let Err(e)=result{engine.set_error(e);engine.emit();}
                 }
                 let now = Instant::now();
@@ -2593,7 +2654,12 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                     && changes.receiver.has_changed().is_ok()
                     && next_setup_accept.is_some_and(|due| now >= due)
                 {
-                    next_setup_accept = match accept_installed_settings(&paths.config_file, scope).await {
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut service_stop => break,
+                        result = accept_installed_settings(&paths.config_file, scope) => result,
+                    };
+                    next_setup_accept = match result {
                         Ok(true) => None,
                         Ok(false) => Some(now + Duration::from_secs(5)),
                         Err(error) => {
@@ -2622,10 +2688,27 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 .map_err(|_| AppError::new(ErrorCode::Internal, "本地通信任务异常退出"))?;
         }
     }
+    #[cfg(windows)]
+    service_phase("loop_exit");
     ipc.abort();
     engine.cancel_health_check();
+    #[cfg(windows)]
+    service_phase("cancel_requested");
     engine.close_online_window();
+    #[cfg(windows)]
+    service_phase("online_closed");
     engine.event("engine_stop", "引擎停止，保持校园认证会话", None, None);
+    #[cfg(windows)]
+    service_phase("stop_event_written");
+    #[cfg(windows)]
+    {
+        let _ = ipc.await;
+        service_phase("ipc_closed");
+        drop(changes);
+        service_phase("network_watch_dropped");
+        drop(engine);
+        service_phase("engine_dropped");
+    }
     Ok(())
 }
 
@@ -2693,6 +2776,32 @@ impl InstanceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_interrupts_in_flight_reads_and_preempts_ready_work() {
+        use std::future::{pending, ready};
+        let (send, stop) = tokio::sync::oneshot::channel::<()>();
+        let read = read_until_stop(pending::<()>(), async { stop.await.unwrap() });
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("read completed before stop"),
+            _ = ready(()) => send.send(()).unwrap(),
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(
+            read_until_stop(ready(42), ready(()))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(read_until_stop(ready(42), pending()).await.unwrap(), 42);
+    }
+
     fn isolated(name: &str) -> (Engine, AppPaths) {
         let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/runtime-tests")
@@ -2717,6 +2826,25 @@ mod tests {
             owner: true,
             administrator: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_timing_survives_engine_drop_and_log_retention() {
+        let (engine, paths) = isolated("service-timing");
+        drop(engine);
+        let details = serde_json::json!({
+            "stage": "runtime_drop_end", "since_stop_ms": 18, "thread_cpu_us": 15625,
+        });
+        let record = service_record(details.clone());
+        append_engine_log(&paths.log_dir, &record).unwrap();
+        prune_logs(&paths.log_dir, 1);
+        let log = std::fs::read_to_string(paths.log_dir.join(ENGINE_LOG_FILES[0])).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(saved["kind"], "service_timing");
+        assert_eq!(saved["message"], "runtime_drop_end");
+        assert_eq!(saved["details"], details);
+        assert_eq!(saved["at"], saved["at_ms"].as_u64().unwrap() / 1000);
     }
 
     #[test]

@@ -5,11 +5,17 @@ use bitnet_runtime::maintenance::{self, InterfaceTarget, MaintenanceAction, Upda
 #[path = "bitmaint/setup_apply.rs"]
 mod setup_apply;
 #[cfg(windows)]
+#[path = "bitmaint/setup_msi.rs"]
+mod setup_msi;
+#[cfg(windows)]
 #[path = "bitmaint/setup_probe.rs"]
 mod setup_probe;
 #[cfg(windows)]
 #[path = "bitmaint/setup_processes.rs"]
 mod setup_processes;
+#[cfg(windows)]
+#[path = "bitmaint/setup_recovery.rs"]
+mod setup_recovery;
 
 fn parse_arguments(args: &[String]) -> Result<(Scope, MaintenanceAction, bool, bool), AppError> {
     let mut scope = Scope::User;
@@ -110,7 +116,7 @@ fn main() {
         println!("BitNet maintenance\nUsage: bitmaint --scope user|system --action ACTION [--interactive] [--purge] [--interface GUID@index] [--manifest-sha256 SHA256]\nActions: service-install, service-start, service-stop, service-remove, repair,\n         check-update, install-update, rollback-update, autostart-on, autostart-off,\n         gui-autostart-on, gui-autostart-off, ipv6-enable, ipv6-disable, ipv6-reset, ipv6-renew,\n         ipv6-renew-dhcp, ipv6-restart-adapter, ipv6-flush-dns, ipv6-stack-reset\nIPv6 actions require Windows and system scope. Adapter-specific actions require --interface GUID@index.\n--purge is valid only with service-remove. --manifest-sha256 is valid only with install-update.\nNoninteractive operations never elevate.");
         #[cfg(windows)]
         println!(
-            "Read-only setup inventory: bitmaint --scope user --action setup-probe [--json|--line]"
+            "Read-only setup inventory: bitmaint --scope user --action setup-probe [--json|--line]\nCheck Windows Installer availability: bitmaint --scope user --action setup-msi-ready"
         );
         return;
     }
@@ -136,11 +142,25 @@ fn main() {
         return;
     }
     #[cfg(windows)]
+    if args == ["--scope", "user", "--action", "setup-msi-ready"] {
+        if let Err(error) = setup_msi::check() {
+            eprintln!("{}", error.message);
+            std::process::exit(setup_msi::exit_code(&error, false));
+        }
+        return;
+    }
+    #[cfg(windows)]
     if let Some(outcome) = setup_apply::parse_and_run(&args) {
-        if let Err(error) = outcome {
-            setup_apply::record_worker_error(&args, &error);
-            println!("{}", error.message);
-            std::process::exit(error.code.exit_code());
+        match outcome {
+            Ok(warnings) => warnings.emit(&args),
+            Err(error) => {
+                setup_apply::record_worker_error(&args, &error);
+                print!("{}", setup_apply::error_text(&args, &error.message));
+                std::process::exit(setup_msi::exit_code(
+                    &error,
+                    args.iter().any(|a| a == "--worker"),
+                ));
+            }
         }
         return;
     }
@@ -178,6 +198,12 @@ fn main() {
         }
         Err(error) => {
             eprintln!("{}", serde_json::json!({"ok":false,"error":error}));
+            #[cfg(windows)]
+            if args.iter().any(|arg| arg == "--elevated") {
+                if let Some(code) = maintenance::windows_setup::elevated_msi_exit(&error) {
+                    std::process::exit(code);
+                }
+            }
             std::process::exit(error.code.exit_code());
         }
     }

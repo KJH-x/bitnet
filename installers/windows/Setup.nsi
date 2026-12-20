@@ -31,8 +31,8 @@ Var ShortcutCheck
 
 !insertmacro MUI_PAGE_WELCOME
 Page custom ModePage ModeLeave
-Page custom ComponentsPage
-Page custom UpgradePage
+Page custom ComponentsPage CoreCheckInstaller
+Page custom UpgradePage CoreCheckInstaller
 Page custom RunningPage RunningLeave
 !insertmacro MUI_PAGE_INSTFILES
 Page custom FinishPage FinishLeave
@@ -77,8 +77,8 @@ LangString ConfirmRepair ${LANG_ENGLISH} "&Repair"
 LangString ConfirmRepair ${LANG_SIMPCHINESE} "修复(&R)"
 LangString RunningTitle ${LANG_ENGLISH} "BitNet is running"
 LangString RunningTitle ${LANG_SIMPCHINESE} "BitNet 正在运行"
-LangString RunningSubtitle ${LANG_ENGLISH} "Allow setup to close the listed BitNet processes before replacing their files."
-LangString RunningSubtitle ${LANG_SIMPCHINESE} "安装程序需要先关闭以下 BitNet 进程，再替换程序文件。"
+LangString RunningSubtitle ${LANG_ENGLISH} "Verified apps may be forced to close after a timeout. Reopen BitNet manually in other sessions."
+LangString RunningSubtitle ${LANG_SIMPCHINESE} "已核实的进程超时后将强制关闭。其他会话需手动重新打开 BitNet。"
 LangString CloseAndContinue ${LANG_ENGLISH} "Close and continue with administrator permissions"
 LangString CloseAndContinue ${LANG_SIMPCHINESE} "关闭后继续（提升的权限）"
 LangString FinishTitle ${LANG_ENGLISH} "BitNet setup finished"
@@ -95,6 +95,8 @@ LangString DesktopLink ${LANG_ENGLISH} "Create a desktop shortcut"
 LangString DesktopLink ${LANG_SIMPCHINESE} "添加桌面快捷方式"
 LangString FinishLabel ${LANG_ENGLISH} "&Finish"
 LangString FinishLabel ${LANG_SIMPCHINESE} "完成(&F)"
+LangString FinishingLabel ${LANG_ENGLISH} "Finishing..."
+LangString FinishingLabel ${LANG_SIMPCHINESE} "正在完成…"
 LangString ModeRequired ${LANG_ENGLISH} "Specify /MODE=user or /MODE=service. Silent installation requires an explicit mode."
 LangString ModeRequired ${LANG_SIMPCHINESE} "请指定 /MODE=user 或 /MODE=service。静默安装必须明确指定模式。"
 LangString ModeMismatch ${LANG_ENGLISH} "The specified /MODE does not match the installed BitNet. Use /MODE=$InstallMode to update or repair this installation."
@@ -103,6 +105,7 @@ LangString DialogFailed ${LANG_ENGLISH} "The installer could not display this pa
 LangString DialogFailed ${LANG_SIMPCHINESE} "无法显示当前安装页面。"
 
 !include "SetupCore.nsh"
+!include "Remove.nsh"
 
 Function .onInit
   StrCpy $LaunchApp 1
@@ -113,6 +116,17 @@ Function .onInit
   StrCpy $CoreExit 0
 
   ${GetParameters} $0
+  ClearErrors
+  ${GetOptions} $0 "/uninstall" $1
+  ${IfNot} ${Errors}
+    ${If} $0 != "/uninstall"
+    ${OrIf} ${Silent}
+      SetErrorLevel 2
+      Quit
+    ${EndIf}
+    Call RemoveBitNet
+    Quit
+  ${EndIf}
   ClearErrors
   ${GetOptions} $0 "/MODE=" $CommandLineMode
   ${If} ${Errors}
@@ -271,6 +285,8 @@ Section
   ${ElseIf} $InstallMode == "user"
     StrCpy $LaunchService 0
   ${EndIf}
+  ; Silent installs skip custom pages. Also recheck after process consent.
+  Call CoreCheckInstaller
   Call CoreInstall
   ${If} $CoreError != ""
     Call SetCoreErrorLevel
@@ -314,6 +330,12 @@ Function FinishPage
   ${NSD_CreateCheckbox} 0 "$1u" 100% 13u "$(DesktopLink)"
   Pop $ShortcutCheck
   ${NSD_SetState} $ShortcutCheck $DesktopShortcut
+  ${If} $CoreWarning != ""
+    IntOp $1 $1 + 21
+    ${NSD_CreateLabel} 0 "$1u" 100% 64u "$CoreWarning"
+    Pop $0
+    SetCtlColors $0 0x905200 transparent
+  ${EndIf}
   nsDialogs::Show
 FunctionEnd
 
@@ -327,8 +349,16 @@ Function FinishLeave
   ${EndIf}
   ${NSD_GetState} $ShortcutCheck $DesktopShortcut
 
+  EnableWindow $Dialog 0
+  GetDlgItem $0 $HWNDPARENT 1
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:$(FinishingLabel)"
+  EnableWindow $0 0
   Call CoreFinish
   ${If} $CoreError != ""
+    EnableWindow $Dialog 1
+    GetDlgItem $0 $HWNDPARENT 1
+    SendMessage $0 ${WM_SETTEXT} 0 "STR:$(FinishLabel)"
+    EnableWindow $0 1
     Call SetCoreErrorLevel
     MessageBox MB_OK|MB_ICONSTOP "$CoreError"
     Abort

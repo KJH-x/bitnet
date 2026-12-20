@@ -188,8 +188,35 @@ impl Inventory {
             .iter()
             .filter(|identity| identity.root == RootKind::Client)
             .collect::<Vec<_>>();
-        let data = serde_json::to_vec(&clients)
-            .map_err(|_| unavailable("Could not encode the approved process inventory"))?;
+        // A service process can be unreadable until elevation. Bind the PID in
+        // either representation, and require full identities for client shutdown.
+        let mut engines: Vec<_> = self
+            .processes
+            .verified
+            .iter()
+            .filter(|p| p.role == setup_processes::Role::Engine)
+            .map(|p| p.pid)
+            .chain(
+                self.processes
+                    .unverified
+                    .iter()
+                    .filter(|p| p.role == setup_processes::Role::Engine)
+                    .map(|p| p.pid),
+            )
+            .collect();
+        engines.sort_unstable();
+        let data = serde_json::to_vec(&(
+            &self.user,
+            &self.machine,
+            &self.system,
+            self.service.installed,
+            self.service.running,
+            clients,
+            engines,
+            &self.processes.current_user_sid,
+            self.processes.current_session,
+        ))
+        .map_err(|_| unavailable("Could not encode the approved process inventory"))?;
         Ok(format!("{:x}", Sha256::digest(data)))
     }
 
@@ -289,8 +316,71 @@ pub(super) fn run(lines: bool) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
+impl Inventory {
+    pub(super) fn fixture() -> Self {
+        Inventory {
+            schema_version: 2,
+            payload_version: APP_VERSION,
+            user: None,
+            machine: None,
+            system: None,
+            service: ServiceStatus::default(),
+            processes: Snapshot {
+                current_session: 2,
+                current_user_sid: "test".into(),
+                verified: vec![],
+                unverified: vec![],
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_is_bound_to_the_products_service_and_desktop() {
+        let mut inventory = Inventory::fixture();
+        let revision = inventory.process_revision().unwrap();
+        inventory.service.running = true;
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        inventory.service.running = false;
+        inventory.processes.current_session = 3;
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        inventory.processes.current_session = 2;
+        inventory.machine = Some(Product {
+            code: "fixture".into(),
+            version: "0.3.3".into(),
+            package: Package::Machine,
+        });
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        let revision = inventory.process_revision().unwrap();
+        inventory
+            .processes
+            .unverified
+            .push(setup_processes::Unverified {
+                role: setup_processes::Role::Engine,
+                pid: 42,
+                session: Some(0),
+                access_unavailable: true,
+            });
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        let revision = inventory.process_revision().unwrap();
+        inventory.processes.unverified.clear();
+        inventory
+            .processes
+            .verified
+            .push(setup_processes::ProcessIdentity {
+                role: setup_processes::Role::Engine,
+                pid: 42,
+                session: 0,
+                user_sid: "service".into(),
+                creation_time: 1,
+                root: RootKind::Service,
+            });
+        assert_eq!(revision, inventory.process_revision().unwrap());
+    }
 
     #[test]
     fn msi_family_identifiers_match_the_installer_sources() {

@@ -3,7 +3,11 @@ use crate::{error, windows::wide, WINDOWS_SERVICE_NAME};
 use bitnet_core::ErrorCode;
 use std::{
     ptr,
-    sync::{atomic::AtomicUsize, Mutex, OnceLock},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Mutex, OnceLock,
+    },
+    time::Instant,
 };
 use windows_sys::Win32::{
     Foundation::*,
@@ -14,6 +18,57 @@ type Callback = Box<dyn FnOnce() -> Result<(), AppError> + Send>;
 static CALLBACK: OnceLock<Mutex<Option<Callback>>> = OnceLock::new();
 static RESULT: Mutex<Option<Result<(), AppError>>> = Mutex::new(None);
 static STATUS_HANDLE: AtomicUsize = AtomicUsize::new(0);
+
+// One SCM dispatch per process. The handler records only a timestamp and
+// thread counters. File I/O belongs to the engine, outside the handler.
+static DISPATCHER_TID: OnceLock<u32> = OnceLock::new();
+static SERVICE_MAIN_TID: OnceLock<u32> = OnceLock::new();
+static RUNTIME_TID: OnceLock<u32> = OnceLock::new();
+static STOP_RECEIVED: OnceLock<Sample> = OnceLock::new();
+static STOP_REPORT: OnceLock<Instant> = OnceLock::new();
+
+struct Sample {
+    at: Instant,
+    tid: u32,
+    cpu_us: Option<u64>,
+}
+
+impl Sample {
+    fn now() -> Self {
+        let at = Instant::now();
+        let tid = unsafe { GetCurrentThreadId() };
+        let mut times = [FILETIME::default(); 4];
+        let [created, exited, kernel, user] = &mut times;
+        let ok = unsafe { GetThreadTimes(GetCurrentThread(), created, exited, kernel, user) };
+        let ticks = |t: &FILETIME| (u64::from(t.dwHighDateTime) << 32) | u64::from(t.dwLowDateTime);
+        let cpu_us = (ok != 0).then(|| (ticks(kernel) + ticks(user)) / 10);
+        Self { at, tid, cpu_us }
+    }
+}
+
+/// Timing for the active Windows service only. CPU counters are cumulative
+/// per thread and must be compared within the same PID and TID.
+pub fn service_timing(stage: &'static str) -> Option<serde_json::Value> {
+    let main_tid = SERVICE_MAIN_TID.get()?;
+    let stop = STOP_RECEIVED.get();
+    let now = Sample::now();
+    if stage == "runtime_enter" {
+        let _ = RUNTIME_TID.set(now.tid);
+    }
+    Some(serde_json::json!({
+        "stage": stage,
+        "pid": std::process::id(),
+        "dispatcher_tid": DISPATCHER_TID.get(),
+        "service_main_tid": main_tid,
+        "runtime_tid": RUNTIME_TID.get(),
+        "tid": now.tid,
+        "thread_cpu_us": now.cpu_us,
+        "control_tid": stop.map(|s| s.tid),
+        "control_cpu_us": stop.and_then(|s| s.cpu_us),
+        "since_stop_ms": stop.map(|s| now.at.saturating_duration_since(s.at).as_millis()),
+        "stop_report_ms": stop.zip(STOP_REPORT.get()).map(|(s, report)| report.saturating_duration_since(s.at).as_millis()),
+    }))
+}
 
 pub(super) fn status() -> ServiceStatus {
     unsafe {
@@ -104,7 +159,11 @@ pub(super) fn is_admin() -> bool {
 }
 fn report(state: u32, exit: u32) {
     unsafe {
-        let handle = STATUS_HANDLE.load(Ordering::Acquire) as SERVICE_STATUS_HANDLE;
+        let handle = if state == SERVICE_STOPPED {
+            STATUS_HANDLE.swap(0, Ordering::AcqRel)
+        } else {
+            STATUS_HANDLE.load(Ordering::Acquire)
+        } as SERVICE_STATUS_HANDLE;
         if !handle.is_null() {
             let status = SERVICE_STATUS {
                 dwServiceType: SERVICE_WIN32_OWN_PROCESS,
@@ -135,8 +194,9 @@ unsafe extern "system" fn handler(
 ) -> u32 {
     match control {
         SERVICE_CONTROL_STOP | SERVICE_CONTROL_SHUTDOWN => {
-            STOPPING.store(true, Ordering::Release);
+            STOP_RECEIVED.get_or_init(Sample::now);
             report(SERVICE_STOP_PENDING, 0);
+            STOPPING.send_replace(true);
             0
         }
         SERVICE_CONTROL_INTERROGATE => 0,
@@ -144,6 +204,7 @@ unsafe extern "system" fn handler(
     }
 }
 unsafe extern "system" fn main(_: u32, _: *mut *mut u16) {
+    let _ = SERVICE_MAIN_TID.set(GetCurrentThreadId());
     let name = wide(WINDOWS_SERVICE_NAME);
     let handle = RegisterServiceCtrlHandlerExW(name.as_ptr(), Some(handler), ptr::null());
     if handle.is_null() {
@@ -169,16 +230,15 @@ unsafe extern "system" fn main(_: u32, _: *mut *mut u16) {
             "Service engine was not configured",
         )),
     };
-    report(
-        SERVICE_STOPPED,
-        if result.is_ok() {
-            0
-        } else {
-            ERROR_PROCESS_ABORTED
-        },
-    );
+    let exit = if result.is_ok() {
+        0
+    } else {
+        ERROR_PROCESS_ABORTED
+    };
+    // The dispatcher can return immediately after SERVICE_STOPPED.
     *RESULT.lock().unwrap() = Some(result);
-    STATUS_HANDLE.store(0, Ordering::Release);
+    let _ = STOP_REPORT.set(Instant::now());
+    report(SERVICE_STOPPED, exit);
 }
 pub(super) fn run(
     callback: impl FnOnce() -> Result<(), AppError> + Send + 'static,
@@ -202,6 +262,7 @@ pub(super) fn run(
             lpServiceProc: None,
         },
     ];
+    let _ = DISPATCHER_TID.set(unsafe { GetCurrentThreadId() });
     if unsafe { StartServiceCtrlDispatcherW(table.as_ptr()) } == 0 {
         return Err(error(
             ErrorCode::Unavailable,
@@ -213,4 +274,20 @@ pub(super) fn run(
         .unwrap()
         .take()
         .unwrap_or_else(|| Err(error(ErrorCode::Unavailable, "Service host did not run")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn thread_sample_identifies_calling_thread_and_separate_cpu_clock() {
+        let first = Sample::now();
+        let next = Sample::now();
+        assert_eq!(first.tid, unsafe { GetCurrentThreadId() });
+        assert_eq!(first.tid, next.tid);
+        assert!(next.cpu_us.unwrap() >= first.cpu_us.unwrap());
+        assert!(next.at >= first.at);
+        assert!(service_timing("runtime_enter").is_none());
+    }
 }

@@ -91,6 +91,7 @@ pub struct SetupSettingsBackup {
     previous_version: String,
     new_version: String,
     recorded: bool,
+    interrupted: bool,
 }
 
 #[derive(Serialize, Deserialize, PartialEq, Eq)]
@@ -135,7 +136,13 @@ impl Record {
 
     fn archive(self, settings: &Path) -> Result<(), AppError> {
         let bytes = self.encode()?;
-        let prefix = archive_prefix(&self.new_version);
+        let prefix = if self.complete {
+            archive_prefix(&self.new_version)
+        } else {
+            // An interrupted transaction is recovery material, never a committed
+            // settings archive for the engine to retire on startup.
+            format!(".settings.setup-interrupted-{}-", self.new_version)
+        };
         let archive = settings.with_file_name(format!("{prefix}{:x}.json", Sha256::digest(&bytes)));
         match Self::read_at(&archive)? {
             Some(existing) if existing == self => Ok(()),
@@ -166,6 +173,7 @@ pub fn prepare_setup_settings(
         previous_version: previous_version.to_owned(),
         new_version: new_version.to_owned(),
         recorded: false,
+        interrupted: false,
     };
     let parent = path.parent().ok_or_else(|| invalid("设置路径无效"))?;
     if checked_metadata(parent)?.is_some_and(|metadata| !metadata.is_dir()) {
@@ -174,59 +182,66 @@ pub fn prepare_setup_settings(
 
     let existing = Record::read(path)?;
     let current = read_file(path, MAX_SETTINGS_BYTES)?;
-    match (existing, current) {
-        (Some(record), Some(current))
-            if !record.complete && record.matches(previous_version, new_version) =>
-        {
-            let original = record.original_bytes()?;
+    if let Some(record) = existing.as_ref().filter(|record| !record.complete) {
+        let bytes = current.as_deref().ok_or_else(changed)?;
+        let original = record.original_bytes()?;
+        if record.matches(previous_version, new_version) {
             let normalized = normalized_settings(&original)?;
-            if current == original {
-                if let Some(bytes) = normalized {
-                    atomic_write(path, &bytes)?;
-                }
-            } else if normalized.as_deref() != Some(&current) {
-                return Err(changed());
-            }
-            backup.recorded = true;
-            Ok(backup)
-        }
-        (Some(record), _) if !record.complete => Err(AppError::new(
-            ErrorCode::Busy,
-            "上一轮安装的设置备份仍在保留，请先完成或恢复上一轮安装",
-        )),
-        (previous, current) => {
-            let changes = current
-                .as_deref()
-                .map(normalized_settings)
-                .transpose()?
-                .flatten();
-            if let Some(record) = previous {
-                // The earlier installation committed but its engine may have
-                // been left stopped. Keep its backup tied to its own version.
-                record.archive(path)?;
-                if current.is_none() {
-                    remove_record(&record_path(path))?;
-                }
-            }
-            if let Some(original) = current {
-                Record {
-                    previous_version: previous_version.to_owned(),
-                    new_version: new_version.to_owned(),
-                    complete: false,
-                    original: BASE64_STANDARD.encode(&original),
-                }
-                .write(path)?;
-                if let Some(bytes) = changes {
-                    atomic_write(path, &bytes)?;
+            if bytes == original || normalized.as_deref() == Some(bytes) {
+                if bytes == original {
+                    if let Some(bytes) = normalized {
+                        atomic_write(path, &bytes)?;
+                    }
                 }
                 backup.recorded = true;
+                return Ok(backup);
             }
-            Ok(backup)
+        }
+        // MSI may have committed one component before setup stopped. A later
+        // retry may see the old version, the target version or no registration
+        // after uninstall. Validate the live settings before replacing any record.
+        if (!previous_version.is_empty()
+            && previous_version != record.previous_version
+            && previous_version != record.new_version)
+            || semver::Version::parse(new_version).ok()
+                < semver::Version::parse(&record.new_version).ok()
+        {
+            return Err(changed());
+        }
+        backup.interrupted = true;
+    }
+    let changes = current
+        .as_deref()
+        .map(normalized_settings)
+        .transpose()?
+        .flatten();
+    if let Some(record) = existing {
+        record.archive(path)?;
+        if current.is_none() {
+            remove_record(&record_path(path))?;
         }
     }
+    if let Some(original) = current {
+        Record {
+            previous_version: previous_version.to_owned(),
+            new_version: new_version.to_owned(),
+            complete: false,
+            original: BASE64_STANDARD.encode(&original),
+        }
+        .write(path)?;
+        if let Some(bytes) = changes {
+            atomic_write(path, &bytes)?;
+        }
+        backup.recorded = true;
+    }
+    Ok(backup)
 }
 
 impl SetupSettingsBackup {
+    pub fn archived_interrupted_install(&self) -> bool {
+        self.interrupted
+    }
+
     /// Restores the original bytes before the coordinator commits the transaction.
     /// The affected scope's engine must be stopped and its lock held.
     pub fn restore(self) -> Result<(), AppError> {
@@ -655,6 +670,61 @@ mod tests {
         assert!(!accept_setup_settings(&file.0, "0.2.4").unwrap());
         assert!(accept_setup_settings(&file.0, "0.2.5").unwrap());
         assert!(!has_setup_settings_backup(&file.0, "0.2.5").unwrap());
+    }
+
+    #[test]
+    fn interrupted_install_preserves_live_settings_on_repair_reinstall_and_upgrade() {
+        for (installed, target) in [
+            ("0.3.3", "0.3.3"),
+            ("", "0.3.3"),
+            ("0.3.3", "0.3.4"),
+            ("0.3.2", "0.3.3"),
+        ] {
+            let file = TestSettings::create();
+            let original = br#"{"obsolete":true}"#;
+            fs::write(&file.0, original).unwrap();
+            prepare_setup_settings(&file.0, "0.3.2", "0.3.3").unwrap();
+            let edited = br#"{"language":"en"}"#;
+            fs::write(&file.0, edited).unwrap();
+            let backup = prepare_setup_settings(&file.0, installed, target).unwrap();
+            assert!(backup.archived_interrupted_install());
+            assert_eq!(fs::read(&file.0).unwrap(), edited);
+            let archive = fs::read_dir(file.0.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .find(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".settings.setup-interrupted-")
+                })
+                .unwrap()
+                .path();
+            let saved = Record::read_at(&archive).unwrap().unwrap();
+            assert_eq!(saved.original_bytes().unwrap(), original);
+            assert!(!saved.complete);
+            assert!(!setup_settings_ready(&file.0, target).unwrap());
+            mark_setup_settings_complete(&file.0, installed, target).unwrap();
+            assert!(accept_setup_settings(&file.0, target).unwrap());
+            assert!(archive.exists());
+            fs::remove_file(archive).unwrap();
+        }
+    }
+
+    #[test]
+    fn interrupted_install_rejects_unsafe_retries_before_changing_the_backup() {
+        let file = TestSettings::create();
+        fs::write(&file.0, b"{}").unwrap();
+        prepare_setup_settings(&file.0, "0.3.2", "0.3.3").unwrap();
+        let backup = record_path(&file.0);
+        let saved = fs::read(&backup).unwrap();
+        assert!(prepare_setup_settings(&file.0, "0.3.1", "0.3.4").is_err());
+        assert!(prepare_setup_settings(&file.0, "", "0.3.1").is_err());
+        fs::write(&file.0, b"broken").unwrap();
+        assert!(prepare_setup_settings(&file.0, "", "0.3.4").is_err());
+        fs::remove_file(&file.0).unwrap();
+        assert!(prepare_setup_settings(&file.0, "", "0.3.4").is_err());
+        assert_eq!(fs::read(&backup).unwrap(), saved);
     }
 
     #[test]
