@@ -529,6 +529,10 @@ struct ViewLayer<'a> {
 }
 
 impl Widget<Message, Theme, iced::Renderer> for ViewLayer<'_> {
+    fn tag(&self) -> iced::advanced::widget::tree::Tag {
+        iced::advanced::widget::tree::Tag::of::<ViewLayer<'static>>()
+    }
+
     fn size(&self) -> Size<Length> {
         self.content.as_widget().size()
     }
@@ -809,16 +813,17 @@ impl App {
                 && detail_dialog.is_none()
                 && self.quick_login.is_none()
         });
+        let overlay_open = self.quick_login.is_some()
+            || confirmation.is_some()
+            || health_editor.is_some()
+            || self.account_editing
+            || settings_dialog.is_some()
+            || detail_dialog.is_some()
+            || prompt.is_some();
         let mut layers = stack([Element::new(ViewLayer {
             window_root: true,
             content,
-            inactive: self.quick_login.is_some()
-                || confirmation.is_some()
-                || health_editor.is_some()
-                || self.account_editing
-                || settings_dialog.is_some()
-                || detail_dialog.is_some()
-                || prompt.is_some(),
+            inactive: overlay_open,
         })]);
         if let Some(entries) = health_editor {
             layers = layers.push(layer(
@@ -873,7 +878,12 @@ impl App {
             ResizingDiagonallyDown, ResizingDiagonallyUp, ResizingHorizontally, ResizingVertically,
         };
         use window::Direction::*;
-        let mut surface = stack![iced::widget::mouse_area(layers).on_press(Message::Drag)];
+        let area = iced::widget::mouse_area(layers);
+        let mut surface = stack![if self.page == Page::Dashboard && !overlay_open {
+            area.on_press(Message::Drag)
+        } else {
+            area
+        }];
         for (direction, x, y, cursor) in [
             (North, 0, -1, ResizingVertically),
             (South, 0, 1, ResizingVertically),
@@ -928,6 +938,22 @@ impl App {
             Message::Navigate(Page::Dashboard | Page::Diagnostics)
         );
         let footer: Option<Element<'_, Message>> = match &close {
+            Message::Navigate(Page::Dashboard) if self.page == Page::Logs => Some(
+                row![
+                    button(self.t("打开日志目录", "Open log folder"))
+                        .on_press(Message::SettingsAction(SettingsAction::OpenLogFolder))
+                        .style(design::flat_button),
+                    button(self.t("导出全部事件…", "Export all events…"))
+                        .on_press_maybe(
+                            (self.snapshot_current && !self.settings_actions.export_pending)
+                                .then_some(Message::SettingsAction(SettingsAction::ExportHistory))
+                        )
+                        .style(design::flat_button)
+                ]
+                .spacing(6)
+                .wrap()
+                .into(),
+            ),
             Message::HealthDetail(None) if self.health_detail == Some(HealthDetail::Ipv6) => Some(
                 button(self.t("诊断与修复", "Diagnose and repair"))
                     .on_press(Message::OpenIpv6Diagnostics)

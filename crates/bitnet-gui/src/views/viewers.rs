@@ -188,18 +188,24 @@ impl App {
     }
 
     pub(super) fn logs_view(&self) -> Element<'_, Message> {
-        // Stable keys keep the focused editor with its event as new rows arrive.
+        // Iced's keyed column calls child.diff directly. Keep every child behind
+        // ViewLayer so replacement checks the inner widget tag through Tree::diff.
+        // Stable keys preserve an expanded event's text selection on inserts.
         let mut rows = keyed::Column::new().spacing(6).width(Length::Fill);
         if self.dashboard.logs.is_empty() {
             rows = rows.push(
                 None,
-                text(if self.dashboard.page_read.failed {
-                    self.t("日志读取延迟，正在重试…", "Log updates delayed. Retrying…")
-                } else if self.dashboard.page_read.loading() {
-                    self.t("正在读取…", "Loading…")
-                } else {
-                    self.t("暂无记录", "No events")
-                }),
+                layer(
+                    text(if self.dashboard.page_read.failed {
+                        self.t("日志读取延迟，正在重试…", "Log updates delayed. Retrying…")
+                    } else if self.dashboard.page_read.loading() {
+                        self.t("正在读取…", "Loading…")
+                    } else {
+                        self.t("暂无记录", "No events")
+                    })
+                    .into(),
+                    false,
+                ),
             );
         }
         for event in &self.dashboard.logs {
@@ -269,11 +275,12 @@ impl App {
                         .style(design::code),
                 );
             }
-            rows = rows.push(Some(event.id), entry);
+            rows = rows.push(Some(event.id), layer(entry.into(), false));
         }
+        // Keep the pagination control outside the keyed event state.
+        let mut content = column![rows].spacing(6);
         if self.dashboard.more_logs {
-            rows = rows.push(
-                None,
+            content = content.push(
                 button(self.t("加载更早记录", "Load older events"))
                     .on_press_maybe(
                         (!self.busy && !self.dashboard.page_read.loading())
@@ -282,6 +289,6 @@ impl App {
                     .style(action_style),
             );
         }
-        rows.into()
+        content.into()
     }
 }

@@ -755,6 +755,97 @@ fn history_cursor_keeps_lookahead_for_the_next_batch() {
 }
 
 #[tokio::test]
+async fn log_pagination_keeps_widget_state_across_last_page() {
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::login_fixture();
+    app.page = Page::Logs;
+    let entry = |id| bitnet_core::HistoryEvent {
+        id,
+        at: 100,
+        kind: "health_degraded".into(),
+        message: "sample".into(),
+        account: None,
+        duration_ms: Some(50),
+        details: Some(serde_json::json!({"test_field":"sample result", "total":2})),
+    };
+    let mut tree = Tree::empty();
+    let mut render = |app: &App| {
+        let mut view = app.logs_view();
+        tree.diff(view.as_widget_mut());
+        let _ = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(512., 500.)),
+        );
+    };
+    render(&app);
+    app.dashboard.more_logs = true;
+    app.dashboard.logs.extend((51..=100).rev().map(entry));
+    render(&app);
+    app.toggle_log(100);
+    render(&app);
+    app.dashboard.logs.insert(0, entry(101));
+    render(&app);
+    app.dashboard.logs.extend((2..=50).rev().map(entry));
+    render(&app);
+    app.dashboard.logs.push(entry(1));
+    app.dashboard.more_logs = false;
+    render(&app);
+    app.dashboard.logs.clear();
+    app.dashboard.expanded.clear();
+    render(&app);
+}
+
+#[tokio::test]
+async fn log_modal_mask_does_not_start_window_drag() {
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::login_fixture();
+    app.dashboard.size = Some(Size::new(860., 480.));
+    let mut tree = Tree::empty();
+    for page in [Page::Dashboard, Page::Logs, Page::Dashboard, Page::Logs] {
+        app.page = page;
+        let mut view = app.shell();
+        tree.diff(view.as_widget_mut());
+        let size = Size::new(860., 480.);
+        let bounds = Rectangle::with_size(size);
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+        if page == Page::Logs {
+            for event in [
+                iced::Event::Mouse(iced::mouse::Event::ButtonPressed(iced::mouse::Button::Left)),
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )),
+            ] {
+                let mut bus = iced::advanced::shell::Bus::new();
+                let mut shell = iced::advanced::Shell::new(
+                    &iced::advanced::graphics::core::window::Headless,
+                    iced::advanced::shell::Waker::noop(),
+                    &mut bus,
+                );
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &event,
+                    Layout::new(&node),
+                    iced::mouse::Cursor::Available(iced::Point::new(30., 60.)),
+                    &renderer,
+                    &mut shell,
+                    &bounds,
+                );
+                assert!(!bus.drain().any(|(msg, _)| matches!(msg, Message::Drag)));
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn log_detail_drag_copy_and_live_insert_preserve_selection() {
     use iced::{keyboard, mouse, Point};
     let renderer =

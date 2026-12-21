@@ -241,6 +241,18 @@ pub async fn open_in_browser(
     .map_err(|_| failure())?
 }
 
+/// Open the engine's log directory in the user's desktop file manager.
+pub async fn open_log_folder(scope: bitnet_core::Scope) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(paths) = bitnet_platform::paths(scope) else {
+            return false;
+        };
+        paths.log_dir.is_dir() && paths.log_dir.to_str().is_some_and(launch_browser)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[cfg(windows)]
 pub(super) fn launch_browser(uri: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;

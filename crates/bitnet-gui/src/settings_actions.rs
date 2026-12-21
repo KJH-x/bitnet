@@ -56,6 +56,11 @@ pub(crate) enum Action {
     VerifiedUpdate(u64, Result<Option<CheckedUpdate>, AppError>),
     InstallVerifiedUpdate,
     CloseInstaller,
+    OpenLogFolder,
+    LogFolderOpened(bool),
+    ExportHistory,
+    HistoryExportPrepared(Scope, Result<String, AppError>),
+    HistoryExportSaved(Result<bool, ()>),
     Export(ExportTo),
     ExportPrepared(ExportTo, Scope, Result<String, AppError>),
     ExportCopied(bool),
@@ -532,6 +537,73 @@ impl App {
                 return self.maintain(action);
             }
             Action::CloseInstaller => self.settings_actions.update_install = None,
+            Action::OpenLogFolder => {
+                if crate::preview_only() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    bitnet_runtime::diagnostics::open_log_folder(self.update_scope()),
+                    |ok| Message::SettingsAction(Action::LogFolderOpened(ok)),
+                );
+            }
+            Action::LogFolderOpened(ok) => {
+                if !ok {
+                    self.show_notice(
+                        true,
+                        self.t("无法打开日志目录", "Could not open the log folder")
+                            .into(),
+                    );
+                }
+            }
+            Action::ExportHistory => {
+                if crate::preview_only()
+                    || self.busy
+                    || self.settings_actions.export_pending
+                    || !self.snapshot_current
+                {
+                    return Task::none();
+                }
+                self.settings_actions.export_pending = true;
+                let scope = self.update_scope();
+                return Task::perform(export_history(scope), move |result| {
+                    Message::SettingsAction(Action::HistoryExportPrepared(scope, result))
+                });
+            }
+            Action::HistoryExportPrepared(scope, result) => {
+                match result {
+                    Ok(encoded) if scope == self.update_scope() && self.snapshot_current => {
+                        return save_export(encoded, self.english(), true);
+                    }
+                    Ok(_) => {
+                        self.show_notice(
+                            true,
+                            self.t(
+                                "后台连接已变化，请重新导出",
+                                "Engine changed. Export again.",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(error) => self.show_notice(true, error.message),
+                }
+                self.settings_actions.export_pending = false;
+            }
+            Action::HistoryExportSaved(result) => {
+                self.settings_actions.export_pending = false;
+                match result {
+                    Ok(true) => self.show_notice(
+                        false,
+                        self.t("全部事件日志已导出", "All retained events exported")
+                            .into(),
+                    ),
+                    Ok(false) => {}
+                    Err(()) => self.show_notice(
+                        true,
+                        self.t("无法保存日志文件", "Could not save the event log")
+                            .into(),
+                    ),
+                }
+            }
             Action::Export(destination) => {
                 if self.busy || self.settings_actions.export_pending || !self.snapshot_current {
                     return Task::none();
@@ -587,7 +659,7 @@ impl App {
                     ExportTo::Clipboard => iced::clipboard::write(encoded).map(|result| {
                         Message::SettingsAction(Action::ExportCopied(result.is_ok()))
                     }),
-                    ExportTo::File => save_settings_export(encoded, self.english()),
+                    ExportTo::File => save_export(encoded, self.english(), false),
                 };
             }
             Action::ExportCopied(copied) => {
@@ -626,11 +698,58 @@ impl App {
     }
 }
 
-fn save_settings_export(encoded: String, english: bool) -> Task<Message> {
+async fn export_history(scope: Scope) -> Result<String, AppError> {
+    let client = Client::exact(scope);
+    let mut before = i64::MAX;
+    let mut limit = 30;
+    let mut events = Vec::new();
+    loop {
+        let result = client
+            .command(bitnet_core::Command::HistoryBefore {
+                limit,
+                before_id: before,
+            })
+            .await;
+        let rows = match result {
+            Ok(ReplyData::History(rows)) => rows,
+            Err(_) if limit > 1 => {
+                // A page may exceed the IPC frame limit. Retry from the same cursor.
+                limit = (limit / 2).max(1);
+                continue;
+            }
+            Err(error) => return Err(error),
+            _ => {
+                return Err(AppError::new(
+                    ErrorCode::Incompatible,
+                    "Unexpected history response",
+                ))
+            }
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if rows.iter().any(|row| row.id >= before)
+            || rows.windows(2).any(|pair| pair[0].id <= pair[1].id)
+        {
+            return Err(AppError::new(
+                ErrorCode::Incompatible,
+                "Invalid history page",
+            ));
+        }
+        before = rows.last().unwrap().id;
+        events.extend(rows);
+    }
+    serde_json::to_string_pretty(&serde_json::json!({
+        "scope": scope, "exported_at": bitnet_core::now_secs(), "events": events,
+    }))
+    .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode event history"))
+}
+
+fn save_export(encoded: String, english: bool, history: bool) -> Task<Message> {
     let (send, receive) = iced::futures::channel::oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
         let result = (|| {
-            let Some(path) = save_dialog(english)? else {
+            let Some(path) = save_dialog(english, history)? else {
                 return Ok(false);
             };
             if !path.is_absolute() {
@@ -641,19 +760,34 @@ fn save_settings_export(encoded: String, english: bool) -> Task<Message> {
         })();
         let _ = send.send(result);
     });
-    Task::perform(async move { receive.await.unwrap_or(Err(())) }, |result| {
-        Message::SettingsAction(Action::ExportSaved(result))
-    })
+    Task::perform(
+        async move { receive.await.unwrap_or(Err(())) },
+        move |result| {
+            Message::SettingsAction(if history {
+                Action::HistoryExportSaved(result)
+            } else {
+                Action::ExportSaved(result)
+            })
+        },
+    )
 }
 
 #[cfg(windows)]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
+fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
     use std::os::windows::process::CommandExt as _;
     let system = std::env::var_os("SystemRoot").ok_or(())?;
     let program = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
     let mut command = Command::new(program);
     command.creation_flags(0x0800_0000);
     command.env("BITNET_SAVE_LANGUAGE", if english { "en" } else { "zh" });
+    command.env(
+        "BITNET_SAVE_NAME",
+        if history {
+            "bitnet-events.json"
+        } else {
+            "bitnet-settings.json"
+        },
+    );
     command.args([
         "-NoProfile",
         "-STA",
@@ -667,7 +801,8 @@ try {
     $dialog.Title = if ($env:BITNET_SAVE_LANGUAGE -eq 'en') { 'Export settings' } else {
         -join [char[]]@(0x5BFC, 0x51FA, 0x8BBE, 0x7F6E)
     }
-    $dialog.FileName = 'bitnet-settings.json'
+    $dialog.FileName = $env:BITNET_SAVE_NAME
+    if ($env:BITNET_SAVE_NAME -eq 'bitnet-events.json') { $dialog.Title = if ($env:BITNET_SAVE_LANGUAGE -eq 'en') { 'Export event history' } else { -join [char[]]@(0x5BFC, 0x51FA, 0x65E5, 0x5FD7) } }
     $dialog.Filter = 'JSON (*.json)|*.json'
     $dialog.DefaultExt = 'json'
     $dialog.RestoreDirectory = $true
@@ -683,11 +818,12 @@ try {
 }
 
 #[cfg(target_os = "linux")]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
-    let title = if english {
-        "Export settings"
-    } else {
-        "导出设置"
+fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
+    let (title, name) = match (english, history) {
+        (true, true) => ("Export event history", "bitnet-events.json"),
+        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, false) => ("Export settings", "bitnet-settings.json"),
+        (false, false) => ("导出设置", "bitnet-settings.json"),
     };
     let kde = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
@@ -708,7 +844,7 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
             "--title",
             title,
             "--getsavefilename",
-            "bitnet-settings.json",
+            name,
             "*.json|JSON (*.json)",
         ]);
     } else {
@@ -719,7 +855,7 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
             "--title",
             title,
             "--filename",
-            "bitnet-settings.json",
+            name,
             "--file-filter",
             "JSON | *.json",
         ]);
@@ -728,14 +864,15 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
 }
 
 #[cfg(target_os = "macos")]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
-    let prompt = if english {
-        "Export settings"
-    } else {
-        "导出设置"
+fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
+    let (prompt, name) = match (english, history) {
+        (true, true) => ("Export event history", "bitnet-events.json"),
+        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, false) => ("Export settings", "bitnet-settings.json"),
+        (false, false) => ("导出设置", "bitnet-settings.json"),
     };
     let mut command = Command::new("/usr/bin/osascript");
-    command.args(["-e", "on run argv", "-e", "try", "-e", "return POSIX path of (choose file name with prompt (item 1 of argv) default name \"bitnet-settings.json\")", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try", "-e", "end run", prompt]);
+    command.args(["-e", "on run argv", "-e", "try", "-e", "return POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try", "-e", "end run", prompt, name]);
     dialog_output(command)
 }
 
