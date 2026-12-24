@@ -51,6 +51,7 @@ fn spawn(root: &ApprovedRoot, role: Role, args: &[&str]) -> io::Result<()> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DesktopAction {
     Window,
+    SystemWindow,
     TrayOnly,
     LegacyWindow,
     PersonalEngine,
@@ -60,6 +61,7 @@ impl DesktopAction {
     fn invocation(self) -> (Role, &'static [&'static str]) {
         match self {
             Self::Window => (Role::Tray, &["--show"]),
+            Self::SystemWindow => (Role::Tray, &["--show", "--system"]),
             Self::TrayOnly => (Role::Tray, &[]),
             Self::LegacyWindow => (Role::Gui, &["--show"]),
             Self::PersonalEngine => (Role::Engine, &["--user"]),
@@ -74,7 +76,7 @@ pub(super) async fn start(root: &ApprovedRoot, action: DesktopAction) -> io::Res
         .ok_or(io::ErrorKind::PermissionDenied)?;
     let session_id = session(std::process::id())?;
     let (role, args) = action.invocation();
-    if action == DesktopAction::Window {
+    if matches!(action, DesktopAction::Window | DesktopAction::SystemWindow) {
         root.image(Role::Gui)?;
     }
     if process_is_elevated(unsafe { GetCurrentProcess() })? {
@@ -96,7 +98,7 @@ pub(super) async fn start(root: &ApprovedRoot, action: DesktopAction) -> io::Res
         spawn(root, role, args)?;
     }
     // Legacy clients predate the visible-window acknowledgement.
-    if action != DesktopAction::Window {
+    if !matches!(action, DesktopAction::Window | DesktopAction::SystemWindow) {
         return Ok(());
     }
     let pipe = format!(r"\\.\pipe\BitNetGui-v1-{session_id}-{sid}");
@@ -223,6 +225,10 @@ mod tests {
     fn desktop_actions_keep_tray_parent_and_do_not_show_hidden_clients() {
         use DesktopAction::*;
         assert_eq!(Window.invocation(), (Role::Tray, &["--show"][..]));
+        assert_eq!(
+            SystemWindow.invocation(),
+            (Role::Tray, &["--show", "--system"][..])
+        );
         assert_eq!(TrayOnly.invocation(), (Role::Tray, &[][..]));
         assert_eq!(PersonalEngine.invocation(), (Role::Engine, &["--user"][..]));
         assert_eq!(LegacyWindow.invocation(), (Role::Gui, &["--show"][..]));

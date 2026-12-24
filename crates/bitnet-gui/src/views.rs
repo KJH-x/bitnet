@@ -38,7 +38,7 @@ fn scroller<'a>(content: impl Into<Element<'a, Message>>) -> iced::widget::Scrol
 }
 
 pub(super) fn action_style(theme: &Theme, status: button::Status) -> button::Style {
-    design::flat_button(theme, status)
+    design::bare_button(theme, status)
 }
 
 fn field_row<'a>(label: &'a str, control: Element<'a, Message>) -> Element<'a, Message> {
@@ -130,7 +130,7 @@ fn eye_button<'a>(open: bool) -> Element<'a, Message> {
         Message::TogglePassword,
         30.0,
     )
-    .style(design::flat_button)
+    .style(design::bare_button)
     .into()
 }
 
@@ -144,7 +144,7 @@ fn toolbar_control<'a>(
         .width(width)
         .height(TOOLBAR_HEIGHT)
         .padding(0)
-        .style(design::flat_button)
+        .style(design::bare_button)
         .on_press(msg)
         .into()
 }
@@ -156,6 +156,14 @@ fn ips_eye_button<'a>(open: bool) -> Element<'a, Message> {
     )
 }
 
+fn remove_target<'a>(label: &'static str, action: Message) -> Element<'a, Message> {
+    iced::widget::tooltip(
+        icon_button(trash_icon(14.), action, 30.).style(design::delete_button),
+        text(label),
+        iced::widget::tooltip::Position::Left,
+    )
+    .into()
+}
 struct TrashIcon;
 
 impl<Message> iced::widget::canvas::Program<Message> for TrashIcon {
@@ -475,25 +483,25 @@ fn sized_chip<'a>(
         .interaction(mouse::Interaction::Pointer)
         .into()
 }
-fn zebra<'a>() -> impl FnMut(&'a str, String) -> Element<'a, Message> {
+fn zebra<'a>() -> impl FnMut(&'a str, String, bool) -> Element<'a, Message> {
     let mut alternate = false;
-    move |label, value| {
+    move |label, value, warn| {
         alternate = !alternate;
-        let cell = |v: String| {
-            text(v)
-                .size(13)
-                .width(Length::Fill)
-                .align_x(alignment::Horizontal::Center)
-        };
         container(
             row![
-                cell(label.into()),
-                iced::widget::rule::vertical(1),
-                cell(value)
+                text(label)
+                    .size(13)
+                    .width(Length::Fill)
+                    .style(design::text_style(design::muted)),
+                text(value).size(13).style(design::text_style(if warn {
+                    design::warning
+                } else {
+                    design::text
+                }))
             ]
-            .height(29)
             .align_y(alignment::Vertical::Center),
         )
+        .padding([6, 10])
         .style(move |theme| {
             if alternate {
                 design::chrome(theme)
@@ -774,7 +782,7 @@ impl App {
                 button(text(self.t("本次忽略", "Ignore once")).size(d.typography.body))
                     .on_press(decision(None))
                     .padding([d.space.xs + 2.0, d.space.md])
-                    .style(design::flat_button),
+                    .style(design::bare_button),
             ]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center),
@@ -861,19 +869,23 @@ impl App {
         if let Some(confirmation) = confirmation {
             layers = layers.push(self.confirmation_view(confirmation));
         }
-        let layers: Element<'_, Message> = if !self.notice_in_toolbar() {
-            if let Some(banner) = self.notice_banner() {
-                column![
-                    layers,
-                    container(banner).center_x(Length::Fill).padding([0, 6])
-                ]
-                .into()
-            } else {
-                layers.into()
-            }
-        } else {
-            layers.into()
-        };
+        if let Some(banner) = self.notice_banner() {
+            layers = layers.push(
+                container(iced::widget::opaque(banner))
+                    .padding(iced::Padding {
+                        bottom: if overlay_open || self.page != Page::Dashboard {
+                            58.
+                        } else {
+                            48.
+                        },
+                        left: 10.,
+                        right: 10.,
+                        top: 8.,
+                    })
+                    .center_x(Length::Fill)
+                    .align_bottom(Length::Fill),
+            );
+        }
         use mouse::Interaction::{
             ResizingDiagonallyDown, ResizingDiagonallyUp, ResizingHorizontally, ResizingVertically,
         };
@@ -938,22 +950,12 @@ impl App {
             Message::Navigate(Page::Dashboard | Page::Diagnostics)
         );
         let footer: Option<Element<'_, Message>> = match &close {
-            Message::Navigate(Page::Dashboard) if self.page == Page::Logs => Some(
-                row![
-                    button(self.t("打开日志目录", "Open log folder"))
-                        .on_press(Message::SettingsAction(SettingsAction::OpenLogFolder))
-                        .style(design::flat_button),
-                    button(self.t("导出全部事件…", "Export all events…"))
-                        .on_press_maybe(
-                            (self.snapshot_current && !self.settings_actions.export_pending)
-                                .then_some(Message::SettingsAction(SettingsAction::ExportHistory))
-                        )
-                        .style(design::flat_button)
-                ]
-                .spacing(6)
-                .wrap()
-                .into(),
-            ),
+            Message::AccountCancel => Some(self.add_account_actions()),
+            Message::CancelHealthEditor
+            | Message::SettingsAction(SettingsAction::CloseIpv6Editor) => {
+                Some(self.editor_footer(close.clone()))
+            }
+
             Message::HealthDetail(None) if self.health_detail == Some(HealthDetail::Ipv6) => Some(
                 button(self.t("诊断与修复", "Diagnose and repair"))
                     .on_press(Message::OpenIpv6Diagnostics)
@@ -967,7 +969,7 @@ impl App {
                         .style(action_style)
                         .into(),
                 ),
-                Page::Statistics => Some(self.refresh_statistics_action()),
+                Page::Diagnostics => Some(self.diagnostic_actions()),
                 Page::Settings => self.settings_footer(),
                 _ => None,
             },
@@ -1001,14 +1003,33 @@ impl App {
             // The editor manages its own scroll position.
             content
         } else {
-            let mut scroll = scroller(content);
-            if !fixed_layout && self.health_detail.is_some() {
-                scroll = scroll.height(if self.compact_dashboard() && footer.is_some() {
-                    Length::Fill.max(330.)
+            // Shrink measures the body first. Reserve the fixed footer before that pass.
+            let size = self
+                .dashboard
+                .size
+                .unwrap_or_else(|| crate::dashboard::minimum(self.compact_dashboard()));
+            let footer_height = if footer.is_none() {
+                0.
+            } else if fixed_layout && self.page == Page::Diagnostics && size.width < 520. {
+                78.
+            } else {
+                34.
+            };
+            let chrome = 16.
+                + 2. * d.card.pad
+                + TOOLBAR_HEIGHT
+                + 5.
+                + d.card.gap
+                + if footer.is_some() {
+                    footer_height + d.card.gap
                 } else {
-                    Length::Shrink.max(330.)
-                });
+                    0.
+                };
+            let mut available = (size.height - chrome).max(42.);
+            if !fixed_layout && self.health_detail.is_some() {
+                available = available.min(330.);
             }
+            let scroll = scroller(content).height(Length::Shrink.max(available));
             scroll.into()
         };
         let mut dialog = dialog.push(content);
@@ -1028,20 +1049,10 @@ impl App {
         .into()
     }
 
-    fn notice_in_toolbar(&self) -> bool {
-        self.page == Page::Dashboard
-            && self.health_detail.is_none()
-            && self.confirmation.is_none()
-            && !self.account_editing
-            && self.quick_login.is_none()
-            && self.network_prompt.is_none()
-            && self.health_editor.is_none()
-    }
-
     fn notice_banner(&self) -> Option<Element<'_, Message>> {
         let activity = if self.connecting {
             Some(self.t("正在连接本机引擎…", "Connecting to the local engine…"))
-        } else if self.busy {
+        } else if self.busy && (!self.compact_dashboard() || self.page != Page::Dashboard) {
             Some(self.t("正在处理…", "Working…"))
         } else {
             None
@@ -1051,7 +1062,7 @@ impl App {
                 *error,
                 message.as_str(),
                 Some((
-                    if self.compact_dashboard() && self.notice_in_toolbar() {
+                    if self.compact_dashboard() {
                         "×"
                     } else {
                         self.t("关闭", "Dismiss")
@@ -1082,10 +1093,19 @@ impl App {
         } else {
             design::success
         };
+        let limit = if self.compact_dashboard() {
+            if self.notice.is_some() {
+                248.
+            } else {
+                154.
+            }
+        } else {
+            395.
+        };
         let mut banner = row![text(message)
+            .width(Length::Shrink.max(limit))
             .line_height(text::LineHeight::Relative(1.2))
             .size(12)
-            .width(Length::Fill)
             .style(design::text_style(ink))]
         .spacing(4)
         .align_y(alignment::Vertical::Center);
@@ -1099,8 +1119,8 @@ impl App {
         }
         Some(
             container(banner)
-                .padding([2, 6])
-                .width(Length::Fill.max(WIDE))
+                .padding([5, 8])
+                .width(Length::Shrink.max(NARROW))
                 .style(design::panel)
                 .into(),
         )
@@ -1168,23 +1188,10 @@ impl App {
             container(body)
                 .width(Length::Fill)
                 .height(
-                    if matches!(
-                        self.page,
-                        Page::Statistics
-                            | Page::Accounts
-                            | Page::Status
-                            | Page::Service
-                            | Page::Logs
-                            | Page::Report
-                            | Page::Diagnostics
-                    ) || (self.page == Page::Networks
-                        && self.network_section == NetworkSection::Adapters)
-                        || (self.page == Page::Settings
-                            && self.settings_tab != SettingsTab::Transfer)
-                    {
-                        Length::Shrink
-                    } else {
+                    if self.page == Page::Settings && self.settings_tab == SettingsTab::Transfer {
                         Length::Fill.max(size.height)
+                    } else {
+                        Length::Shrink
                     },
                 )
                 .into(),
@@ -1194,22 +1201,16 @@ impl App {
                 Page::Dashboard
             }),
             width,
-            (self.page == Page::Networks && self.network_section == NetworkSection::Adapters)
-                .then(|| self.adapter_tools()),
+            match self.page {
+                Page::Networks if self.network_section == NetworkSection::Adapters => {
+                    Some(self.adapter_tools())
+                }
+                Page::Logs => Some(self.event_filters()),
+                Page::Status => Some(ips_eye_button(self.ips_revealed)),
+                _ => None,
+            },
         );
         stack![layer(home, true), dialog].into()
-    }
-
-    fn refresh_statistics_action(&self) -> Element<'_, Message> {
-        let d = design::get();
-        button(text(self.t("刷新统计", "Refresh statistics")).size(d.typography.body))
-            .on_press_maybe(
-                (!self.busy && !self.dashboard.stats_read.loading() && self.snapshot_current)
-                    .then_some(Message::Run(Command::Statistics)),
-            )
-            .padding([d.space.xs + 2.0, d.space.md])
-            .style(design::flat_button)
-            .into()
     }
 
     fn status_view(&self, size: Size) -> Element<'_, Message> {
@@ -1333,19 +1334,6 @@ impl App {
                     .wrapping(text::Wrapping::None)
                     .width(Length::Shrink),
                 badge(auth, auth_role(&snapshot.session.auth)),
-                button(
-                    container(
-                        iced::widget::canvas(EyeIcon {
-                            open: self.ips_revealed
-                        })
-                        .width(14)
-                        .height(14)
-                    )
-                    .center(20)
-                )
-                .padding(0)
-                .style(design::flat_button)
-                .on_press(Message::ToggleIps),
             ]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center),
@@ -1471,7 +1459,7 @@ impl App {
                         Length::Fill,
                     )
                     .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
-                    .style(design::flat_button),
+                    .style(design::bare_button),
                 );
             }
         } else {
@@ -1488,9 +1476,9 @@ impl App {
             actions = actions.push(
                 control(
                     if compact {
-                        self.t("重新认证…", "Re-login…")
+                        self.t("重新认证", "Re-login")
                     } else {
-                        self.t("重新认证…", "Reauthenticate…")
+                        self.t("重新认证", "Reauthenticate")
                     },
                     Length::Fixed(if self.english() { 148. } else { 108. }),
                 )
@@ -1498,7 +1486,7 @@ impl App {
                     (portal_controls && !snapshot.accounts.is_empty())
                         .then_some(Message::Ask(Confirmation::ForceLogin)),
                 )
-                .style(design::flat_button),
+                .style(design::bare_button),
             );
         }
         actions = actions.push(
@@ -1548,7 +1536,11 @@ impl App {
         )
     }
 
-    fn probe_outcome(&self, outcome: bitnet_core::ProbeOutcome) -> &'static str {
+    fn probe_outcome(
+        &self,
+        outcome: bitnet_core::ProbeOutcome,
+        status: Option<u16>,
+    ) -> &'static str {
         use bitnet_core::ProbeOutcome::*;
         match outcome {
             Match => self.t("符合预期", "Expected response"),
@@ -1556,6 +1548,7 @@ impl App {
             UnexpectedBody => self.t("响应内容与预期不同", "Unexpected response body"),
             InvalidTarget => self.t("地址无效", "Invalid address"),
             Timeout => self.t("超时", "Timed out"),
+            RequestFailed if status.is_some() => self.t("响应读取失败", "Response read failed"),
             RequestFailed => self.t("连接失败", "Connection failed"),
             BodyLimit => self.t("响应内容过大", "Response too large"),
         }
@@ -1710,7 +1703,7 @@ impl App {
                             name.split_once("://").map_or(name, |(_, url)| url),
                             status,
                             probe.outcome == ProbeOutcome::Match,
-                            (self.probe_outcome(probe.outcome), transport),
+                            (self.probe_outcome(probe.outcome, probe.status), transport),
                             probe.elapsed_ms,
                         ));
                     }
@@ -1896,7 +1889,7 @@ impl App {
                             probe
                                 .outcome
                                 .map_or(self.t("无结果", "No result"), |result| {
-                                    self.probe_outcome(result)
+                                    self.probe_outcome(result, probe.status)
                                 })
                         };
                         let status = probe
@@ -1907,7 +1900,7 @@ impl App {
                             .map_or(target.as_str(), |(_, rest)| {
                                 rest.split('/').next().unwrap_or(rest)
                             });
-                        let ok = probe.status.is_some_and(|v| (200..300).contains(&v));
+                        let ok = probe.outcome == Some(ProbeOutcome::Match);
                         let host = if probe.kind == Ipv6ProbeKind::LargePacket
                             && !host.contains("1600 B")
                         {
@@ -2034,7 +2027,11 @@ impl App {
                 )
                 .secure(!self.password_visible())
                 .on_input_maybe(editable.then_some(Message::PasswordChanged))
-                .on_submit_maybe(can_submit.then_some(Message::TemporaryLogin))
+                .on_submit(if can_submit {
+                    Message::TemporaryLogin
+                } else {
+                    Message::IgnoreEnter
+                })
                 .padding(10)
                 .width(Length::Fill),
                 eye_button(self.password_visible()),
@@ -2057,7 +2054,7 @@ impl App {
             row![
                 action_button(self.t("单次登录", "Sign in once"), 128.0)
                     .on_press_maybe(can_submit.then_some(Message::TemporaryLogin))
-                    .style(design::flat_button),
+                    .style(design::bare_button),
                 action_button(self.t("验证并保存", "Verify and save"), 128.0)
                     .on_press_maybe(verify)
                     .style(design::solid),
@@ -2079,15 +2076,30 @@ impl App {
             .snapshot
             .as_ref()
             .and_then(|s| s.settings.selected_account.as_deref());
-        let available = !self.busy && self.snapshot_current;
+        let store_available = self
+            .snapshot
+            .as_ref()
+            .is_none_or(|s| s.credential_store_available != Some(false));
+        let available = !self.busy && self.snapshot_current && store_available;
 
         let mut rows = column![].spacing(0.0);
         if accounts.is_empty() {
             rows = rows.push(
                 container(
-                    text(self.t("尚未保存账号", "No saved accounts"))
-                        .size(d.typography.body)
-                        .style(design::text_style(design::muted)),
+                    text(if store_available {
+                        self.t("尚未保存账号", "No saved accounts")
+                    } else {
+                        self.t(
+                            "无法读取账号库，请检查后台服务。",
+                            "Could not read saved accounts. Check the background service.",
+                        )
+                    })
+                    .size(d.typography.body)
+                    .style(design::text_style(if store_available {
+                        design::muted
+                    } else {
+                        design::warning
+                    })),
                 )
                 .padding([d.space.lg, 0.0]),
             );
@@ -2128,7 +2140,7 @@ impl App {
                     .on_press_maybe(target.map(Message::SwitchAccount))
                     .width(Length::Fixed(cell_width))
                     .padding([3.0, 0.0])
-                    .style(design::flat_button)
+                    .style(design::bare_button)
                     .into()
             };
 
@@ -2186,6 +2198,43 @@ impl App {
         card(content).into()
     }
 
+    fn account_verify_message(&self) -> Option<Message> {
+        let ready = !self.busy
+            && self.snapshot_current
+            && self.snapshot.as_ref().and_then(selected_binding).is_some()
+            && !self.account.username.trim().is_empty()
+            && !self.account.password.is_empty();
+        ready
+            .then(|| self.snapshot.as_ref().and_then(confirmation_target))
+            .flatten()
+            .map(|(fingerprint, _)| Message::AccountSave(fingerprint))
+    }
+    fn add_account_actions(&self) -> Element<'_, Message> {
+        let d = design::get();
+        let verifying = self.credential_request == Some(CredentialRequest::VerifyAccount);
+        let verify = self.account_verify_message();
+        Element::from(
+            row![
+                Space::new().width(Length::Fill),
+                button(text(self.t("取消", "Cancel")).size(d.typography.body))
+                    .on_press_maybe((!verifying).then_some(Message::AccountCancel))
+                    .padding([d.space.xs + 2.0, d.space.md])
+                    .style(design::bare_button),
+                button(
+                    text(if verifying {
+                        self.t("正在验证登录…", "Verifying sign-in…")
+                    } else {
+                        self.t("确认并验证", "Verify and save")
+                    })
+                    .size(d.typography.body)
+                )
+                .on_press_maybe(verify)
+                .padding([d.space.xs + 2.0, d.space.md])
+                .style(design::solid),
+            ]
+            .spacing(d.space.sm),
+        )
+    }
     fn add_account_dialog(&self) -> Element<'_, Message> {
         let d = design::get();
         let mut adapters = Vec::new();
@@ -2216,33 +2265,32 @@ impl App {
             Some(ssid) => format!("{} ({ssid})", interface.name),
             None => interface.name.clone(),
         };
-        let ready = !self.busy
-            && self.snapshot_current
-            && current.is_some()
-            && !self.account.username.trim().is_empty()
-            && !self.account.password.is_empty();
-        let verify = ready
-            .then(|| self.snapshot.as_ref().and_then(confirmation_target))
-            .flatten()
-            .map(|(fingerprint, _)| Message::AccountSave(fingerprint));
+        let verify = self.account_verify_message();
+        let compact = self.compact_dashboard();
+        let padding = if compact {
+            [3., 6.]
+        } else {
+            [d.space.sm, d.space.md]
+        };
         let verifying = self.credential_request == Some(CredentialRequest::VerifyAccount);
-        let mut body = column![
+        let body = column![
             field_row(
-                self.t("校园账号", "Campus account"),
-                input(self.t("学号或账号", "Student ID or username"), &self.account.username)
+                self.t("校园账号",if compact{"Account"}else{"Campus account"}),
+                input(self.t("学号或账号",if compact{"Student ID"}else{"Student ID or username"}), &self.account.username)
                     .id("add-account-username")
                     .on_input_maybe((!verifying).then_some(Message::UsernameChanged))
                     .on_submit_maybe((!verifying).then_some(Message::MoveFocus(false)))
-                    .padding([d.space.sm, d.space.md])
+                    .padding(padding)
                     .into(),
             ),
             field_row(
                 self.t("密码", "Password"),
                 row![
-                    input(self.t("校园网密码", "Campus password"), &self.account.password)
+                    input(self.t("校园网密码",if compact{"Password"}else{"Campus password"}), &self.account.password)
                         .secure(!self.password_visible())
                         .on_input_maybe((!verifying).then_some(Message::PasswordChanged))
-                        .padding([d.space.sm, d.space.md])
+                        .on_submit(verify.clone().unwrap_or(Message::IgnoreEnter))
+                        .padding(padding)
                         .width(Length::Fill),
                     eye_button(self.password_visible()),
                 ]
@@ -2257,12 +2305,13 @@ impl App {
                         interface.id.clone(),
                         interface.ssid.clone(),
                     ))))
-                    .style(design::picker)
+                    .style(design::picker).padding([3,5]).text_size(if compact{12.}else{d.typography.body})
                     .width(Length::Fill)
                     .into(),
             ),
-            Self::rule(false),
-            column![
+            if compact {
+                Element::from(text(self.t("验证会退出当前账号，远程桌面可能断开。验证通过后保存。","Signs out first. Remote Desktop may disconnect. Saves after verification.")).size(12).style(design::text_style(design::warning)))
+            } else {Element::from(column![Self::rule(false),
                 text(self.t(
                     "我们会先退出当前登录，再用新账号试一次；期间网络会短暂中断。登录成功后才会保存并选为当前账号。",
                     "BitNet will sign out of the current account and try the new one; the connection drops briefly. The new account is saved and selected only if sign-in succeeds.",
@@ -2276,31 +2325,9 @@ impl App {
                 .size(d.typography.meta)
                 .style(design::text_style(design::muted)),
             ]
-            .spacing(d.space.xs),
+            .spacing(d.space.xs))},
         ]
-        .spacing(d.card.gap);
-
-        body = body.push(
-            row![
-                Space::new().width(Length::Fill),
-                button(text(self.t("取消", "Cancel")).size(d.typography.body))
-                    .on_press_maybe((!verifying).then_some(Message::AccountCancel))
-                    .padding([d.space.xs + 2.0, d.space.md])
-                    .style(design::flat_button),
-                button(
-                    text(if verifying {
-                        self.t("正在验证登录…", "Verifying sign-in…")
-                    } else {
-                        self.t("确认并验证", "Verify and save")
-                    })
-                    .size(d.typography.body)
-                )
-                .on_press_maybe(verify)
-                .padding([d.space.xs + 2.0, d.space.md])
-                .style(design::solid),
-            ]
-            .spacing(d.space.sm),
-        );
+        .spacing(if compact {4.}else{d.card.gap});
 
         self.dialog(
             self.t("添加校园账号", "Add campus account"),
@@ -2311,6 +2338,41 @@ impl App {
         )
     }
 
+    fn editor_footer(&self, cancel: Message) -> Element<'_, Message> {
+        let save = if matches!(cancel, Message::CancelHealthEditor) {
+            Message::SaveHealthEditor
+        } else {
+            Message::SettingsAction(SettingsAction::SaveIpv6Targets)
+        };
+        let mut actions = row![].spacing(5).align_y(alignment::Vertical::Center);
+        if let Some(Err(error)) = &self.settings_actions.editor_result {
+            actions = actions.push(
+                text(if self.english() {
+                    "Check URLs and matching rules"
+                } else {
+                    error.as_str()
+                })
+                .size(12)
+                .style(design::text_style(design::danger))
+                .width(Length::Fill),
+            );
+        }
+        actions
+            .push(
+                button(self.t("取消", "Cancel"))
+                    .on_press(cancel)
+                    .style(design::bare_button),
+            )
+            .push(
+                button(self.t("保存", "Save"))
+                    .on_press_maybe(
+                        (!self.busy && matches!(self.settings_actions.editor_result, Some(Ok(()))))
+                            .then_some(save),
+                    )
+                    .style(design::solid),
+            )
+            .into()
+    }
     fn health_editor_view<'a>(&'a self, entries: &'a [HealthTarget]) -> Element<'a, Message> {
         let d = design::get();
         let english = self.english();
@@ -2330,39 +2392,62 @@ impl App {
                     Some(self.t("输入文字", "Expected text"))
                 }
             };
+            let narrow = self.compact_dashboard();
+            let address = input("https://…", &entry.url)
+                .on_input(move |v| Message::HealthEntryChanged(index, v))
+                .size(d.typography.meta)
+                .padding([d.space.xs, d.space.sm])
+                .width(Length::Fill);
+            let condition = pick_list(
+                Some(entry.condition),
+                HealthCondition::ALL,
+                move |c: &HealthCondition| c.label(english).to_owned(),
+            )
+            .on_select(move |v| Message::HealthEntryExpectChanged(index, v))
+            .style(design::picker)
+            .text_size(d.typography.meta)
+            .padding([d.space.xs, d.space.sm])
+            .width(if narrow {
+                Length::Fill
+            } else {
+                Length::Fixed(if english { 170. } else { 132. })
+            });
             let value: Element<'_, Message> = match placeholder {
-                Some(placeholder) => input(placeholder, &entry.value)
-                    .on_input(move |value| Message::HealthEntryValueChanged(index, value))
+                Some(hint) => input(hint, &entry.value)
+                    .on_input(move |v| Message::HealthEntryValueChanged(index, v))
                     .size(d.typography.meta)
                     .padding([d.space.xs, d.space.sm])
-                    .width(158)
+                    .width(if narrow {
+                        Length::Fill
+                    } else {
+                        Length::Fixed(158.)
+                    })
                     .into(),
-                None => Space::new().width(158).into(),
+                None => Space::new().width(if narrow { 0. } else { 158. }).into(),
             };
-            content = content.push(
-                row![
-                    input("https://…", &entry.url)
-                        .on_input(move |value| Message::HealthEntryChanged(index, value))
-                        .size(d.typography.meta)
-                        .padding([d.space.xs, d.space.sm])
-                        .width(Length::Fill),
-                    pick_list(
-                        Some(entry.condition),
-                        HealthCondition::ALL,
-                        move |condition: &HealthCondition| condition.label(english).to_owned(),
-                    )
-                    .on_select(move |condition| Message::HealthEntryExpectChanged(index, condition))
-                    .style(design::picker)
-                    .text_size(d.typography.meta)
-                    .padding([d.space.xs, d.space.sm])
-                    .width(Length::Fixed(if self.english() { 170.0 } else { 132.0 })),
-                    value,
-                    icon_button(trash_icon(14.0), Message::HealthEntryRemoved(index), 30.0,)
-                        .style(design::bare_button),
-                ]
-                .spacing(d.space.sm)
-                .align_y(alignment::Vertical::Center),
+            let remove = remove_target(
+                self.t("删除地址", "Remove URL"),
+                Message::HealthEntryRemoved(index),
             );
+            content = if narrow {
+                content
+                    .push(
+                        row![address, remove]
+                            .spacing(4)
+                            .align_y(alignment::Vertical::Center),
+                    )
+                    .push(
+                        row![condition, value]
+                            .spacing(4)
+                            .align_y(alignment::Vertical::Center),
+                    )
+            } else {
+                content.push(
+                    row![address, condition, value, remove]
+                        .spacing(d.space.sm)
+                        .align_y(alignment::Vertical::Center),
+                )
+            };
         }
 
         content = content.push(
@@ -2372,16 +2457,7 @@ impl App {
                         (entries.len() < MAX_HEALTH_TARGETS).then_some(Message::HealthEntryAdded)
                     )
                     .padding([d.space.xs + 2.0, d.space.md])
-                    .style(design::flat_button),
-                Space::new().width(Length::Fill),
-                button(text(self.t("取消", "Cancel")).size(d.typography.body))
-                    .on_press(Message::CancelHealthEditor)
-                    .padding([d.space.xs + 2.0, d.space.md])
-                    .style(design::flat_button),
-                button(text(self.t("完成", "Done")).size(d.typography.body))
-                    .on_press(Message::SaveHealthEditor)
-                    .padding([d.space.xs + 2.0, d.space.md])
-                    .style(design::solid),
+                    .style(design::bare_button),
             ]
             .spacing(d.space.sm)
             .align_y(alignment::Vertical::Center),
@@ -2446,7 +2522,7 @@ impl App {
                 control(
                     self.t("修复安装", "Repair"),
                     maintenance(MaintenanceAction::Repair, true),
-                    design::flat_button,
+                    design::bare_button,
                 )
             ];
             {
@@ -2506,12 +2582,12 @@ impl App {
                     MaintenanceAction::ServiceStart,
                     installed && !running && self.can_start_service()
                 ),
-                design::flat_button
+                design::bare_button
             ),
             control(
                 self.t("停止后台", if compact { "Stop" } else { "Stop service" }),
                 maintenance(MaintenanceAction::ServiceStop, running && known),
-                design::flat_button
+                design::bare_button
             )
         ];
         let boot = row![
@@ -2524,13 +2600,13 @@ impl App {
                 self.t("启用", "Enable"),
                 (maintenance_ready && known && installed && !startup)
                     .then_some(Message::SetServiceAutostart(true)),
-                design::flat_button
+                design::bare_button
             ),
             control(
                 self.t("停用", "Disable"),
                 (maintenance_ready && known && installed && startup)
                     .then_some(Message::SetServiceAutostart(false)),
-                design::flat_button
+                design::bare_button
             )
         ];
         let field =
@@ -2594,7 +2670,7 @@ impl App {
         let mut stripe = zebra();
         macro_rules! stripe {
             ($k:expr,$v:expr $(,)?) => {
-                stripe($k, ($v).to_string())
+                stripe($k, ($v).to_string(), false)
             };
         }
         let mut content = column![].spacing(d.content.gap);
@@ -2608,7 +2684,11 @@ impl App {
                     self.t("认证失败", "Failed logins"),
                     statistics.login_failures
                 ),
-                stripe!(self.t("恢复连接", "Reconnections"), statistics.reconnects),
+                stripe(
+                    self.t("恢复连接", "Reconnections"),
+                    statistics.reconnects.to_string(),
+                    statistics.reconnects > 0
+                ),
                 stripe!(self.t("事件总数", "Activity events"), statistics.events),
                 stripe!(
                     self.t("累计在线时间", "Observed online duration"),
@@ -2618,13 +2698,15 @@ impl App {
                     self.t("最长连续在线", "Longest observed online segment"),
                     format_duration(statistics.longest_observed_online_seconds)
                 ),
-                stripe!(
+                stripe(
                     self.t("掉线次数", "Disconnections"),
-                    statistics.session_interruptions
+                    statistics.session_interruptions.to_string(),
+                    statistics.session_interruptions > 0
                 ),
-                stripe!(
+                stripe(
                     self.t("网络异常次数", "Health anomalies"),
-                    statistics.health_anomalies
+                    statistics.health_anomalies.to_string(),
+                    statistics.health_anomalies > 0
                 ),
                 stripe!(
                     self.t("最近成功", "Last success"),
@@ -2643,7 +2725,7 @@ impl App {
         }
         content.into()
     }
-    fn diagnostics_view(&self) -> Element<'_, Message> {
+    fn diagnostic_actions(&self) -> Element<'_, Message> {
         let d = design::get();
         let ready = self.diagnostics.is_some();
         let actions = row![
@@ -2664,16 +2746,27 @@ impl App {
             button(text(self.t("完整报告", "Full report")).size(d.typography.body))
                 .on_press_maybe(ready.then_some(Message::Navigate(Page::Report)))
                 .padding([d.space.xs + 2.0, d.space.md])
-                .style(design::flat_button),
+                .style(design::bare_button),
             button(text(self.t("复制报告", "Copy report")).size(d.typography.body))
                 .on_press_maybe(ready.then_some(Message::CopyDiagnostics))
                 .padding([d.space.xs + 2.0, d.space.md])
-                .style(design::flat_button),
+                .style(design::bare_button),
+            button(if self.ipv6_repair.show_evidence {
+                self.t("收起依据", "Hide evidence")
+            } else {
+                self.t("查看依据", "Show evidence")
+            })
+            .on_press_maybe(ready.then_some(Message::ToggleDiagnosticEvidence))
+            .padding([d.space.xs + 2.0, d.space.md])
+            .style(design::bare_button)
         ]
         .spacing(d.space.sm)
         .align_y(alignment::Vertical::Center)
         .wrap();
-
+        actions.into()
+    }
+    fn diagnostics_view(&self) -> Element<'_, Message> {
+        let d = design::get();
         let mut results = column![].spacing(d.space.sm);
         if let Some(status) = &self.ipv6_repair.result {
             results = results.push(self.repair_result_view(status));
@@ -2758,16 +2851,11 @@ impl App {
                             .on_press(Message::AskIpv6Repair(true)),
                     );
                 }
-                repair_actions = repair_actions.push(
-                    button(if self.ipv6_repair.show_evidence {
-                        self.t("收起依据", "Hide evidence")
-                    } else {
-                        self.t("查看依据", "Show evidence")
-                    })
-                    .style(design::flat_button)
-                    .on_press(Message::ToggleDiagnosticEvidence),
-                );
-                content = content.push(repair_actions.wrap());
+                if self.guided_repair_label(false).is_some()
+                    || self.guided_repair_label(true).is_some()
+                {
+                    content = content.push(repair_actions.wrap());
+                }
                 if self.ipv6_repair.show_evidence {
                     let mut evidence = column![].spacing(d.space.xs);
                     if let Some(before) = self.ipv6_repair.before() {
@@ -2783,7 +2871,7 @@ impl App {
         };
 
         results = results.push(report);
-        card(column![actions, Self::rule(false), results].spacing(d.card.gap)).into()
+        card(results).into()
     }
 
     fn repair_result_view<'a>(&'a self, result: &'a RepairResult) -> Element<'a, Message> {
@@ -2938,11 +3026,7 @@ impl App {
                 } else {
                     self.t("物理", "Physical")
                 },
-                if virtual_adapter {
-                    design::muted
-                } else {
-                    design::physical
-                },
+                design::muted,
             ),
             row![
                 text(self.t("网关", "Gateway")).size(d.typography.meta),
@@ -3128,7 +3212,7 @@ impl App {
                                 ))
                                 .on_press(Message::Cancel)
                                 .padding([d.space.xs + 2.0, d.space.md])
-                                .style(design::flat_button),
+                                .style(design::bare_button),
                                 button(match confirmation {
                                     Confirmation::TemporaryLogin { .. } =>
                                         self.t("确认登录", "Sign in"),

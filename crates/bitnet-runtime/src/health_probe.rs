@@ -129,6 +129,9 @@ pub(crate) fn web_results(settings: &Settings, health: &HealthStatus, en: bool) 
         let outcome = match probe.outcome {
             ProbeOutcome::Match => t("正常", "OK"),
             ProbeOutcome::Timeout => t("超时", "timed out"),
+            ProbeOutcome::RequestFailed if probe.status.is_some() => {
+                t("响应读取失败", "response read failed")
+            }
             ProbeOutcome::RequestFailed => t("请求失败", "request failed"),
             ProbeOutcome::UnexpectedStatus => t("状态码不符", "unexpected status"),
             ProbeOutcome::UnexpectedBody => t("正文不符", "unexpected body"),
@@ -198,6 +201,9 @@ pub(crate) fn degraded_event(
         serde_json::json!({
             "checked_at": health.checked_at, "common_outcome": common,
             "probes": probes, "dns": dns, "ipv6_status": health.ipv6_status,
+            "ipv6_checked_at": health.ipv6_checked_at,
+            "ipv6_probes": health.redacted().ipv6_probes,
+            "internet": health.internet, "dns_health": health.dns, "ipv6_health": health.ipv6,
         }),
     )
 }
@@ -967,6 +973,16 @@ mod tests {
         assert_eq!(observation.status, Some(200));
         assert_eq!(observation.body_match, None);
         assert_eq!(observation.outcome, ProbeOutcome::RequestFailed);
+        let health = HealthStatus {
+            health_probes: vec![observation],
+            ..HealthStatus::default()
+        };
+        for (en, expected) in [
+            (false, "HTTP 200 响应读取失败"),
+            (true, "HTTP 200 response read failed"),
+        ] {
+            assert!(web_results(&Settings::default(), &health, en)[0].contains(expected));
+        }
     }
 
     async fn provider_fixture(

@@ -4,7 +4,7 @@ use super::{
     setup_processes::{self, ApprovedRoot, ExitState, Role, RootKind},
     setup_recovery::{Changes, Recovery},
 };
-use bitnet_core::{AppError, Command, ErrorCode, Scope, APP_VERSION};
+use bitnet_core::{AppError, Command, ErrorCode, ReplyData, Scope, APP_VERSION};
 use bitnet_runtime::{
     client::Client,
     maintenance::windows_setup::{
@@ -282,6 +282,7 @@ fn dispatch(verb: &str, args: &[String]) -> Result<Warnings, AppError> {
                 })
         }
         Operation::Install { consent } => {
+            validate_consent(mode, &current, consent.as_deref())?;
             mode == Mode::Machine
                 || consent.is_some()
                 || (interactive
@@ -339,14 +340,31 @@ fn dispatch(verb: &str, args: &[String]) -> Result<Warnings, AppError> {
     if removing && outcome.is_ok() {
         return outcome;
     }
-    if let Some(state) = original {
+    if let Some(mut state) = original {
         if outcome
             .as_ref()
             .is_err_and(|e| setup_msi::refused(e) || e.code == ErrorCode::Cancelled)
         {
             return outcome;
         }
-        let restored = runtime.block_on(restore_frontends(state));
+        let upgraded = !removing && outcome.is_ok() && current.client().is_some();
+        let system = upgraded && mode == Mode::Machine;
+        if upgraded && interactive {
+            state.gui = true;
+            state.tray = true;
+        }
+        if system {
+            // The service has been verified by the privileged transaction. Do not
+            // resurrect the personal engine or keep its fallback preference.
+            state.personal_engine = false;
+        }
+        let restored = if system {
+            windows_setup::select_desktop_scope(Scope::System)
+                .map_err(io::Error::other)
+                .and_then(|_| runtime.block_on(restore_frontends(state, true)))
+        } else {
+            runtime.block_on(restore_frontends(state, false))
+        };
         return match outcome {
             Ok(warnings) => complete(Ok(warnings), true, false, || restored),
             Err(mut error) => {
@@ -550,7 +568,10 @@ fn roots(inventory: &Inventory) -> Result<Vec<ApprovedRoot>, AppError> {
     )
 }
 
-async fn restore_frontends(mut state: setup_processes::FrontendState) -> io::Result<()> {
+async fn restore_frontends(
+    mut state: setup_processes::FrontendState,
+    system: bool,
+) -> io::Result<()> {
     if !state.gui && !state.tray && !state.personal_engine {
         return Ok(());
     }
@@ -572,7 +593,7 @@ async fn restore_frontends(mut state: setup_processes::FrontendState) -> io::Res
     state.personal_engine &= !running.personal_engine;
     let tray_can_show =
         setup_probe::version(&installed.version).is_ok_and(|v| v >= semver::Version::new(0, 2, 6));
-    setup_processes::restore_current_frontends(&state, &root, tray_can_show).await
+    setup_processes::restore_current_frontends(&state, &root, tray_can_show, system).await
 }
 
 fn payload(package: Package) -> Payload {
@@ -644,7 +665,12 @@ fn validate_consent(
             .verified
             .iter()
             .any(|p| p.root == RootKind::Client);
-    if (required || consent.is_some()) && consent != Some(&inventory.process_revision()?) {
+    if (required || consent.is_some())
+        && !match consent {
+            Some(revision) => setup_probe::consent_matches(inventory, revision)?,
+            None => false,
+        }
+    {
         return Err(AppError::new(
             ErrorCode::Busy,
             "BitNet components or processes changed. Reopen Setup and check the current list",
@@ -660,44 +686,137 @@ async fn close_clients(inventory: &Inventory, roots: &[ApprovedRoot]) -> Result<
         .iter()
         .filter(|entry| entry.root == RootKind::Client)
         .collect::<Vec<_>>();
-    for entry in clients
-        .iter()
-        .filter(|entry| matches!(entry.role, Role::Gui | Role::Tray))
-    {
-        let exited = setup_processes::request_exit(entry, roots, Duration::from_secs(5))
-            .await
-            .map_err(|_| unavailable("Could not request a verified BitNet process to exit"))?;
-        if exited == ExitState::Exited {
-            continue;
+    // Stop the tray first, as it owns GUI launches. Every target is identified
+    // by its creation time and installation root, not by the executable name.
+    for role in [Role::Tray, Role::Gui] {
+        for entry in clients.iter().filter(|entry| entry.role == role) {
+            let exited = setup_processes::request_exit(entry, roots, Duration::from_secs(5))
+                .await
+                .map_err(|_| unavailable("Could not request a verified BitNet process to exit"))?;
+            if exited != ExitState::Exited {
+                force_exit(entry, roots)?;
+            }
         }
-        force_exit(entry, roots)?;
+    }
+    let personal_present = clients.iter().any(|entry| {
+        entry.role == Role::Engine
+            && entry.session == inventory.processes.current_session
+            && entry.user_sid == inventory.processes.current_user_sid
+    });
+    if personal_present {
+        // The old process may have already exited with the tray.
+        let _ = Client::exact(Scope::User).command(Command::Shutdown).await;
     }
     for entry in clients
         .into_iter()
         .filter(|entry| !matches!(entry.role, Role::Gui | Role::Tray))
     {
-        if entry.role == Role::Engine
-            && entry.session == inventory.processes.current_session
-            && entry.user_sid == inventory.processes.current_user_sid
-        {
-            let _ = Client::exact(Scope::User).command(Command::Shutdown).await;
-        }
         let departed = setup_processes::await_exit(entry, roots, Duration::from_secs(3))
             .map_err(|_| unavailable("Could not wait for a verified BitNet process"))?;
-        if departed == ExitState::Exited {
-            continue;
+        if departed != ExitState::Exited {
+            force_exit(entry, roots)?;
         }
-        force_exit(entry, roots)?;
     }
+    verify_clients_closed(roots)
+}
+
+fn verify_clients_closed(roots: &[ApprovedRoot]) -> Result<(), AppError> {
     let current = setup_processes::snapshot(roots)
         .map_err(|_| unavailable("Could not confirm release of the BitNet client files"))?;
-    if current
+    // An inaccessible desktop process must not disappear from the shutdown
+    // accounting simply because its identity could not be read.
+    for process in current
+        .unverified
+        .iter()
+        .filter(|p| p.access_unavailable && p.session != Some(0))
+    {
+        if !setup_processes::pid_is_running(process.pid).is_ok_and(|running| !running) {
+            return Err(AppError::new(
+                ErrorCode::PermissionDenied,
+                format!(
+                "Could not verify {} PID {} after elevation. Close this process before continuing.",
+                process.role.image(), process.pid
+            ),
+            ));
+        }
+    }
+    let remaining = current
         .verified
         .iter()
-        .any(|item| item.root == RootKind::Client)
+        .filter(|item| item.root == RootKind::Client)
+        .map(|item| format!("{} PID {}", item.role.image(), item.pid))
+        .collect::<Vec<_>>();
+    if !remaining.is_empty() {
+        return Err(AppError::new(
+            ErrorCode::Busy,
+            format!(
+                "BitNet client processes are still running: {}. Close them before installation.",
+                remaining.join(", ")
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// SCM reporting STOPPED and the process actually releasing the image are
+/// separate events. Wait on the installed service process before touching MSI.
+async fn stop_system_service(roots: &[ApprovedRoot]) -> Result<(), AppError> {
+    let pid = windows_setup::service_process_id()?;
+    let before = setup_processes::snapshot(roots)
+        .map_err(|_| unavailable("Could not identify the running service process"))?;
+    let original = pid.and_then(|pid| {
+        before
+            .verified
+            .iter()
+            .find(|entry| {
+                entry.pid == pid && entry.root == RootKind::Service && entry.role == Role::Engine
+            })
+            .cloned()
+    });
+    windows_setup::set_service_running(false).await?;
+    if let Some(entry) = &original {
+        if setup_processes::await_exit(entry, roots, Duration::from_secs(3))
+            .map_err(|_| unavailable("Could not wait for the SCM service process"))?
+            != ExitState::Exited
+        {
+            force_exit(entry, roots)?;
+        }
+    } else if let Some(pid) = pid {
+        if setup_processes::pid_is_running(pid)
+            .map_err(|_| unavailable("Could not verify the SCM process exit"))?
+        {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                format!("The SCM service PID {pid} remains running and could not be identified"),
+            ));
+        }
+    }
+    let current = setup_processes::snapshot(roots)
+        .map_err(|_| unavailable("Could not verify the stopped service process"))?;
+    for entry in current
+        .verified
+        .iter()
+        .filter(|entry| entry.root == RootKind::Service && entry.role == Role::Engine)
+    {
+        if setup_processes::await_exit(entry, roots, Duration::from_secs(3))
+            .map_err(|_| unavailable("Could not wait for the stopped system engine"))?
+            != ExitState::Exited
+        {
+            force_exit(entry, roots)?;
+        }
+    }
+    let final_state = bitnet_platform::service::status();
+    let current = setup_processes::snapshot(roots)
+        .map_err(|_| unavailable("Could not verify release of service files"))?;
+    if final_state.running
+        || final_state.detail.is_some()
+        || current
+            .verified
+            .iter()
+            .any(|entry| entry.root == RootKind::Service && entry.role == Role::Engine)
     {
         return Err(unavailable(
-            "A new BitNet client process appeared during maintenance. Reopen Setup",
+            "The BitNet system background did not stop completely",
         ));
     }
     Ok(())
@@ -826,17 +945,81 @@ fn setup_stage() -> Result<SetupStage, AppError> {
     })
 }
 
+struct SetupTrace(Option<File>);
+
+impl SetupTrace {
+    fn open() -> Self {
+        let file = windows_setup::msi_log_directory().ok().and_then(|dir| {
+            std::fs::OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(dir.join(format!(
+                    "setup-{}-{}.jsonl",
+                    bitnet_core::now_ms(),
+                    std::process::id()
+                )))
+                .ok()
+        });
+        Self(file)
+    }
+
+    fn event(&mut self, phase: &str, details: serde_json::Value) {
+        use std::io::Write;
+        if let Some(file) = &mut self.0 {
+            let value = serde_json::json!({
+                "at": bitnet_core::now_secs(), "phase": phase, "setup_version": APP_VERSION,
+                "pid": std::process::id(), "service": bitnet_platform::service::status(), "details": details
+            });
+            let _ = serde_json::to_writer(&mut *file, &value);
+            let _ = file.write_all(b"\n");
+            let _ = file.flush();
+        }
+    }
+}
+
 async fn apply(
     mode: Mode,
     inventory: &Inventory,
     consent: Option<&str>,
+) -> Result<Warnings, AppError> {
+    let mut trace = SetupTrace::open();
+    let outcome = apply_transaction(mode, inventory, consent, &mut trace).await;
+    match &outcome {
+        Ok(warnings) => trace.event("complete", serde_json::json!({"warnings": warnings.0})),
+        Err(error) => trace.event(
+            "failed",
+            serde_json::json!({"error_code": error.code, "message": error.message}),
+        ),
+    }
+    outcome
+}
+
+async fn apply_transaction(
+    mode: Mode,
+    inventory: &Inventory,
+    consent: Option<&str>,
+    trace: &mut SetupTrace,
 ) -> Result<Warnings, AppError> {
     inventory.validate_upgrade(mode.value())?;
     validate_consent(mode, inventory, consent)?;
     let roots = roots(inventory)?;
     let client = mode.client();
     let system = mode == Mode::Machine;
+    if system && !bitnet_platform::service::is_admin() {
+        return Err(AppError::new(
+            ErrorCode::PermissionDenied,
+            "System setup requires an elevated administrator token",
+        ));
+    }
     let stage = setup_stage()?;
+    let _handoff = bitnet_runtime::maintenance::HandoffLock::acquire()?;
+    let start_system = system && (inventory.client().is_some() || inventory.system.is_some());
+    trace.event("preflight", serde_json::json!({
+        "mode": mode.value(), "elevated": bitnet_platform::service::is_admin(),
+        "original_service_running": inventory.service.running, "start_service_after_install": start_system,
+        "client_pids": inventory.processes.verified.iter().filter(|p| p.root == RootKind::Client)
+            .map(|p| p.pid).collect::<Vec<_>>(),
+    }));
     let mut warnings = Warnings::default();
     let new_client = stage.next(payload(client))?;
     check_package(&new_client, client)?;
@@ -891,9 +1074,16 @@ async fn apply(
     // deployment or a service restart. Recheck before closing any client.
     let fresh = setup_probe::inventory()?;
     fresh.validate_upgrade(mode.value())?;
-    validate_consent(mode, &fresh, Some(&inventory.process_revision()?))?;
+    validate_consent(mode, &fresh, consent)?;
     setup_msi::check()?;
-    close_clients(inventory, &roots).await?;
+    if let Err(error) = close_clients(&fresh, &roots).await {
+        trace.event(
+            "client_shutdown_failed",
+            serde_json::json!({"error_code": error.code, "message": error.message}),
+        );
+        return Err(error);
+    }
+    trace.event("clients_stopped", serde_json::json!({}));
     let client_dir = Package::User.directory()?;
     let path = client_dir
         .parent()
@@ -905,8 +1095,9 @@ async fn apply(
 
     let apply_result = async {
         if let Some(package) = &new_service {
-            if inventory.service.running {
-                windows_setup::set_service_running(false).await?;
+            if inventory.system.is_some() {
+                stop_system_service(&roots).await?;
+                trace.event("service_stopped", serde_json::json!({}));
             }
             let path = windows_setup::service_data_directory()?.join("settings.json");
             let previous_version = inventory.system.as_ref().map_or("", |entry| &entry.version);
@@ -918,21 +1109,14 @@ async fn apply(
             )?;
             verify_installed(Package::Service, package)?;
             windows_setup::set_service_recovery()?;
-            if inventory.service.running {
-                if let Some(settings) = &mut service_config {
-                    settings.lock = None;
-                }
-            }
-            start_policy.restore(inventory.service.running).await?;
-            if inventory.service.running {
-                verify_service().await?;
-            }
+            trace.event("service_payload_verified", serde_json::json!({}));
         }
         Changes::record(
             &mut changes.client,
             windows_setup::install(&new_client, operation(&new_client, old_client_entry)).await,
         )?;
         verify_installed(client, &new_client)?;
+        trace.event("client_payload_verified", serde_json::json!({}));
         if let Some(legacy) = legacy_entry {
             Changes::record(
                 &mut changes.legacy,
@@ -947,11 +1131,29 @@ async fn apply(
                 startup.move_to(&client.directory()?)?;
             }
         }
+        // Neither the service nor the personal engine may load a mixed
+        // generation while Windows Installer replaces client files.
+        let installed_roots = self::roots(&setup_probe::inventory()?)?;
+        verify_clients_closed(&installed_roots)?;
+        if system {
+            if let Some(settings) = &mut service_config {
+                settings.lock = None;
+            }
+            start_policy.restore(start_system).await?;
+            if start_system {
+                verify_service().await?;
+                trace.event("service_ready", serde_json::json!({}));
+            }
+        }
         Ok(())
     }
     .await;
 
     if let Err(error) = apply_result {
+        trace.event(
+            "rollback_started",
+            serde_json::json!({"error_code": error.code, "message": error.message}),
+        );
         let mut recovery = Recovery::default();
         if changes.service && bitnet_platform::service::status().running {
             recovery.record(
@@ -1025,6 +1227,13 @@ async fn apply(
     if let Some(package) = &new_service {
         stage.cache_current(Payload::Service, package)?;
     }
+    if start_system {
+        if !bitnet_platform::service::status().running {
+            trace.event("service_restart_required", serde_json::json!({}));
+            start_policy.restore(true).await?;
+        }
+        verify_service().await?;
+    }
     Ok(warnings)
 }
 
@@ -1035,7 +1244,7 @@ fn verify_installed(package: Package, expected: &VerifiedPackage) -> Result<(), 
             .eq_ignore_ascii_case(&expected.identity.product)
             && installed.version == expected.identity.version
     }) {
-        Ok(())
+        expected.verify_installed_executables(&package.directory()?)
     } else {
         Err(unavailable(
             "Windows Installer did not register the expected BitNet product",
@@ -1045,18 +1254,48 @@ fn verify_installed(package: Package, expected: &VerifiedPackage) -> Result<(), 
 
 async fn verify_service() -> Result<(), AppError> {
     let client = Client::exact(Scope::System);
+    let mut reason = "The system service is not running";
     let ready = tokio::time::timeout(Duration::from_secs(12), async {
         loop {
-            if client.status().await.is_ok_and(|snapshot| {
-                snapshot.app_version == APP_VERSION && snapshot.scope == Scope::System
-            }) {
-                break;
-            }
+            let status = bitnet_platform::service::status();
+            reason = if !status.running || status.detail.is_some() {
+                "The system service is not running"
+            } else {
+                match client.status().await {
+                    Err(_) => "The system service IPC is unavailable",
+                    Ok(snapshot)
+                        if snapshot.app_version != APP_VERSION
+                            || snapshot.scope != Scope::System =>
+                    {
+                        "The system service is running an unexpected version or scope"
+                    }
+                    Ok(_) => match client.command(Command::Diagnose).await {
+                        Ok(ReplyData::Diagnostics(report)) => {
+                            if report
+                                .get("credential_store_available")
+                                .and_then(serde_json::Value::as_bool)
+                                != Some(true)
+                            {
+                                "The system service cannot read its credential store"
+                            } else if report
+                                .get("history_available")
+                                .and_then(serde_json::Value::as_bool)
+                                != Some(true)
+                            {
+                                "The system service cannot read its history database"
+                            } else {
+                                break;
+                            }
+                        }
+                        _ => "The system service data availability could not be checked",
+                    },
+                }
+            };
             tokio::time::sleep(Duration::from_millis(180)).await;
         }
     })
     .await;
-    ready.map_err(|_| unavailable("The updated background service did not take over"))
+    ready.map_err(|_| unavailable(reason))
 }
 
 async fn finish(mode: Mode, options: Finish, inventory: &Inventory) -> Result<(), AppError> {

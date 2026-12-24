@@ -81,3 +81,24 @@ pub(crate) fn save_geometry(geometry: Geometry) -> Result<(), AppError> {
     bitnet_platform::prepare_private_directory(&directory)?;
     bitnet_platform::write_private_file(&directory.join(GEOMETRY_FILE), &data)
 }
+
+pub(crate) fn show_all_events() -> bool {
+    bitnet_platform::paths(Scope::User)
+        .ok()
+        .and_then(|paths| {
+            bitnet_platform::read_private_file(&paths.data_dir.join(DIRECTORY).join("event-filter"))
+                .ok()
+                .flatten()
+        })
+        .is_some_and(|data| data == b"all")
+}
+pub(crate) fn save_event_filter(all: bool) -> Result<(), AppError> {
+    let dir = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join(DIRECTORY);
+    bitnet_platform::prepare_private_directory(&dir)?;
+    bitnet_platform::write_private_file(
+        &dir.join("event-filter"),
+        if all { b"all" } else { b"issues" },
+    )
+}

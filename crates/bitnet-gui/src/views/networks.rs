@@ -182,6 +182,16 @@ fn choice_mark<'a>(selected: bool, enabled: bool) -> Element<'a, Message> {
     .into()
 }
 
+pub(super) fn is_loopback(i: &bitnet_core::NetworkInterface) -> bool {
+    let name = i.name.trim().to_ascii_lowercase();
+    let only_local = (!i.ipv4.is_empty() || !i.ipv6.is_empty())
+        && i.ipv4.iter().all(|ip| ip.is_loopback())
+        && i.ipv6.iter().all(|ip| ip.is_loopback());
+    only_local
+        || matches!(name.as_str(), "lo" | "lo0" | "loopback")
+        || name.starts_with("loopback pseudo-interface")
+        || name.starts_with("环回伪接口")
+}
 fn section_row<'a>(label: &'a str) -> Element<'a, Message> {
     let d = design::get();
     container(
@@ -261,7 +271,7 @@ impl App {
             .on_press(Message::ToggleAlternateAdapters)
             .height(super::TOOLBAR_HEIGHT)
             .padding([0, 12])
-            .style(design::flat_button)
+            .style(design::bare_button)
             .into()
         })
     }
@@ -381,7 +391,7 @@ impl App {
                 .push(
                     button(text(self.t("取消", "Cancel")).size(d.typography.meta))
                         .on_press(Message::NetworkBack)
-                        .style(design::flat_button),
+                        .style(design::bare_button),
                 )
                 .push(
                     button(text(self.t("继续", "Continue")).size(d.typography.meta))
@@ -484,7 +494,7 @@ impl App {
                 .width(Length::Fixed(use_width))
                 .style(|theme, status| iced::widget::button::Style {
                     border: iced::Border::default(),
-                    ..design::flat_button(theme, status)
+                    ..design::bare_button(theme, status)
                 });
         let chooser: Element<'_, Message> = if selectable {
             chooser.into()
@@ -499,17 +509,7 @@ impl App {
             } else {
                 self.t("物理", "Physical")
             },
-            if virtual_adapter {
-                design::muted
-            } else {
-                |theme| {
-                    if theme.palette().is_dark {
-                        design::physical(theme)
-                    } else {
-                        design::muted(theme)
-                    }
-                }
-            },
+            design::muted,
             type_width,
         );
         let cells: Element<'_, Message> = if self.compact_dashboard() {
@@ -724,16 +724,7 @@ impl App {
         let mut interfaces: Vec<_> = snapshot
             .interfaces
             .iter()
-            .filter(|adapter| {
-                if editable {
-                    ipv6_maintenance_target(adapter).is_some()
-                } else {
-                    // Read only: show every adapter that reports IPv6 state,
-                    // even when it cannot be maintained from here.
-                    adapter.binding().is_some() || adapter.ipv6_enabled.is_some() || adapter.up
-                }
-            })
-            .filter(|adapter| !is_alternate_adapter(adapter))
+            .filter(|adapter| !is_loopback(adapter))
             .collect();
         let active = ipv6_adapter(snapshot);
         interfaces.sort_by_key(|adapter| {
@@ -762,11 +753,21 @@ impl App {
                 (_, Some(false)) => self.t("IPv6 已禁用", "IPv6 disabled"),
                 (_, None) => self.t("IPv6 状态未知", "IPv6 status unavailable"),
             };
-            let actions: Element<'_, Message> = if editable {
-                self.ipv6_actions(adapter, true)
-            } else {
-                Space::new().into()
-            };
+            let actions: Element<'_, Message> =
+                if editable && ipv6_maintenance_target(adapter).is_some() {
+                    self.ipv6_actions(adapter, true)
+                } else {
+                    text(if !adapter.up {
+                        self.t("未连接", "Disconnected")
+                    } else if !editable {
+                        self.t("只读", "Read only")
+                    } else {
+                        self.t("此接口仅供查看", "Read-only interface")
+                    })
+                    .size(d.typography.meta)
+                    .style(design::text_style(design::muted))
+                    .into()
+                };
             body = body.push(
                 row![
                     column![
@@ -817,7 +818,7 @@ impl App {
                             interface: target.clone(),
                         }))
                     }))
-                    .style(design::flat_button),
+                    .style(design::bare_button),
             );
             actions = actions.push(
                 action_button(self.t("重启 IPv6", "Restart IPv6"), width)
@@ -826,7 +827,7 @@ impl App {
                             interface: target.clone(),
                         },
                     ))))
-                    .style(design::flat_button),
+                    .style(design::bare_button),
             );
             if renew {
                 actions = actions.push(
@@ -836,7 +837,7 @@ impl App {
                                 interface: target,
                             }),
                         )))
-                        .style(design::flat_button),
+                        .style(design::bare_button),
                 );
             }
         } else {

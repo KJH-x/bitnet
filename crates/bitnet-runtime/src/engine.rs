@@ -45,6 +45,7 @@ pub struct Engine {
     next_check: u64,
     next_health: u64,
     last_health_finished: Option<Instant>,
+    last_gateway_status_at: Option<u64>,
     health_job: Option<HealthJob>,
     ipv6_observe_until: Option<Instant>,
     ipv6_local_sampled_at: Option<Instant>,
@@ -137,6 +138,7 @@ impl Engine {
             next_check: 0,
             next_health: 0,
             last_health_finished: None,
+            last_gateway_status_at: None,
             health_job: None,
             ipv6_observe_until: None,
             ipv6_local_sampled_at: None,
@@ -156,6 +158,7 @@ impl Engine {
             network_changes: None,
         };
         result.account_metadata();
+        result.snapshot.history_available = Some(result.history.is_some());
         prune_logs(
             &result.paths.log_dir,
             result.snapshot.settings.log_retention_days,
@@ -174,6 +177,7 @@ impl Engine {
         Ok(result)
     }
     fn account_metadata(&mut self) {
+        self.snapshot.credential_store_available = Some(self.vault.is_some());
         self.snapshot.accounts = self
             .accounts
             .iter()
@@ -185,6 +189,8 @@ impl Engine {
             .collect();
     }
     fn emit(&mut self) {
+        self.snapshot.credential_store_available = Some(self.vault.is_some());
+        self.snapshot.history_available = Some(self.history.is_some());
         self.snapshot.sequence = self.snapshot.sequence.wrapping_add(1);
         self.snapshot.history_cursor = self
             .publish
@@ -204,7 +210,19 @@ impl Engine {
     }
 
     fn event_context(&self, level: &str) -> serde_json::Value {
-        serde_json::json!({"level":level,"state":self.snapshot.state,"environment":self.snapshot.environment,"auth_state":self.snapshot.session.auth,"network":network_fingerprint(&self.snapshot),"generation":self.snapshot.network_generation,"retry_count":self.snapshot.retry_count,"next_retry_at":self.snapshot.next_retry_at,"error_code":self.snapshot.last_error.as_ref().map(|e|e.code)})
+        serde_json::json!({
+            "schema_version": 2, "level": level, "app_version": APP_VERSION,
+            "scope": self.snapshot.scope, "engine_pid": std::process::id(),
+            "credential_store_available": self.vault.is_some(),
+            "history_available": self.history.is_some(),
+            "state": self.snapshot.state, "environment": self.snapshot.environment,
+            "auth_state": self.snapshot.session.auth,
+            "last_gateway_status_at": self.last_gateway_status_at,
+            "network": network_fingerprint(&self.snapshot), "generation": self.snapshot.network_generation,
+            "interface_index": self.snapshot.active_binding.as_ref().map(|b| b.interface_index),
+            "retry_count": self.snapshot.retry_count, "next_retry_at": self.snapshot.next_retry_at,
+            "error_code": self.snapshot.last_error.as_ref().map(|e| e.code)
+        })
     }
 
     fn write_event(
@@ -411,6 +429,50 @@ impl Engine {
                         || old.virtual_adapter != current.virtual_adapter
                         || old.alternate_adapter != current.alternate_adapter
                 });
+        let network_change = network_changed.then(|| {
+            let mut changes = Vec::new();
+            for old in previous_interfaces {
+                match interfaces.iter().find(|current| current.id == old.id) {
+                    None => changes.push(serde_json::json!({"interface_index": old.index, "change": "removed"})),
+                    Some(current) => {
+                        let mut fields = Vec::new();
+                        if old.index != current.index { fields.push("interface_index"); }
+                        if old.name != current.name { fields.push("name"); }
+                        if old.ipv4 != current.ipv4 { fields.push("ipv4_addresses"); }
+                        if old.gateway != current.gateway { fields.push("gateway"); }
+                        if old.up != current.up { fields.push("link"); }
+                        if old.wireless != current.wireless { fields.push("wireless"); }
+                        if old.ssid != current.ssid { fields.push("ssid"); }
+                        if old.virtual_adapter != current.virtual_adapter { fields.push("virtual_adapter"); }
+                        if old.alternate_adapter != current.alternate_adapter { fields.push("alternate_adapter"); }
+                        if !fields.is_empty() {
+                            changes.push(serde_json::json!({
+                                "interface_index": current.index, "previous_index": old.index,
+                                "change": "updated", "fields": fields,
+                                "link_up_before": old.up, "link_up_after": current.up,
+                                "ipv4_count_before": old.ipv4.len(), "ipv4_count_after": current.ipv4.len()
+                            }));
+                        }
+                    }
+                }
+            }
+            for current in &interfaces {
+                if !previous_interfaces.iter().any(|old| old.id == current.id) {
+                    changes.push(serde_json::json!({
+                        "interface_index": current.index, "change": "added",
+                        "link_up": current.up, "ipv4_count": current.ipv4.len()
+                    }));
+                }
+            }
+            serde_json::json!({
+                "binding_changed": self.snapshot.active_binding != binding,
+                "previous_interface_index": self.snapshot.active_binding.as_ref().map(|b| b.interface_index),
+                "interface_index": binding.as_ref().map(|b| b.interface_index),
+                "previous_auth_state": self.snapshot.session.auth,
+                "interface_order_changed": previous_interfaces.iter().map(|i| &i.id).ne(interfaces.iter().map(|i| &i.id)),
+                "interfaces": changes
+            })
+        });
         let interface = binding.as_ref().and_then(|binding| {
             interfaces.iter().find(|candidate| {
                 candidate.id == binding.interface_id && candidate.index == binding.interface_index
@@ -437,6 +499,7 @@ impl Engine {
             self.snapshot.retry_count = 0;
             self.snapshot.next_retry_at = None;
             self.snapshot.session = GatewaySession::default();
+            self.last_gateway_status_at = None;
             self.snapshot.health = HealthStatus::default();
         } else if ipv6_changed {
             self.snapshot.health.ipv6_probes.clear();
@@ -462,12 +525,16 @@ impl Engine {
         self.snapshot.connection_ipv6 = connection_ipv6(interface);
         self.snapshot.interfaces = interfaces;
         self.snapshot.active_binding = binding;
-        if network_changed {
-            self.event(
+        if let Some(change) = network_change {
+            let mut details = self.event_context("info");
+            details["network_change"] = change;
+            self.write_event(
+                "info",
                 "network_change",
                 "网络接口或出口发生变化，重新评估认证环境",
                 None,
                 None,
+                &details,
             );
         }
         let system_authentication = uses_system_authentication(&self.snapshot);
@@ -557,7 +624,13 @@ impl Engine {
         }
         self.snapshot.state = EngineState::Checking;
         self.emit();
-        let session = read_until_stop(self.gateway_status(), service::stopped()).await??;
+        let session = read_until_stop(self.gateway_status(), service::stopped())
+            .await?
+            .map_err(|mut error| {
+                error.message = format!("网关认证状态查询: {}", error.message);
+                error
+            })?;
+        self.last_gateway_status_at = Some(now_secs());
         // A private default gateway is normal on campus too. Only report an
         // upstream router when the gateway actually observes a different IP.
         let routed = session
@@ -580,7 +653,17 @@ impl Engine {
             && self.recovery_started.is_none()
         {
             self.recovery_started = Some(std::time::Instant::now());
-            self.event("session_lost", "认证会话已失效，等待恢复条件", None, None);
+            let mut details = self.event_context("warning");
+            details["previous_auth_state"] = serde_json::json!(self.snapshot.session.auth);
+            details["observed_auth_state"] = serde_json::json!(session.auth);
+            self.write_event(
+                "warning",
+                "session_lost",
+                "认证会话已失效，等待恢复条件",
+                None,
+                None,
+                &details,
+            );
         }
         if session.auth != AuthState::Authenticated {
             self.close_online_window();
@@ -589,11 +672,16 @@ impl Engine {
         if previous_environment != self.snapshot.environment
             || previous_auth != self.snapshot.session.auth
         {
-            self.event(
+            let mut details = self.event_context("info");
+            details["previous_environment"] = serde_json::json!(previous_environment);
+            details["previous_auth_state"] = serde_json::json!(previous_auth);
+            self.write_event(
+                "info",
                 "environment_observed",
                 "已检查当前网络和认证状态",
                 None,
                 None,
+                &details,
             );
         }
         self.reconcile_auth(allow_login).await
@@ -1992,6 +2080,7 @@ impl Engine {
         let Some(health) = health else {
             return;
         };
+        let internet_before = self.snapshot.health.internet.clone();
         self.snapshot.health = health;
         if self.simulation || !context.full {
             return;
@@ -2011,15 +2100,51 @@ impl Engine {
         if self.snapshot.health.internet == Health::Degraded {
             self.next_health = now_secs() + 30.min(self.snapshot.settings.health_interval_secs);
             self.snapshot.state = EngineState::NetworkDegraded;
-            let (message, evidence) =
+            let (mut message, evidence) =
                 crate::health_probe::degraded_event(&self.snapshot.settings, &self.snapshot.health);
+            if self
+                .snapshot
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.code == ErrorCode::GatewayUnavailable)
+            {
+                message = if self.snapshot.settings.language == "en" {
+                    message.replacen(
+                        "Signed in. ",
+                        "Last confirmed signed in. Gateway status is unavailable. ",
+                        1,
+                    )
+                } else {
+                    message.replacen(
+                        "校园网已登录。",
+                        "上次确认校园网已登录，当前网关状态待复核。",
+                        1,
+                    )
+                };
+            }
             let mut details = self.event_context("warning");
             details["health"] = evidence;
             self.write_event("warning", "health_degraded", &message, None, None, &details);
-        } else if self.snapshot.health.internet == Health::Healthy
-            && self.snapshot.state == EngineState::NetworkDegraded
-        {
-            self.snapshot.state = EngineState::Online;
+        } else if self.snapshot.health.internet == Health::Healthy {
+            if self.snapshot.state == EngineState::NetworkDegraded {
+                self.snapshot.state = EngineState::Online;
+            }
+            if matches!(internet_before, Health::Degraded | Health::Unavailable) {
+                let (_, evidence) = crate::health_probe::degraded_event(
+                    &self.snapshot.settings,
+                    &self.snapshot.health,
+                );
+                let mut details = self.event_context("info");
+                details["health"] = evidence;
+                self.write_event(
+                    "info",
+                    "health_recovered",
+                    "互联网检测已恢复",
+                    None,
+                    None,
+                    &details,
+                );
+            }
         }
     }
     fn record_probe(
@@ -2029,8 +2154,8 @@ impl Engine {
         duration: u64,
         observation: &impl serde::Serialize,
     ) {
-        let mut details = serde_json::json!(observation);
-        details["level"] = serde_json::json!("debug");
+        let mut details = self.event_context("debug");
+        details["observation"] = serde_json::json!(observation);
         self.write_event("debug", kind, message, None, Some(duration), &details);
     }
 }
@@ -2635,7 +2760,14 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
             _=tick.tick()=>{
                 if service::is_stopping(){break;}
                 let current=now_secs();
-                if current.saturating_sub(last_tick)>5{engine.next_check=0;engine.next_health=0;engine.stable_checks=0;engine.event("resume_check","系统恢复或时钟发生变化，重新检查网络",None,None);}
+                if current.saturating_sub(last_tick)>5 || current<last_tick {
+                    engine.next_check=0;engine.next_health=0;engine.stable_checks=0;
+                    let mut details=engine.event_context("info");
+                    details["previous_tick_at"]=serde_json::json!(last_tick);
+                    details["current_tick_at"]=serde_json::json!(current);
+                    details["tick_gap_seconds"]=serde_json::json!(i128::from(current)-i128::from(last_tick));
+                    engine.write_event("info","resume_check","检查循环出现时间间隔，重新检查网络",None,None,&details);
+                }
                 last_tick=current;
                 if engine.next_check<=now_secs(){
                     let mut event=changes.receiver.clone();event.borrow_and_update();
@@ -2657,7 +2789,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                     let result = tokio::select! {
                         biased;
                         _ = &mut service_stop => break,
-                        result = accept_installed_settings(&paths.config_file, scope) => result,
+                        result = accept_installed_settings(&paths.config_file, scope, engine.vault.is_some() && engine.history.is_some()) => result,
                     };
                     next_setup_accept = match result {
                         Ok(true) => None,
@@ -2712,7 +2844,16 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     Ok(())
 }
 
-async fn accept_installed_settings(path: &std::path::Path, scope: Scope) -> Result<bool, AppError> {
+async fn accept_installed_settings(
+    path: &std::path::Path,
+    scope: Scope,
+    data_available: bool,
+) -> Result<bool, AppError> {
+    if !data_available {
+        // An authenticated network session can survive an unreadable account
+        // store. Keep the settings backup until both data stores can be read.
+        return Ok(!persistence::has_setup_settings_backup(path, APP_VERSION)?);
+    }
     if !persistence::setup_settings_ready(path, APP_VERSION)? {
         return Ok(!persistence::has_setup_settings_backup(path, APP_VERSION)?);
     }
@@ -3618,6 +3759,9 @@ mod tests {
         assert!(entry.message.contains("DNS 正常") && entry.message.contains("IPv6 可用"));
         let details = entry.details.as_ref().unwrap();
         assert_eq!(details["level"], "warning");
+        assert_eq!(details["schema_version"], 2);
+        assert_eq!(details["scope"], "user");
+        assert_eq!(details["engine_pid"], std::process::id());
         assert_eq!(details["health"]["checked_at"], 123);
         assert_eq!(details["health"]["probes"][0]["outcome"], "timeout");
         assert_eq!(details["health"]["probes"][1]["status"], 302);
@@ -3637,6 +3781,8 @@ mod tests {
         );
         assert_eq!(engine.snapshot.state, EngineState::Online);
         assert_eq!(engine.snapshot.session.auth, AuthState::Authenticated);
+        let events = engine.history.as_ref().unwrap().recent(1).unwrap();
+        assert_eq!(events[0].kind, "health_recovered");
     }
 
     #[tokio::test]

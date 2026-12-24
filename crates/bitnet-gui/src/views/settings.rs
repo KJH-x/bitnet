@@ -111,7 +111,7 @@ impl App {
                                 fingerprint: (*fingerprint).clone(),
                             }
                         )))
-                        .style(design::flat_button),
+                        .style(design::bare_button),
                 ]
                 .align_y(alignment::Vertical::Center)
                 .spacing(d.space.md),
@@ -178,7 +178,7 @@ impl App {
                 .on_press_maybe(
                     (self.snapshot_current && !self.busy).then_some(Message::Run(Command::Resume)),
                 )
-                .style(design::flat_button),
+                .style(design::bare_button),
             );
         }
 
@@ -260,34 +260,36 @@ impl App {
             snapshot.settings.gateway.base_url.as_str()
         });
 
-        let mut body = column![
-            setting_number(
-                self.english(),
-                NumericSetting::StatusInterval,
-                &self.draft.status_interval,
-                self.t(
-                    "认证状态间隔（5–3600 秒）",
-                    "Authentication interval (5–3600 s)"
-                ),
-            ),
-            setting_row(
-                target_label,
-                check_setting_button(self.t("修改…", "Edit…"), Some(Message::OpenHealthEditor),),
-            ),
-        ]
+        let target_row =
+            |label: String, action: Element<'static, Message>| -> Element<'static, Message> {
+                if width < 480. {
+                    row![
+                        text(label).size(12).width(Length::Fill),
+                        container(action).width(60)
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .into()
+                } else {
+                    setting_row(label, action)
+                }
+            };
+        let mut body = column![target_row(
+            target_label,
+            check_setting_button(self.t("修改", "Edit"), Some(Message::OpenHealthEditor),),
+        ),]
         .spacing(d.card.gap);
 
         body = body.push(self.health_preview(targets, width));
 
         let ipv6_target_count = self.draft.settings.ipv6_targets.len();
-        body = body.push(setting_row(
+        body = body.push(target_row(
             if self.english() {
                 format!("Public IPv6 check URLs ({ipv6_target_count})")
             } else {
                 format!("公网 IPv6 检测地址（{ipv6_target_count} 个）")
             },
             check_setting_button(
-                self.t("修改…", "Edit…"),
+                self.t("修改", "Edit"),
                 Some(Message::SettingsAction(Action::OpenIpv6Editor)),
             ),
         ));
@@ -301,33 +303,57 @@ impl App {
                     .into(),
             ),
         ));
-        body = body
-            .push(Self::rule(false))
-            .push(setting_number(
-                self.english(),
-                NumericSetting::HealthInterval,
-                &self.draft.health_interval,
-                self.t(
-                    "健康探测间隔（30–86400 秒）",
-                    "Health interval (30–86400 s)",
+        let field = |which: NumericSetting, value, name: &'static str| {
+            row![
+                text(name).size(12).width(Length::Fill),
+                super::input("", value)
+                    .id(which.widget_id())
+                    .on_input(move |v| Message::NumberChanged(which, v))
+                    .on_submit(Message::SubmitNumber)
+                    .align_x(alignment::Horizontal::Center)
+                    .padding(5)
+                    .width(78),
+                text(self.t("秒", "s"))
+                    .size(12)
+                    .style(design::text_style(design::muted))
+            ]
+            .align_y(alignment::Vertical::Center)
+            .spacing(5)
+            .width(Length::Fill)
+        };
+        body = body.push(Self::rule(false));
+        for [a, b] in [
+            [
+                field(
+                    NumericSetting::StatusInterval,
+                    &self.draft.status_interval,
+                    self.t("认证状态间隔（5–3600）", "Auth interval (5–3600)"),
                 ),
-            ))
-            .push(setting_number(
-                self.english(),
-                NumericSetting::RetryMaximum,
-                &self.draft.retry_maximum,
-                self.t(
-                    "最长重试等待（5–3600 秒）",
-                    "Maximum retry delay (5–3600 s)",
+                field(
+                    NumericSetting::HealthInterval,
+                    &self.draft.health_interval,
+                    self.t("健康探测间隔（30–86400）", "Health interval (30–86400)"),
                 ),
-            ))
-            .push(setting_number(
-                self.english(),
-                NumericSetting::RequestTimeout,
-                &self.draft.request_timeout,
-                self.t("单请求超时（1–60 秒）", "Request timeout (1–60 s)"),
-            ));
-
+            ],
+            [
+                field(
+                    NumericSetting::RetryMaximum,
+                    &self.draft.retry_maximum,
+                    self.t("最长重试等待（5–3600）", "Retry delay (5–3600)"),
+                ),
+                field(
+                    NumericSetting::RequestTimeout,
+                    &self.draft.request_timeout,
+                    self.t("单请求超时（1–60）", "Request timeout (1–60)"),
+                ),
+            ],
+        ] {
+            body = if width < 620. {
+                body.push(a).push(b)
+            } else {
+                body.push(row![a, b].spacing(24))
+            };
+        }
         card(body).padding(10).into()
     }
 
@@ -364,6 +390,38 @@ impl App {
             };
             let url_font = super::content_font(&target.url);
             let value_font = super::content_font(&value);
+            if width < 480. {
+                preview = preview.push(
+                    column![
+                        preview_cell(
+                            target.url,
+                            Length::Fill,
+                            alignment::Horizontal::Left,
+                            url_font,
+                            true
+                        ),
+                        row![
+                            preview_cell(
+                                target.condition.label(english).to_owned(),
+                                Length::Fixed(method_width),
+                                alignment::Horizontal::Left,
+                                design::family(),
+                                false
+                            ),
+                            preview_cell(
+                                value,
+                                Length::Fill,
+                                alignment::Horizontal::Right,
+                                value_font,
+                                true
+                            )
+                        ]
+                        .spacing(4)
+                    ]
+                    .spacing(2),
+                );
+                continue;
+            }
             preview = preview.push(
                 row![
                     preview_cell(
@@ -428,16 +486,31 @@ impl App {
             .filter(|(_, bytes)| self.can_read_log_size() && *bytes > 0)
             .map(|(scope, bytes)| Message::Ask(Confirmation::ClearLogs { scope, bytes }));
         let clear_label = log_size.map_or_else(
-            || self.t("清除诊断日志…", "Clear diagnostic logs…").to_owned(),
+            || self.t("清除诊断日志", "Clear diagnostic logs").to_owned(),
             |(_, bytes)| {
                 format!(
                     "{} ({})",
-                    self.t("清除诊断日志…", "Clear diagnostic logs…"),
+                    self.t("清除诊断日志", "Clear diagnostic logs"),
                     format_log_size(bytes)
                 )
             },
         );
         column![
+            row![
+                button(self.t("导出全部事件…", "Export all events…"))
+                    .on_press_maybe(
+                        (self.snapshot_current
+                            && !self.busy
+                            && !self.settings_actions.export_pending)
+                            .then_some(Message::SettingsAction(Action::ExportHistory))
+                    )
+                    .style(design::bare_button),
+                button(self.t("打开日志目录", "Open log folder"))
+                    .on_press(Message::SettingsAction(Action::OpenLogFolder))
+                    .style(design::bare_button),
+            ]
+            .spacing(6)
+            .wrap(),
             card(
                 column![
                     text(self.t("记录与保留期限", "Logging and retention"))
@@ -480,7 +553,7 @@ impl App {
                 Space::new().width(Length::Fill),
                 button(self.t("查看日志", "View logs"))
                     .on_press(Message::Navigate(Page::Logs))
-                    .style(design::flat_button)
+                    .style(design::bare_button)
             ]
         ]
         .spacing(10)
@@ -498,7 +571,7 @@ impl App {
         let mut stripe = zebra();
         macro_rules! stripe {
             ($k:expr,$v:expr $(,)?) => {
-                stripe($k, ($v).to_string())
+                stripe($k, ($v).to_string(), false)
             };
         }
         let mut details = column![stripe!(self.t("桌面客户端", "Desktop client"), APP_VERSION)];
@@ -656,27 +729,22 @@ impl App {
                                 Action::Ipv6TargetChanged(index, value)
                             ))
                             .width(Length::Fill),
-                        button(self.t("移除", "Remove"))
-                            .on_press(Message::SettingsAction(Action::RemoveIpv6Target(index)))
-                            .style(design::flat_button),
+                        super::remove_target(
+                            self.t("删除地址", "Remove URL"),
+                            Message::SettingsAction(Action::RemoveIpv6Target(index))
+                        ),
                     ]
                     .spacing(d.space.sm)
                     .align_y(alignment::Vertical::Center),
                 );
             }
             content = content.push(
-                row![
-                    button(self.t("添加地址", "Add address"))
-                        .on_press_maybe(
-                            (targets.len() < bitnet_core::MAX_IPV6_TARGETS)
-                                .then_some(Message::SettingsAction(Action::AddIpv6Target))
-                        )
-                        .style(design::flat_button),
-                    Space::new().width(Length::Fill),
-                    button(self.t("保存", "Save"))
-                        .on_press(Message::SettingsAction(Action::SaveIpv6Targets))
-                        .style(design::solid),
-                ]
+                row![button(self.t("添加地址", "Add address"))
+                    .on_press_maybe(
+                        (targets.len() < bitnet_core::MAX_IPV6_TARGETS)
+                            .then_some(Message::SettingsAction(Action::AddIpv6Target))
+                    )
+                    .style(design::bare_button),]
                 .spacing(d.space.sm),
             );
             return Some(self.dialog(
@@ -834,7 +902,7 @@ fn check_setting_button(label: &str, action: Option<Message>) -> Element<'_, Mes
             .on_press_maybe(action)
             .padding(5)
             .width(Length::Fill)
-            .style(design::flat_button)
+            .style(design::bare_button)
             .into(),
     )
 }

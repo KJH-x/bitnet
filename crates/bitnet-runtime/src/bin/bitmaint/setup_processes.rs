@@ -149,7 +149,7 @@ pub(super) struct ProcessIdentity {
     pub root: RootKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Unverified {
     pub pid: u32,
     pub role: Role,
@@ -157,7 +157,7 @@ pub(super) struct Unverified {
     pub access_unavailable: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Snapshot {
     pub current_session: u32,
     pub current_user_sid: String,
@@ -328,6 +328,34 @@ fn creation_time(process: HANDLE) -> io::Result<u64> {
     Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }
 
+fn process_exists(pid: u32) -> io::Result<bool> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let _snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    loop {
+        if entry.th32ProcessID == pid {
+            return Ok(true);
+        }
+        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+    }
+}
+
 fn process_handle(pid: u32, terminate: bool) -> io::Result<Option<OwnedHandle>> {
     let mut rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     if terminate {
@@ -338,10 +366,26 @@ fn process_handle(pid: u32, terminate: bool) -> io::Result<Option<OwnedHandle>> 
         return Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle) }));
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        || process_exists(pid).is_ok_and(|exists| !exists)
+    {
         return Ok(None);
     }
     Err(error)
+}
+
+pub(super) fn pid_is_running(pid: u32) -> io::Result<bool> {
+    match process_handle(pid, false) {
+        Ok(Some(process)) => Ok(wait(&process, Duration::ZERO)? == ExitState::StillRunning),
+        Ok(None) => Ok(false),
+        Err(error) => {
+            if process_exists(pid)? {
+                Err(error)
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 fn wait(process: &OwnedHandle, timeout: Duration) -> io::Result<ExitState> {
@@ -413,18 +457,27 @@ pub(super) fn snapshot(roots: &[ApprovedRoot]) -> io::Result<Snapshot> {
             .filter(|_| pid != std::process::id())
         {
             let identity = match process_handle(pid, false) {
-                Ok(Some(process)) => identify(&process, pid, role, roots),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
+                Ok(Some(process)) => {
+                    let identity = identify(&process, pid, role, roots);
+                    if wait(&process, Duration::ZERO).is_ok_and(|state| state == ExitState::Exited)
+                    {
+                        None
+                    } else {
+                        Some(identity)
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
             };
             match identity {
-                Ok(Some(identity)) => result.verified.push(identity),
-                other => result.unverified.push(Unverified {
+                Some(Ok(Some(identity))) => result.verified.push(identity),
+                Some(other) => result.unverified.push(Unverified {
                     pid,
                     role,
                     session: session(pid).ok(),
                     access_unavailable: other.is_err(),
                 }),
+                None => {}
             }
         }
         if unsafe { Process32NextW(raw, &mut entry) } == 0 {
@@ -442,24 +495,56 @@ pub(super) fn snapshot(roots: &[ApprovedRoot]) -> io::Result<Snapshot> {
     Ok(result)
 }
 
+fn stopped_service() -> bool {
+    let state = bitnet_platform::service::status();
+    state.installed && !state.running && state.detail.is_none()
+}
+
 fn revalidate(
     identity: &ProcessIdentity,
     roots: &[ApprovedRoot],
     terminate: bool,
 ) -> io::Result<Option<OwnedHandle>> {
-    if identity.pid <= 4 || identity.pid == std::process::id() || identity.root == RootKind::Service
+    if identity.pid <= 4
+        || identity.pid == std::process::id()
+        || (identity.root == RootKind::Service
+            && terminate
+            && (identity.role != Role::Engine || !stopped_service()))
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let Some(process) = process_handle(identity.pid, terminate)? else {
+    let handle = process_handle(identity.pid, terminate);
+    let Some(process) = (match handle {
+        Err(error) if terminate => {
+            // Termination access can fail after the target has already exited.
+            if let Ok(Some(query)) = process_handle(identity.pid, false) {
+                if wait(&query, Duration::ZERO)? == ExitState::Exited
+                    || creation_time(query.as_raw_handle())? != identity.creation_time
+                {
+                    return Ok(None);
+                }
+            }
+            return Err(error);
+        }
+        other => other?,
+    }) else {
         return Ok(None);
     };
-    if wait(&process, Duration::ZERO)? == ExitState::Exited
-        || creation_time(process.as_raw_handle())? != identity.creation_time
-    {
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
         return Ok(None);
     }
-    if identify(&process, identity.pid, identity.role, roots)?.as_ref() != Some(identity) {
+    let created = creation_time(process.as_raw_handle());
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
+        return Ok(None);
+    }
+    if created? != identity.creation_time {
+        return Ok(None);
+    }
+    let actual = identify(&process, identity.pid, identity.role, roots);
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
+        return Ok(None);
+    }
+    if actual?.as_ref() != Some(identity) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(Some(process))
@@ -603,6 +688,9 @@ pub(super) fn force_exit(
     let Some(process) = revalidate(identity, roots, true)? else {
         return Ok(ExitState::Exited);
     };
+    if identity.root == RootKind::Service && !stopped_service() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
         let error = io::Error::last_os_error();
         if wait(&process, Duration::ZERO)? != ExitState::Exited {
@@ -624,6 +712,7 @@ pub(super) async fn restore_current_frontends(
     state: &FrontendState,
     root: &ApprovedRoot,
     tray_can_show: bool,
+    system: bool,
 ) -> io::Result<()> {
     use launch::DesktopAction;
     if root.kind != RootKind::Client
@@ -637,7 +726,9 @@ pub(super) async fn restore_current_frontends(
         launch::start(root, DesktopAction::PersonalEngine).await?;
     }
     if state.gui {
-        let action = if tray_can_show {
+        let action = if system && tray_can_show {
+            DesktopAction::SystemWindow
+        } else if tray_can_show {
             DesktopAction::Window
         } else {
             DesktopAction::LegacyWindow
@@ -686,7 +777,7 @@ mod tests {
         state.gui = true;
         state.session ^= 1;
         assert_eq!(
-            restore_current_frontends(&state, &root, true)
+            restore_current_frontends(&state, &root, true, false)
                 .await
                 .unwrap_err()
                 .kind(),
@@ -784,6 +875,18 @@ mod tests {
         assert!(fixture.child.try_wait().unwrap().is_none());
         assert_eq!(
             force_exit(exact, &roots, Duration::from_secs(2)).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            force_exit(exact, &roots, Duration::ZERO).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            await_exit(exact, &roots, Duration::ZERO).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            request_exit(exact, &roots, Duration::ZERO).await.unwrap(),
             ExitState::Exited
         );
     }

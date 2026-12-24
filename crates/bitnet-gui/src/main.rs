@@ -636,7 +636,12 @@ enum Message {
     Ipv6StackResetObserved(Result<Option<maintenance::Ipv6StackResetStatus>, AppError>),
     MoreLogs,
     DashboardTick,
-    NewLogs(u64, Scope, Option<Vec<bitnet_core::HistoryEvent>>),
+    StatisticsTick,
+    IgnoreEnter,
+    CheckEditor(Instant),
+    FilterEvents(bool),
+    HistoryRead(u64, u64, Scope, i64, dashboard::PanelRead),
+    NewLogs(u64, u64, Scope, Option<Vec<bitnet_core::HistoryEvent>>),
     ExpandLog(i64),
     SelectLog(i64, dashboard::LogField, text_editor::Action),
     CopyLogJson(i64),
@@ -766,6 +771,9 @@ struct HealthTarget {
     value: String,
 }
 
+fn multiline(value: &str) -> bool {
+    value.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+}
 impl From<ConfigHealthTarget> for HealthTarget {
     fn from(target: ConfigHealthTarget) -> Self {
         let (condition, value) = match target.expect {
@@ -972,6 +980,7 @@ impl App {
             skipped_network: None,
             trust_offset: 0,
         };
+        app.dashboard.show_all = gui_preferences::show_all_events();
         app.dashboard.compact = geometry.is_some_and(gui_preferences::Geometry::compact);
         let mut tasks = vec![Self::connect(app.client.clone()), app.observe_service()];
         if !preview_only() && !tray_ready {
@@ -1070,6 +1079,9 @@ impl App {
     }
     fn prepare_login(&mut self, confirmed_network: Option<String>) -> Task<Message> {
         let temporary = confirmed_network.is_none();
+        if multiline(&self.login_draft().password) || multiline(&self.login_draft().username) {
+            return Task::none();
+        }
         if self.busy
             || !self.snapshot_current
             || self.confirmation.is_some()
@@ -1221,6 +1233,14 @@ impl App {
     }
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            if self.desktop_exit == DesktopExit::Visible
+                && self.page == Page::Statistics
+                && self.snapshot_current
+            {
+                iced::time::every(Duration::from_secs(60)).map(|_| Message::StatisticsTick)
+            } else {
+                Subscription::none()
+            },
             if self.desktop_exit == DesktopExit::Visible
                 && (self.page == Page::Logs
                     || (self.page == Page::Dashboard && !self.compact_dashboard()))
@@ -1735,6 +1755,73 @@ impl App {
             == Some(id)
     }
 
+    fn validated_targets(&self) -> Result<Settings, AppError> {
+        let mut next = self.draft.settings.clone();
+        if let Some(entries) = &self.health_editor {
+            let mut targets = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let expect = match entry.condition {
+                    HealthCondition::AnySuccess => HealthExpect::AnySuccess,
+                    HealthCondition::Status => HealthExpect::Status(
+                        entry
+                            .value
+                            .trim()
+                            .parse()
+                            .ok()
+                            .filter(|v| (100..=599).contains(v))
+                            .ok_or_else(|| {
+                                AppError::new(
+                                    ErrorCode::InvalidInput,
+                                    "请输入 100 到 599 之间的 HTTP 状态码。",
+                                )
+                            })?,
+                    ),
+                    HealthCondition::BodyEquals => HealthExpect::BodyEquals(entry.value.clone()),
+                    HealthCondition::BodyContains => {
+                        HealthExpect::BodyContains(entry.value.clone())
+                    }
+                };
+                targets.push(ConfigHealthTarget {
+                    url: entry.url.trim().to_owned(),
+                    expect,
+                });
+            }
+            next.set_health_targets(targets)?;
+        } else if let Some(targets) = &self.settings_actions.ipv6_editor {
+            next.set_ipv6_targets(targets.clone())?;
+        }
+        Ok(next)
+    }
+    fn check_editor(&mut self) {
+        self.settings_actions.editor_result =
+            Some(self.validated_targets().map(|_| ()).map_err(|e| e.message));
+    }
+    fn save_editor(&mut self, ipv6: bool) -> Task<Message> {
+        if self.busy
+            || (if ipv6 {
+                self.settings_actions.ipv6_editor.is_none()
+            } else {
+                self.health_editor.is_none()
+            })
+        {
+            return Task::none();
+        }
+        match self.validated_targets() {
+            Ok(next) => {
+                self.draft.settings = next;
+                self.health_editor = None;
+                self.settings_actions.ipv6_editor = None;
+                self.settings_actions.editor_edit = None;
+                self.clear_notice();
+                self.mark_settings_dirty();
+                self.save_settings()
+            }
+            Err(err) => {
+                self.error(err);
+                Task::none()
+            }
+        }
+    }
     fn update(&mut self, message: Message) -> Task<Message> {
         let failed = matches!(
             &message,
@@ -1742,7 +1829,42 @@ impl App {
                 | Message::MaintenanceCompleted(Err(_), _)
                 | Message::GuidedRepairCompleted(Err(_))
         );
+        let edit = matches!(
+            &message,
+            Message::HealthEntryChanged(..)
+                | Message::HealthEntryExpectChanged(..)
+                | Message::HealthEntryValueChanged(..)
+                | Message::HealthEntryAdded
+                | Message::HealthEntryRemoved(_)
+                | Message::SettingsAction(
+                    SettingsAction::Ipv6TargetChanged(..)
+                        | SettingsAction::RemoveIpv6Target(_)
+                        | SettingsAction::AddIpv6Target
+                )
+        );
+        let opening = matches!(
+            &message,
+            Message::OpenHealthEditor | Message::SettingsAction(SettingsAction::OpenIpv6Editor)
+        );
         let task = self.update_inner(message);
+        if self.health_editor.is_none() && self.settings_actions.ipv6_editor.is_none() {
+            self.settings_actions.editor_edit = None;
+            self.settings_actions.editor_result = None;
+        } else if opening {
+            self.settings_actions.editor_edit = None;
+            self.check_editor();
+        } else if edit {
+            let now = Instant::now();
+            self.settings_actions.editor_result = None;
+            self.settings_actions.editor_edit = Some(now);
+            return Task::batch([
+                task,
+                Task::perform(
+                    async { tokio::time::sleep(Duration::from_millis(500)).await },
+                    move |_| Message::CheckEditor(now),
+                ),
+            ]);
+        }
         if failed
             && matches!(
                 self.desktop_exit,
@@ -2205,6 +2327,55 @@ impl App {
                 self.show_notice(!ok, message.into());
                 Task::none()
             }
+            Message::StatisticsTick
+                if self.page == Page::Statistics && self.desktop_exit == DesktopExit::Visible =>
+            {
+                self.read_statistics()
+            }
+            Message::StatisticsTick => Task::none(),
+            Message::FilterEvents(all) => {
+                if self.dashboard.show_all == all {
+                    return Task::none();
+                }
+                self.dashboard.show_all = all;
+                self.dashboard.reset_history();
+                if !preview_only()
+                    && !cfg!(test)
+                    && gui_preferences::save_event_filter(all).is_err()
+                {
+                    self.show_notice(
+                        true,
+                        self.t("未能保存筛选偏好", "Could not save filter").into(),
+                    );
+                }
+                if self.page == Page::Logs {
+                    self.load_logs(None)
+                } else {
+                    self.read_dashboard()
+                }
+            }
+            Message::HistoryRead(epoch, generation, scope, latest, result) => {
+                if generation != self.dashboard.history_generation {
+                    return Task::none();
+                }
+                if epoch != self.request_epoch
+                    || !self.snapshot_current
+                    || !self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
+                {
+                    // Release only a pending read stamped with this epoch.
+                    self.panel_read(epoch, scope, result);
+                    return Task::none();
+                }
+                match &result {
+                    dashboard::PanelRead::Events(Some(_)) => self.dashboard.event_cursor = latest,
+                    dashboard::PanelRead::LogPage {
+                        before: None,
+                        rows: Some(_),
+                    } => self.dashboard.live_cursor = latest,
+                    _ => {}
+                }
+                self.update_inner(Message::PanelRead(epoch, scope, result))
+            }
             Message::DashboardTick => {
                 if self.page == Page::Logs {
                     self.follow_logs()
@@ -2212,7 +2383,10 @@ impl App {
                     self.read_dashboard()
                 }
             }
-            Message::NewLogs(epoch, scope, rows) => {
+            Message::NewLogs(epoch, generation, scope, rows) => {
+                if generation != self.dashboard.history_generation {
+                    return Task::none();
+                }
                 self.dashboard.watching = false;
                 if self.page != Page::Logs
                     || (self.dashboard.page_read.loading() && self.dashboard.logs.is_empty())
@@ -2224,8 +2398,16 @@ impl App {
                 let Some(mut rows) = rows else {
                     return Task::none();
                 };
-                let latest = self.dashboard.logs.first().map_or(0, |e| e.id);
-                rows.retain(|e| e.id > latest);
+                let latest = self.dashboard.live_cursor;
+                self.dashboard.live_cursor = rows
+                    .iter()
+                    .map(|r| r.id)
+                    .max()
+                    .unwrap_or(latest)
+                    .max(latest);
+                rows.retain(|e| {
+                    e.id > latest && (self.dashboard.show_all || dashboard::abnormal(e))
+                });
                 rows.sort_by_key(|e| std::cmp::Reverse(e.id));
                 self.dashboard.logs.splice(0..0, rows);
                 self.follow_logs()
@@ -2243,9 +2425,7 @@ impl App {
                         return Task::none();
                     }
                     self.page = page;
-                    self.dashboard.logs.clear();
-                    self.dashboard.more_logs = false;
-                    self.dashboard.expanded.clear();
+                    self.dashboard.reset_log_page();
                     self.load_logs(None)
                 }
                 Page::Networks => {
@@ -2265,7 +2445,11 @@ impl App {
                 Page::Diagnostics => {
                     self.enabling_automatic = false;
                     self.page = Page::Diagnostics;
-                    Task::none()
+                    if self.diagnostics.is_none() && self.can_run_diagnostics() {
+                        self.run_diagnostics(None)
+                    } else {
+                        Task::none()
+                    }
                 }
                 Page::Settings => {
                     if self.page == Page::Settings {
@@ -2320,7 +2504,12 @@ impl App {
                 }
                 let scope = Client::observed_scope(Some(origin), &service);
                 self.native_service = Some(service);
-                if preview_only() || self.busy || self.connecting || scope == self.mode.into() {
+                if preview_only()
+                    || self.busy
+                    || self.connecting
+                    || scope == self.mode.into()
+                    || bitnet_runtime::maintenance::maintenance_in_progress()
+                {
                     return Task::none();
                 }
                 if scope == Scope::System {
@@ -2525,11 +2714,7 @@ impl App {
                         return Task::none();
                     }
                     self.log_size = None;
-                    self.dashboard.events.clear();
-                    self.dashboard.logs.clear();
-                    self.dashboard.expanded.clear();
-                    self.dashboard.more_logs = false;
-                    self.dashboard.events_read = Default::default();
+                    self.dashboard.reset_history();
                     self.execute(Command::ClearLogs {
                         expected_scope: scope,
                     })
@@ -2628,11 +2813,19 @@ impl App {
                 self.clear_notice();
                 Task::none()
             }
+            Message::IgnoreEnter => Task::none(),
             Message::UsernameChanged(value) => {
+                if multiline(&value) {
+                    return Task::none();
+                }
                 self.login_draft_mut().username = value;
                 Task::none()
             }
-            Message::PasswordChanged(value) => {
+            Message::PasswordChanged(mut value) => {
+                if multiline(&value) {
+                    value.zeroize();
+                    return Task::none();
+                }
                 let draft = self.login_draft_mut();
                 draft.password.zeroize();
                 draft.password = value;
@@ -2924,53 +3117,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SaveHealthEditor => {
-                if let Some(entries) = &self.health_editor {
-                    let mut targets = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        let expect = match entry.condition {
-                            HealthCondition::AnySuccess => HealthExpect::AnySuccess,
-                            HealthCondition::Status => {
-                                let code = entry
-                                    .value
-                                    .trim()
-                                    .parse()
-                                    .ok()
-                                    .filter(|code| (100..=599).contains(code));
-                                let Some(code) = code else {
-                                    let error = self.t(
-                                        "请输入 100 到 599 之间的 HTTP 状态码。",
-                                        "Enter an HTTP status code from 100 to 599.",
-                                    );
-                                    self.show_notice(true, error.into());
-                                    return Task::none();
-                                };
-                                HealthExpect::Status(code)
-                            }
-                            HealthCondition::BodyEquals => {
-                                HealthExpect::BodyEquals(entry.value.clone())
-                            }
-                            HealthCondition::BodyContains => {
-                                HealthExpect::BodyContains(entry.value.clone())
-                            }
-                        };
-                        targets.push(ConfigHealthTarget {
-                            url: entry.url.trim().into(),
-                            expect,
-                        });
-                    }
-                    match self.draft.settings.set_health_targets(targets) {
-                        Ok(()) => {
-                            self.health_editor = None;
-                            self.clear_notice();
-                            self.mark_settings_dirty();
-                            return self.save_settings();
-                        }
-                        Err(error) => self.error(error),
-                    }
+            Message::CheckEditor(stamp) => {
+                if self.settings_actions.editor_edit == Some(stamp) {
+                    self.settings_actions.editor_edit = None;
+                    self.check_editor();
                 }
                 Task::none()
             }
+            Message::SaveHealthEditor => self.save_editor(false),
             Message::CancelHealthEditor => {
                 self.health_editor = None;
                 self.clear_notice();
@@ -3567,12 +3721,72 @@ mod tests {
         assert!(draft.validated(false).is_err());
     }
     #[test]
+    fn statistics_timer_only_reads_visible_statistics_and_deduplicates() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::StatisticsTick);
+        assert!(!app.dashboard.stats_read.loading());
+        app.page = Page::Statistics;
+        app.desktop_exit = DesktopExit::Waiting;
+        let _ = app.update(Message::StatisticsTick);
+        assert!(!app.dashboard.stats_read.loading());
+        app.desktop_exit = DesktopExit::Visible;
+        let _ = app.update(Message::StatisticsTick);
+        assert!(app.dashboard.stats_read.loading());
+        assert_eq!(app.update(Message::StatisticsTick).units(), 0);
+    }
+
+    #[test]
+    fn campus_login_rejects_multiline_paste_without_altering_draft() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::AccountAdd);
+        let _ = app.update(Message::UsernameChanged("1020250001".into()));
+        let _ = app.update(Message::PasswordChanged("fixture".into()));
+        for value in [
+            "a\nb",
+            "a\rb",
+            "a\r\nb",
+            "a\u{0085}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            let _ = app.update(Message::PasswordChanged(value.into()));
+            let _ = app.update(Message::UsernameChanged(value.into()));
+            assert_eq!(app.login_draft().username, "1020250001");
+            assert_eq!(app.login_draft().password, "fixture");
+        }
+    }
+
+    #[test]
+    fn editor_validation_tracks_only_the_latest_open_draft() {
+        let mut app = fixture();
+        let initial = app.draft.settings.configured_health_targets();
+        let _ = app.update(Message::OpenHealthEditor);
+        assert!(matches!(app.settings_actions.editor_result, Some(Ok(()))));
+        let _ = app.update(Message::HealthEntryChanged(0, "invalid".into()));
+        let stamp = app.settings_actions.editor_edit.unwrap();
+        let _ = app.update(Message::CheckEditor(stamp - Duration::from_millis(1)));
+        assert!(app.settings_actions.editor_result.is_none());
+        let _ = app.update(Message::CheckEditor(stamp));
+        assert!(matches!(app.settings_actions.editor_result, Some(Err(_))));
+        let _ = app.update(Message::HealthEntryChanged(0, initial[0].url.clone()));
+        let pending = app.settings_actions.editor_edit.unwrap();
+        let _ = app.update(Message::CancelHealthEditor);
+        let _ = app.update(Message::CheckEditor(pending));
+        assert!(app.settings_actions.editor_result.is_none());
+        assert_eq!(initial, app.draft.settings.configured_health_targets());
+        let _ = app.update(Message::OpenHealthEditor);
+        assert!(matches!(app.settings_actions.editor_result, Some(Ok(()))));
+    }
+
+    #[test]
     fn health_editor_preserves_legacy_and_custom_response_conditions() {
         let mut app = fixture();
         let legacy = app.draft.settings.configured_health_targets();
         let _ = app.update(Message::OpenHealthEditor);
         let _ = app.update(Message::SaveHealthEditor);
         assert_eq!(app.draft.settings.configured_health_targets(), legacy);
+        // Simulate the background acknowledgement before the next edit.
+        app.busy = false;
 
         let _ = app.update(Message::OpenHealthEditor);
         let _ = app.update(Message::HealthEntryExpectChanged(
@@ -3993,6 +4207,8 @@ mod tests {
         assert_eq!(app.draft.health_interval, "42");
         let _ = app.update(Message::Navigate(Page::Diagnostics));
         assert_eq!(app.page, Page::Diagnostics);
+        assert!(app.diagnostics_running);
+        app.diagnostics_running = false;
         app.snapshot = None;
         app.snapshot_current = false;
         assert!(app.can_run_diagnostics());

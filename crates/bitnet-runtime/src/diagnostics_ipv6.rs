@@ -320,8 +320,14 @@ fn probe_result(probe: &bitnet_core::Ipv6ProbeObservation, english: bool) -> Str
         label("验证页面", "challenge page")
     } else if probe.outcome == Some(ProbeOutcome::Match) {
         label("可达", "reachable")
+    } else if probe.status.is_some() && probe.outcome == Some(ProbeOutcome::RequestFailed) {
+        label("响应读取失败", "response read failed")
+    } else if probe.outcome == Some(ProbeOutcome::BodyLimit) {
+        label("响应内容过大", "response too large")
+    } else if probe.outcome == Some(ProbeOutcome::UnexpectedStatus) {
+        label("响应状态与预期不同", "unexpected status")
     } else if probe.status.is_some() {
-        label("响应不符", "unexpected reply")
+        label("响应内容与预期不同", "unexpected response body")
     } else if probe.attempted == 0 {
         label("未请求", "not requested")
     } else {

@@ -1140,6 +1140,11 @@ pub struct Snapshot {
     pub active_binding: Option<NetworkBinding>,
     pub settings: Settings,
     pub accounts: Vec<AccountInfo>,
+    /// None denotes a peer that does not publish storage availability.
+    #[serde(default)]
+    pub credential_store_available: Option<bool>,
+    #[serde(default)]
+    pub history_available: Option<bool>,
     pub last_error: Option<AppError>,
     pub last_success_at: Option<u64>,
     pub next_retry_at: Option<u64>,
@@ -1168,6 +1173,8 @@ impl Snapshot {
             active_binding: None,
             settings: Settings::default(),
             accounts: Vec::new(),
+            credential_store_available: None,
+            history_available: None,
             last_error: None,
             last_success_at: None,
             next_retry_at: None,

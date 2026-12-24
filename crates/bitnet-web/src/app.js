@@ -29,13 +29,13 @@ const labels = {
 const chineseKinds = {
   reconnect: "会话重连成功", login_success: "校园网登录成功", login_failure: "校园网登录失败",
   environment_observed: "网络状态已更新", online_segment: "在线时段已记录",
-  session_lost: "认证失效，等待重连", health_degraded: "外网检测未通过",
+  session_lost: "认证失效，等待重连", health_degraded: "外网检测未通过", health_recovered: "外网检测已恢复",
 };
 const englishKinds = {
   reconnect: "Connection restored", login_success: "Signed in to the campus network",
   login_failure: "Campus sign-in failed", environment_observed: "Network status updated",
   online_segment: "Online period recorded", session_lost: "Signed out, waiting to reconnect",
-  health_degraded: "Signed in, but network checks failed",
+  health_degraded: "Signed in, but network checks failed", health_recovered: "Internet checks recovered",
 };
 const incoming = location.hash.slice(1);
 let token = /^[a-f0-9]{64}$/.test(incoming) ? incoming : "";

@@ -36,6 +36,10 @@ fn summary<'a>(
     .into()
 }
 
+fn section<'a>(title: &'static str, body: Panel<'a>, footer: Panel<'a>) -> Panel<'a> {
+    panel_frame(label(title, 14., design::text).into(), body, footer, true)
+}
+
 impl App {
     pub(super) fn reverse<'a>(&'a self, bit: u8, s: &'a Snapshot) -> Panel<'a> {
         let cfg = &s.settings;
@@ -143,8 +147,12 @@ impl App {
                         edit(self.t("修改参数", "Edit"), SettingsTab::Checks).into()
                     ),
                     line(
-                        self.t("探针", "Probes"),
-                        format!("{} {probes} · IPv6 {v6}", self.t("健康", "Health")),
+                        self.t("已配置的探测源", "Configured probes"),
+                        if en {
+                            format!("Internet {probes} · IPv6 {v6}")
+                        } else {
+                            format!("互联网 {probes} 个 · IPv6 {v6} 个")
+                        },
                         design::text
                     ),
                     Self::rule(false),
@@ -152,26 +160,14 @@ impl App {
                         label(format!("IPv6 · {name}"), 12., design::muted).width(Length::Fill),
                         label(local, 12., ink)
                     ],
-                    row![
-                        net(self.t("IPv6 管理", "IPv6 tools"), NetworkSection::Ipv6),
-                        gap(),
-                        quick(
-                            if self.diagnostics_running {
-                                self.t("诊断中…", "Running…")
-                            } else {
-                                self.t("一键诊断", "Diagnose")
-                            },
-                            self.can_run_diagnostics()
-                                .then_some(Message::RunDiagnostics)
-                        )
-                    ]
+                    row![net(self.t("IPv6 管理", "IPv6 tools"), NetworkSection::Ipv6),]
                 ]
                 .spacing(8);
                 section(
                     self.t("连接检测", "Connectivity"),
                     body.into(),
                     row![
-                        quick(self.t("查看报告", "Report"), Some(open(Page::Diagnostics))),
+                        quick(self.t("诊断", "Diagnose"), Some(open(Page::Diagnostics))),
                         quick(
                             self.t("复制报告", "Copy"),
                             ready.then_some(Message::CopyDiagnostics)
@@ -199,7 +195,11 @@ impl App {
                 let body = column![
                     column![
                         label(
-                            format!("{} {}", s.accounts.len(), self.t("个账号", "accounts")),
+                            if s.credential_store_available == Some(false) {
+                                self.t("账号库不可读", "Accounts unavailable").to_owned()
+                            } else {
+                                format!("{} {}", s.accounts.len(), self.t("个账号", "accounts"))
+                            },
                             12.,
                             design::muted
                         ),
@@ -212,7 +212,8 @@ impl App {
                     row![
                         quick(
                             self.t("添加账号", "Add"),
-                            (!self.busy).then_some(Message::AccountAdd)
+                            (!self.busy && s.credential_store_available != Some(false))
+                                .then_some(Message::AccountAdd)
                         ),
                         quick(self.t("管理账号", "Accounts"), Some(open(Page::Accounts)))
                     ]
@@ -259,12 +260,20 @@ impl App {
                         .push(line(
                             self.t("健康异常", "Health issues"),
                             stats.health_anomalies.to_string(),
-                            design::text,
+                            if stats.health_anomalies > 0 {
+                                design::warning
+                            } else {
+                                design::text
+                            },
                         ))
                         .push(line(
                             self.t("认证失败", "Failed logins"),
                             stats.login_failures.to_string(),
-                            design::text,
+                            if stats.login_failures > 0 {
+                                design::warning
+                            } else {
+                                design::text
+                            },
                         ))
                         .push(line(
                             self.t("平均恢复", "Mean recovery"),
@@ -380,13 +389,10 @@ impl App {
         ]
         .spacing(7);
         container(column![
-            container(
-                row![label(self.t("客户端", "Client"), 14., design::text),]
-                    .align_y(alignment::Vertical::Center)
-            )
-            .padding([6, 10])
-            .width(Length::Fill)
-            .style(design::panel_header),
+            panel_header(
+                label(self.t("客户端", "Client"), 14., design::text).into(),
+                true
+            ),
             Self::rule(false),
             container(content).padding(iced::Padding {
                 top: 4.,
@@ -402,9 +408,9 @@ impl App {
                         self.t("复制 JSON", "Copy JSON"),
                         export(ExportTo::Clipboard)
                     ),
-                    quick(self.t("导出…", "Export…"), export(ExportTo::File)),
+                    quick(self.t("导出", "Export"), export(ExportTo::File)),
                     quick(
-                        self.t("导入设置…", "Import settings…"),
+                        self.t("导入", "Import"),
                         Some(setting(SettingsTab::Transfer))
                     )
                 ]
@@ -421,7 +427,7 @@ impl App {
         ])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(design::panel)
+        .style(|theme| design::panel_tone(theme, -4.))
         .padding(1)
         .into()
     }
@@ -473,7 +479,16 @@ impl App {
                     self.t("查看日志", "View logs"),
                     Some(Message::Navigate(Page::Logs))
                 ),
-                quick(self.t("清除…", "Clear…"), clear).style(design::danger_outline)
+                quick(
+                    self.t("导出", "Export"),
+                    (self.snapshot_current && !self.busy && !self.settings_actions.export_pending)
+                        .then_some(Message::SettingsAction(SettingsAction::ExportHistory))
+                ),
+                quick(
+                    self.t("目录", "Folder"),
+                    Some(Message::SettingsAction(SettingsAction::OpenLogFolder))
+                ),
+                quick(self.t("清空", "Clear"), clear).style(design::danger_outline)
             ]
             .spacing(5)
             .align_y(alignment::Vertical::Center)

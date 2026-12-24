@@ -310,6 +310,7 @@ fn event_label(kind: &str) -> &str {
         "online_segment" => "在线时段已记录",
         "session_lost" => "认证失效，等待重连",
         "health_degraded" => "外网检测未通过",
+        "health_recovered" => "外网检测已恢复",
         _ => kind,
     }
 }

@@ -27,14 +27,14 @@
 
 勾选「打开 BitNet 界面」后，托盘负责打开主窗口。开发版安装向导会等待窗口响应。若看到启动失败或等待超时提示，已安装的组件和设置会保留。窗口仍未出现时，可从开始菜单打开 BitNet。
 
-静默安装跳过打开界面。升级与修复的完成页仅提供桌面快捷方式选项。安装器列出需要关闭的进程，经确认后关闭并替换文件。其他登录会话的图形前端需要在对应会话中手动打开。
+静默安装跳过打开界面。升级与修复的完成页仅提供桌面快捷方式选项。安装器列出需要关闭的进程，经确认和提权后关闭进程、停止服务并替换文件，按签名 MSI 校验已安装可执行文件。系统升级恢复原服务启动类型，启动服务并检查后台版本、账号库和历史库可读性。交互升级会打开界面并连接系统后台。其他登录会话的图形前端需要在对应会话中手动打开。
 
 ### 卸载
 
 Windows「设置 → 应用」保留独立的客户端和后台卸载项。需要一起移除配套组件时，在安装程序所在目录执行以下命令。
 
 ```powershell
-.\BitNetSetup-0.3.4-windows-x64.exe /uninstall
+.\BitNetSetup-0.3.6-windows-x64.exe /uninstall
 ```
 
 向导列出组件版本和运行进程。选择“是”后，系统安装通过一次管理员授权依次卸载后台和客户端。个人安装保留单独安装的系统后台。卸载保留账号和设置。
@@ -43,7 +43,7 @@ Windows「设置 → 应用」保留独立的客户端和后台卸载项。需�
 
 ### 产物与权限边界
 
-Windows x64 开发包中的独立文件名为 `BitNet-0.3.4-windows-x64-Client.msi`、`BitNet-0.3.4-windows-x64-ClientMachine.msi` 和 `BitNet-0.3.4-windows-x64-Service.msi`。Setup 内部使用以下短文件名。
+Windows x64 开发包中的独立文件名为 `BitNet-0.3.6-windows-x64-Client.msi`、`BitNet-0.3.6-windows-x64-ClientMachine.msi` 和 `BitNet-0.3.6-windows-x64-Service.msi`。Setup 内部使用以下短文件名。
 
 `Client.msi` 安装到当前用户 `%LOCALAPPDATA%\Programs\BitNet`，`ClientMachine.msi` 安装到 Program Files（与 Client 同一源文件，`Scope=perMachine`、`ALLUSERS=1`、安装相同文件），`Service.msi` 安装固定服务名 `BitNet`，身份为 `NT SERVICE\BitNet`，系统数据位于 `%ProgramData%\BitNet`。三者 ProductCode 与 UpgradeCode 各自独立；Setup 内嵌三个 MSI 及其签名，发行目录同时提供独立 MSI。个人数据位于 `%LOCALAPPDATA%\BitNet`，与程序文件分开。程序采用静态 CRT，不要求另装 VC++ 运行库。
 
@@ -59,10 +59,10 @@ Windows x64 开发包中的独立文件名为 `BitNet-0.3.4-windows-x64-Client.m
 
 ```powershell
 # 静默安装为个人模式（无需管理员）
-.\BitNetSetup-0.3.4-windows-x64.exe /S /MODE=user
+.\BitNetSetup-0.3.6-windows-x64.exe /S /MODE=user
 
 # 静默安装为系统后台模式（调用者需已具备管理员权限）
-.\BitNetSetup-0.3.4-windows-x64.exe /S /MODE=service
+.\BitNetSetup-0.3.6-windows-x64.exe /S /MODE=service
 ```
 
 标准退出码 0 表示成功，3010 表示需要重启；服务步骤失败时返回失败码，已安装的客户端保留。

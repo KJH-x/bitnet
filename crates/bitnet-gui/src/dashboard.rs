@@ -75,6 +75,7 @@ pub(super) enum PanelRead {
 pub(super) struct Read {
     pending: Option<u64>,
     pub failed: bool,
+    pub loaded: bool,
 }
 
 impl Read {
@@ -128,6 +129,10 @@ pub(super) struct State {
     pub size_read: Read,
     pub page_read: Read,
     pub watching: bool,
+    pub show_all: bool,
+    pub history_generation: u64,
+    pub event_cursor: i64,
+    pub live_cursor: i64,
     pub logs: Vec<bitnet_core::HistoryEvent>,
     pub expanded: std::collections::HashMap<i64, LogDetail>,
     pub more_logs: bool,
@@ -142,14 +147,111 @@ pub(super) struct State {
 impl State {
     pub fn reset_queries(&mut self) {
         self.stats_read = Read::default();
-        self.events_read = Read::default();
         self.size_read = Read::default();
-        self.page_read = Read::default();
+        self.reset_history();
+    }
+    pub fn reset_history(&mut self) {
+        self.event_cursor = 0;
+        self.events_read = Read::default();
         self.events.clear();
+        self.reset_log_page();
+    }
+    pub fn reset_log_page(&mut self) {
+        self.history_generation = self.history_generation.wrapping_add(1);
+        self.watching = false;
+        self.live_cursor = 0;
+        self.page_read = Read::default();
+        // Invalidate any dashboard query issued before opening the log viewer.
+        self.events_read.pending = None;
         self.logs.clear();
         self.expanded.clear();
         self.more_logs = false;
     }
+}
+
+pub(super) fn abnormal(e: &bitnet_core::HistoryEvent) -> bool {
+    matches!(
+        e.kind.as_str(),
+        "account_verification_failed"
+            | "health_degraded"
+            | "login_failure"
+            | "session_lost"
+            | "error"
+            | "warning"
+    ) || matches!(
+        e.details.as_ref().and_then(|d| d["level"].as_str()),
+        Some("warn" | "warning" | "error" | "critical")
+    )
+}
+
+// Keep the cursor of the raw stream separate from the last visible issue.
+// Reuse the previous four rows once we reach an already inspected ID.
+async fn history_page(
+    client: Client,
+    show_all: bool,
+    before: Option<i64>,
+    limit: usize,
+    seen: i64,
+    prior: Vec<bitnet_core::HistoryEvent>,
+) -> (i64, Option<Vec<bitnet_core::HistoryEvent>>) {
+    collect_history(
+        |command| client.command(command),
+        show_all,
+        before,
+        limit,
+        seen,
+        prior,
+    )
+    .await
+}
+
+async fn collect_history<F: std::future::Future<Output = Result<ReplyData, AppError>>>(
+    mut query: impl FnMut(Command) -> F,
+    show_all: bool,
+    mut before: Option<i64>,
+    limit: usize,
+    seen: i64,
+    prior: Vec<bitnet_core::HistoryEvent>,
+) -> (i64, Option<Vec<bitnet_core::HistoryEvent>>) {
+    let mut page = Vec::new();
+    let mut newest = 0;
+    let batch = if show_all { limit as u32 } else { 40 };
+    loop {
+        let cmd = match before {
+            Some(before_id) => Command::HistoryBefore {
+                before_id,
+                limit: batch,
+            },
+            None => Command::History { limit: batch },
+        };
+        let Ok(ReplyData::History(mut rows)) = query(cmd).await else {
+            return (0, None);
+        };
+        rows.sort_by_key(|r| std::cmp::Reverse(r.id));
+        let Some(last) = rows.last().map(|r| r.id) else {
+            break;
+        };
+        if before.is_some_and(|id| last >= id) {
+            return (0, None);
+        }
+        newest = newest.max(rows[0].id);
+        let end = rows.len() < batch as usize;
+        let reached = seen > 0 && rows.iter().any(|r| r.id == seen);
+        page.extend(
+            rows.into_iter()
+                .filter(|e| (!reached || e.id > seen) && (show_all || abnormal(e))),
+        );
+        if reached {
+            page.extend(prior);
+            break;
+        }
+        if page.len() >= limit || end {
+            break;
+        }
+        before = Some(last);
+    }
+    page.truncate(limit);
+    (newest, Some(page))
 }
 
 impl App {
@@ -157,6 +259,7 @@ impl App {
         self.snapshot_current
             && self.snapshot.as_ref().is_some_and(|s| {
                 s.accounts.is_empty()
+                    && s.credential_store_available != Some(false)
                     && s.session.auth != AuthState::Authenticated
                     && !bitnet_runtime::engine::uses_system_authentication(s)
             })
@@ -233,11 +336,12 @@ impl App {
         if self.dashboard.page_read.loading() {
             return Task::none();
         }
-        if self.dashboard.page_read.failed && self.dashboard.logs.is_empty() {
+        if !self.dashboard.page_read.loaded && self.dashboard.logs.is_empty() {
             return self.load_logs(None);
         }
         let live = s.capabilities.iter().any(|v| v == "history_since");
-        let after_id = self.dashboard.logs.first().map_or(0, |e| e.id);
+        let after_id = self.dashboard.live_cursor;
+        let generation = self.dashboard.history_generation;
         let client = self.client.clone();
         self.dashboard.watching = true;
         Task::perform(
@@ -255,7 +359,7 @@ impl App {
                     _ => None,
                 }
             },
-            move |rows| Message::NewLogs(epoch, scope, rows),
+            move |rows| Message::NewLogs(epoch, generation, scope, rows),
         )
     }
     pub(crate) fn read_dashboard(&mut self) -> Task<Message> {
@@ -276,18 +380,19 @@ impl App {
         // even when connected to an engine without a separate WAL reader.
         let events = if self.dashboard.events_read.start(epoch) {
             let client = self.client.clone();
+            let generation = self.dashboard.history_generation;
             Task::perform(
-                async move {
-                    match client.command(Command::History { limit: 4 }).await {
-                        Ok(ReplyData::History(mut rows)) => {
-                            rows.sort_by_key(|r| std::cmp::Reverse(r.id));
-                            rows.truncate(4);
-                            Some(rows)
-                        }
-                        _ => None,
-                    }
+                history_page(
+                    client,
+                    self.dashboard.show_all,
+                    None,
+                    4,
+                    self.dashboard.event_cursor,
+                    self.dashboard.events.clone(),
+                ),
+                move |(latest, rows)| {
+                    Message::HistoryRead(epoch, generation, scope, latest, PanelRead::Events(rows))
                 },
-                move |rows| Message::PanelRead(epoch, scope, PanelRead::Events(rows)),
             )
         } else {
             Task::none()
@@ -353,19 +458,25 @@ impl App {
         }
         let client = self.client.clone();
         let scope = client.scope;
-        let limit = (LOG_BATCH + 1) as u32;
-        let command = match before {
-            Some(before_id) => Command::HistoryBefore { limit, before_id },
-            None => Command::History { limit },
-        };
+        let generation = self.dashboard.history_generation;
         Task::perform(
-            async move {
-                match client.command(command).await {
-                    Ok(ReplyData::History(rows)) => Some(rows),
-                    _ => None,
-                }
+            history_page(
+                client,
+                self.dashboard.show_all,
+                before,
+                LOG_BATCH + 1,
+                0,
+                vec![],
+            ),
+            move |(latest, rows)| {
+                Message::HistoryRead(
+                    epoch,
+                    generation,
+                    scope,
+                    latest,
+                    PanelRead::LogPage { before, rows },
+                )
             },
-            move |rows| Message::PanelRead(epoch, scope, PanelRead::LogPage { before, rows }),
         )
     }
 
@@ -392,6 +503,12 @@ impl App {
             }
         }
         read.failed = false;
+        if matches!(
+            &result,
+            PanelRead::Events(Some(_)) | PanelRead::LogPage { rows: Some(_), .. }
+        ) {
+            read.loaded = true;
+        }
         match result {
             PanelRead::Stats(Some(stats)) => self.statistics = Some(stats),
             PanelRead::Events(Some(events)) => self.dashboard.events = events,
@@ -427,5 +544,81 @@ impl App {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod history_tests {
+    use super::*;
+    fn event(id: i64) -> bitnet_core::HistoryEvent {
+        bitnet_core::HistoryEvent {
+            id,
+            at: 0,
+            kind: if id == 7 {
+                "health_degraded"
+            } else {
+                "login_success"
+            }
+            .into(),
+            message: String::new(),
+            account: None,
+            duration_ms: None,
+            details: None,
+        }
+    }
+
+    #[test]
+    fn issue_page_crosses_an_info_only_batch_and_reuses_the_previous_head() {
+        let mut calls = 0;
+        let mut query = |cmd| {
+            calls += 1;
+            let ids = match cmd {
+                Command::History { limit: 40 } => 11..=50,
+                Command::HistoryBefore {
+                    before_id: 11,
+                    limit: 40,
+                } => 1..=10,
+                _ => panic!("unexpected history query"),
+            };
+            std::future::ready(Ok(ReplyData::History(ids.map(event).collect())))
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let (head, rows) = runtime.block_on(collect_history(&mut query, false, None, 4, 0, vec![]));
+        assert_eq!(head, 50);
+        let old = rows.unwrap();
+        assert_eq!(old.len(), 1);
+        assert_eq!(old[0].id, 7);
+        let (_, again) = runtime.block_on(collect_history(&mut query, false, None, 4, head, old));
+        assert_eq!(again.unwrap()[0].id, 7);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn hidden_info_advances_stream_and_stale_filter_cannot_inject_rows() {
+        let mut app = crate::tests::login_fixture();
+        app.page = Page::Logs;
+        app.dashboard.show_all = false;
+        app.dashboard.page_read.loaded = true;
+        let scope = app.snapshot.as_ref().unwrap().scope;
+        let generation = app.dashboard.history_generation;
+        let _ = app.update(Message::NewLogs(
+            app.request_epoch,
+            generation,
+            scope,
+            Some(vec![event(8)]),
+        ));
+        assert_eq!(app.dashboard.live_cursor, 8);
+        assert!(app.dashboard.logs.is_empty());
+        let _ = app.update(Message::FilterEvents(true));
+        let _ = app.update(Message::NewLogs(
+            app.request_epoch,
+            generation,
+            scope,
+            Some(vec![event(9)]),
+        ));
+        assert!(app.dashboard.logs.is_empty());
+        assert_eq!(app.dashboard.live_cursor, 0);
     }
 }

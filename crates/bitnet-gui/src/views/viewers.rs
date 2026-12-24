@@ -173,6 +173,10 @@ impl App {
         if let Some(ms) = event.duration_ms {
             summary.push_str(&format!(" · {ms} ms"));
         }
+        if !event.message.is_empty() {
+            summary.push('\n');
+            summary.push_str(&event.message);
+        }
         let json = event
             .details
             .as_ref()
@@ -187,6 +191,22 @@ impl App {
         );
     }
 
+    pub(super) fn event_tag(&self, e: &bitnet_core::HistoryEvent) -> Option<&'static str> {
+        let data = e.details.as_ref();
+        if data.is_some_and(|d| {
+            d["error_code"] == "timeout"
+                || d["health"]["probes"]
+                    .as_array()
+                    .is_some_and(|rows| rows.iter().any(|r| r["outcome"] == "timeout"))
+        }) {
+            return Some(self.t("超时", "Timeout"));
+        }
+        match e.kind.as_str() {
+            "health_recovered" | "reconnect" => Some(self.t("恢复", "Recovered")),
+            "session_lost" => Some(self.t("掉线", "Offline")),
+            _ => None,
+        }
+    }
     pub(super) fn logs_view(&self) -> Element<'_, Message> {
         // Iced's keyed column calls child.diff directly. Keep every child behind
         // ViewLayer so replacement checks the inner widget tag through Tree::diff.
@@ -196,13 +216,24 @@ impl App {
             rows = rows.push(
                 None,
                 layer(
-                    text(if self.dashboard.page_read.failed {
-                        self.t("日志读取延迟，正在重试…", "Log updates delayed. Retrying…")
-                    } else if self.dashboard.page_read.loading() {
-                        self.t("正在读取…", "Loading…")
-                    } else {
-                        self.t("暂无记录", "No events")
-                    })
+                    text(
+                        if self
+                            .snapshot
+                            .as_ref()
+                            .is_some_and(|s| s.history_available == Some(false))
+                        {
+                            self.t(
+                                "无法读取历史数据库，请检查后台服务。",
+                                "History database unavailable. Check the background service.",
+                            )
+                        } else if self.dashboard.page_read.failed {
+                            self.t("日志读取延迟，正在重试…", "Log updates delayed. Retrying…")
+                        } else if !self.dashboard.page_read.loaded {
+                            self.t("加载中…", "Loading…")
+                        } else {
+                            self.t("暂无记录", "No events")
+                        },
+                    )
                     .into(),
                     false,
                 ),
@@ -216,30 +247,30 @@ impl App {
                     .width(Length::Fill)
                     .size(14)
                     .style(design::text_style(panels::event_ink(event))),
-                text(self.relative_time(Some(event.at)))
-                    .size(12)
-                    .style(design::text_style(design::muted))
+                text(if self.compact_dashboard() {
+                    self.relative_time(Some(event.at))
+                } else {
+                    format!(
+                        "{} · {}",
+                        timestamp(event.at),
+                        self.relative_time(Some(event.at))
+                    )
+                })
+                .size(12)
+                .style(design::text_style(design::muted))
             ]
             .align_y(alignment::Vertical::Center)
             .spacing(6);
             let mut body = column![header].spacing(4);
-            if event.kind == "health_degraded"
-                && event
-                    .details
-                    .as_ref()
-                    .and_then(|d| d.get("health"))
-                    .is_none()
-                && event.message == "校园认证仍有效，互联网连接异常；保持现有认证"
-            {
+            if self.compact_dashboard() {
                 body = body.push(
-                    text(self.t(
-                        "校园网已登录。该记录未保存各站点的检测结果。",
-                        "Signed in. This entry has no per-site results.",
-                    ))
-                    .size(12),
+                    text(timestamp(event.at))
+                        .size(12)
+                        .style(design::text_style(design::muted)),
                 );
-            } else if !event.message.is_empty() {
-                body = body.push(text(&event.message).size(12));
+            }
+            if let Some(tag) = self.event_tag(event) {
+                body = body.push(text(tag).size(12).style(design::text_style(design::muted)));
             }
             let bar = button(body)
                 .width(Length::Fill)

@@ -501,10 +501,10 @@ fn open_handoff_lock(path: &Path, create: bool) -> Result<File, AppError> {
 }
 
 #[cfg(any(windows, unix))]
-struct HandoffLock(File);
+pub struct HandoffLock(File);
 #[cfg(any(windows, unix))]
 impl HandoffLock {
-    fn acquire() -> Result<Self, AppError> {
+    pub fn acquire() -> Result<Self, AppError> {
         let path = bitnet_platform::paths(Scope::User)?.data_dir;
         reject_links(&path)?;
         fs::create_dir_all(&path).map_err(|_| {
@@ -1367,7 +1367,19 @@ async fn change_windows_service_state(running: bool) -> Result<(), AppError> {
                 _ => None,
             };
             if let Some(command) = command {
-                run(system_plan("sc.exe", &[command, "BitNet"], 45)?).await?;
+                if let Err(error) = run(system_plan("sc.exe", &[command, "BitNet"], 45)?).await {
+                    let actual = windows_service_state()?;
+                    if windows_target_reached(actual, running) {
+                        return Ok(());
+                    }
+                    if actual != state {
+                        // SCM may have accepted a concurrent transition. Wait for
+                        // the authoritative state before requesting another one.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                    return Err(error);
+                }
                 requested = true;
             }
         }

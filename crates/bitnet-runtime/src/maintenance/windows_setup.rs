@@ -10,12 +10,13 @@ use std::{
     ptr,
 };
 use windows_sys::Win32::{
-    Foundation::ERROR_SUCCESS,
+    Foundation::{ERROR_NO_MORE_ITEMS, ERROR_SUCCESS},
     Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH},
     System::{
         ApplicationInstallationAndServicing::{
-            MsiCloseHandle, MsiDatabaseOpenViewW, MsiOpenDatabaseW, MsiRecordGetStringW,
-            MsiViewExecute, MsiViewFetch,
+            MsiCloseHandle, MsiDatabaseOpenViewW, MsiGetFileHashW, MsiOpenDatabaseW,
+            MsiRecordGetInteger, MsiRecordGetStringW, MsiRecordIsNull, MsiViewExecute,
+            MsiViewFetch, MSIFILEHASHINFO,
         },
         Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_SZ},
         Services::*,
@@ -106,6 +107,93 @@ pub struct VerifiedPackage {
     path: PathBuf,
     payload: Payload,
     pub identity: PackageIdentity,
+}
+
+impl VerifiedPackage {
+    /// The signed MSI defines the expected hash of each unversioned executable.
+    /// Check its payload after MSI completes, even on a same-version repair.
+    pub fn verify_installed_executables(&self, directory: &Path) -> Result<(), AppError> {
+        let required: &[&str] = match self.payload {
+            Payload::Service => &["bitengine.exe", "bitmaint.exe"],
+            Payload::Personal | Payload::Machine => &[
+                "bitengine.exe",
+                "bitmaint.exe",
+                "bitnet-gui.exe",
+                "bitnet-tray.exe",
+                "bitctl.exe",
+                "bitnet-tui.exe",
+                "bitnet-web.exe",
+            ],
+        };
+        let mut verified = vec![false; required.len()];
+        let mut database = MsiHandle(0);
+        let path = wide(&self.path);
+        if unsafe { MsiOpenDatabaseW(path.as_ptr(), ptr::null(), &mut database.0) } != ERROR_SUCCESS
+        {
+            return Err(failed("Could not open the verified MSI file table"));
+        }
+        let mut view = MsiHandle(0);
+        let query = wide("SELECT `File`.`FileName`, `MsiFileHash`.`HashPart1`, `MsiFileHash`.`HashPart2`, `MsiFileHash`.`HashPart3`, `MsiFileHash`.`HashPart4` FROM `File`, `MsiFileHash` WHERE `File`.`File` = `MsiFileHash`.`File_`");
+        if unsafe { MsiDatabaseOpenViewW(database.0, query.as_ptr(), &mut view.0) } != ERROR_SUCCESS
+            || unsafe { MsiViewExecute(view.0, 0) } != ERROR_SUCCESS
+        {
+            return Err(failed("Could not read the verified MSI executable hashes"));
+        }
+        loop {
+            let mut record = MsiHandle(0);
+            match unsafe { MsiViewFetch(view.0, &mut record.0) } {
+                ERROR_NO_MORE_ITEMS => break,
+                ERROR_SUCCESS => {}
+                _ => return Err(failed("Could not enumerate verified MSI files")),
+            }
+            let mut name = [0u16; 260];
+            let mut length = name.len() as u32;
+            if unsafe { MsiRecordGetStringW(record.0, 1, name.as_mut_ptr(), &mut length) }
+                != ERROR_SUCCESS
+            {
+                return Err(failed("Invalid MSI file name"));
+            }
+            let name = String::from_utf16_lossy(&name[..length as usize]);
+            let name = name.rsplit('|').next().unwrap_or(&name);
+            let Some(index) = required
+                .iter()
+                .position(|expected| name.eq_ignore_ascii_case(expected))
+            else {
+                continue;
+            };
+            if verified[index]
+                || (2..=5).any(|field| unsafe { MsiRecordIsNull(record.0, field) } != 0)
+            {
+                return Err(failed("Invalid or duplicate MSI executable hash"));
+            }
+            let expected =
+                [2, 3, 4, 5].map(|field| unsafe { MsiRecordGetInteger(record.0, field) } as u32);
+            let installed = directory.join(required[index]);
+            reject_links(&installed)?;
+            let mut hash = MSIFILEHASHINFO {
+                dwFileHashInfoSize: std::mem::size_of::<MSIFILEHASHINFO>() as u32,
+                dwData: [0; 4],
+            };
+            if unsafe { MsiGetFileHashW(wide(&installed).as_ptr(), 0, &mut hash) } != ERROR_SUCCESS
+                || hash.dwData != expected
+            {
+                return Err(AppError::new(
+                    ErrorCode::Unavailable,
+                    format!(
+                        "Installed executable differs from verified MSI: {}",
+                        required[index]
+                    ),
+                ));
+            }
+            verified[index] = true;
+        }
+        if !verified.iter().all(|value| *value) {
+            return Err(failed(
+                "The verified MSI does not describe every required executable",
+            ));
+        }
+        Ok(())
+    }
 }
 
 /// An installed component may have only stale rollback sources. Keep this
@@ -316,7 +404,7 @@ fn install_args(payload: Payload, operation: InstallOperation, path: &Path) -> V
     match operation {
         InstallOperation::Install => {}
         InstallOperation::Repair => {
-            args.extend(["REINSTALL=ALL", "REINSTALLMODE=vomus"].map(OsString::from));
+            args.extend(["REINSTALL=ALL", "REINSTALLMODE=vamus"].map(OsString::from));
         }
         InstallOperation::Rollback => args.push("BITNET_ALLOW_DOWNGRADE=1".into()),
     }
@@ -642,12 +730,20 @@ pub fn personal_installation_selected() -> bool {
     result == ERROR_SUCCESS && value.starts_with(&wide("personal"))
 }
 
-pub fn update_personal_desktop_preferences(root: &Path, autostart: bool) -> Result<(), AppError> {
+pub fn select_desktop_scope(scope: Scope) -> Result<(), AppError> {
     let directory = bitnet_platform::paths(Scope::User)?
         .data_dir
         .join("desktop");
     bitnet_platform::prepare_private_directory(&directory)?;
-    bitnet_platform::write_private_file(&directory.join("scope"), b"user")?;
+    let value = match scope {
+        Scope::User => b"user".as_slice(),
+        Scope::System => b"system".as_slice(),
+    };
+    bitnet_platform::write_private_file(&directory.join("scope"), value)
+}
+
+pub fn update_personal_desktop_preferences(root: &Path, autostart: bool) -> Result<(), AppError> {
+    select_desktop_scope(Scope::User)?;
     let tray = root.join("bitnet-tray.exe");
     reject_links(&tray)?;
     if !tray.is_file() {
@@ -736,6 +832,26 @@ fn service_handle(access: u32) -> Result<ServiceHandle, AppError> {
         return Err(failed("Could not open the registered BitNet service"));
     }
     Ok(ServiceHandle(handle))
+}
+
+/// Read the registered SCM process, including a stop-pending service.
+pub fn service_process_id() -> Result<Option<u32>, AppError> {
+    let service = service_handle(SERVICE_QUERY_STATUS)?;
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0;
+    if unsafe {
+        QueryServiceStatusEx(
+            service.0,
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of_val(&status) as u32,
+            &mut needed,
+        )
+    } == 0
+    {
+        return Err(failed("Could not query the BitNet service process"));
+    }
+    Ok((status.dwProcessId != 0).then_some(status.dwProcessId))
 }
 
 #[derive(Clone, Copy)]
@@ -861,6 +977,44 @@ pub fn set_service_recovery() -> Result<(), AppError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires a built MSI and extracted executable fixture; never installs it"]
+    fn actual_msi_hashes_match_binaries_and_reject_a_stale_payload() {
+        let directory = PathBuf::from(std::env::var_os("BITNET_TEST_MSI_PAYLOAD").unwrap());
+        let msi_directory = PathBuf::from(std::env::var_os("BITNET_TEST_MSI_DIRECTORY").unwrap());
+        for (payload, suffix) in [
+            (Payload::Machine, "-ClientMachine.msi"),
+            (Payload::Service, "-Service.msi"),
+        ] {
+            let path = std::fs::read_dir(&msi_directory)
+                .unwrap()
+                .map(Result::unwrap)
+                .find(|entry| entry.file_name().to_string_lossy().ends_with(suffix))
+                .unwrap()
+                .path();
+            let package = VerifiedPackage {
+                identity: package_identity(&path).unwrap(),
+                path,
+                payload,
+            };
+            package.verify_installed_executables(&directory).unwrap();
+            assert!(package
+                .verify_installed_executables(&msi_directory)
+                .is_err());
+            if matches!(payload, Payload::Service) {
+                let stale = directory.join(format!("hash-fixture-{}", std::process::id()));
+                std::fs::create_dir(&stale).unwrap();
+                std::fs::copy(directory.join("bitmaint.exe"), stale.join("bitengine.exe")).unwrap();
+                std::fs::copy(directory.join("bitmaint.exe"), stale.join("bitmaint.exe")).unwrap();
+                let result = package.verify_installed_executables(&stale);
+                std::fs::remove_file(stale.join("bitengine.exe")).unwrap();
+                std::fs::remove_file(stale.join("bitmaint.exe")).unwrap();
+                std::fs::remove_dir(stale).unwrap();
+                assert!(result.unwrap_err().message.contains("bitengine.exe"));
+            }
+        }
+    }
 
     #[test]
     fn restore_can_start_a_previously_running_disabled_service() {

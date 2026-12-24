@@ -81,7 +81,7 @@ Function CoreProbe
     Return
   ${EndIf}
 
-  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-probe --line'
+  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-probe --line --prepare-approval'
   Call CoreCommandResult
   ${If} $CoreError != ""
     Return

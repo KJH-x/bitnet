@@ -516,34 +516,6 @@ pub fn picker(
     style
 }
 
-pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
-    let design = get();
-    let mut style = button::Style {
-        text_color: text(theme),
-        background: None,
-        border: Border {
-            color: line(theme),
-            width: 1.0,
-            radius: design.card.radius.into(),
-        },
-        ..button::Style::default()
-    };
-    match status {
-        button::Status::Hovered => {
-            style.background = Some(Background::Color(button_hover(theme)));
-        }
-        button::Status::Pressed => {
-            style.background = Some(Background::Color(line(theme)));
-        }
-        button::Status::Disabled => {
-            style.text_color = muted(theme);
-            style.border.color = line(theme);
-        }
-        button::Status::Active => {}
-    }
-    style
-}
-
 fn button_hover(theme: &Theme) -> Color {
     color(if theme.palette().is_dark {
         "#232830"
@@ -556,7 +528,7 @@ pub fn disabled_button(theme: &Theme, _status: button::Status) -> button::Style 
     // Disabled actions keep the flat outline instead of growing a filled pill:
     // the interface distinguishes read-only state (green text), destructive
     // actions (red outline) and primary actions (solid), never "a grey button".
-    flat_button(theme, button::Status::Disabled)
+    bare_button(theme, button::Status::Disabled)
 }
 
 pub fn solid(theme: &Theme, status: button::Status) -> button::Style {
@@ -722,14 +694,37 @@ pub fn danger_outline(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
+pub fn delete_button(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        text_color: danger(theme),
+        ..bare_button(theme, status)
+    }
+}
+
+pub fn panel_tone(theme: &Theme, amount: f32) -> container::Style {
+    let mut style = panel(theme);
+    if let Some(Background::Color(mut c)) = style.background {
+        let shift = |v: f32| (v + amount / 255.).clamp(0., 1.);
+        c.r = shift(c.r);
+        c.g = shift(c.g);
+        c.b = shift(c.b);
+        style.background = Some(Background::Color(c));
+    }
+    style
+}
+
 pub fn bare_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::Style {
         text_color: text(theme),
         background: None,
-        border: Border::default(),
+        border: Border {
+            radius: get().card.radius.into(),
+            ..Default::default()
+        },
         ..button::Style::default()
     };
     match status {
+        button::Status::Disabled => style.text_color = muted(theme),
         button::Status::Hovered => style.background = Some(Background::Color(button_hover(theme))),
         button::Status::Pressed => style.background = Some(Background::Color(line(theme))),
         _ => {}

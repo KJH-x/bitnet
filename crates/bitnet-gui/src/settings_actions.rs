@@ -16,6 +16,8 @@ pub(crate) struct SettingsActions {
     pub update_release: Option<String>,
     pub up_to_date: bool,
     pub update_install: Option<UpdateInstall>,
+    pub editor_result: Option<Result<(), String>>,
+    pub editor_edit: Option<std::time::Instant>,
     pub ipv6_editor: Option<Vec<String>>,
     pub export_pending: bool,
     log_refresh_requested: bool,
@@ -457,19 +459,7 @@ impl App {
                     targets.remove(index);
                 }
             }
-            Action::SaveIpv6Targets => {
-                if let Some(targets) = self.settings_actions.ipv6_editor.clone() {
-                    match self.draft.settings.set_ipv6_targets(targets) {
-                        Ok(()) => {
-                            self.settings_actions.ipv6_editor = None;
-                            self.clear_notice();
-                            self.mark_settings_dirty();
-                            return self.save_settings();
-                        }
-                        Err(error) => self.error(error),
-                    }
-                }
-            }
+            Action::SaveIpv6Targets => return self.save_editor(true),
             Action::CloseIpv6Editor => self.settings_actions.ipv6_editor = None,
             Action::OpenReleaseDownloads => {
                 if !crate::preview_only() {
@@ -698,6 +688,50 @@ impl App {
     }
 }
 
+fn export_date(at: u64, local: bool) -> Option<String> {
+    let utc = time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).ok()?).ok()?;
+    let dt = if local {
+        utc.to_offset(time::UtcOffset::local_offset_at(utc).ok()?)
+    } else {
+        utc
+    };
+    let offset = dt.offset().whole_seconds();
+    let zone = if offset == 0 {
+        "Z".to_owned()
+    } else {
+        let seconds = offset.unsigned_abs();
+        format!(
+            "{}{:02}:{:02}",
+            if offset < 0 { '-' } else { '+' },
+            seconds / 3600,
+            (seconds / 60) % 60
+        )
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn exported_log_date_keeps_the_original_epoch() {
+    assert_eq!(
+        export_date(0, false).as_deref(),
+        Some("1970-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        export_date(1_798_000_000, false).as_deref(),
+        Some("2026-12-23T04:26:40Z")
+    );
+    assert!(export_date(u64::MAX, false).is_none());
+}
+
 async fn export_history(scope: Scope) -> Result<String, AppError> {
     let client = Client::exact(scope);
     let mut before = i64::MAX;
@@ -739,8 +773,20 @@ async fn export_history(scope: Scope) -> Result<String, AppError> {
         before = rows.last().unwrap().id;
         events.extend(rows);
     }
+    let exported_at = bitnet_core::now_secs();
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let mut value = serde_json::json!(event);
+            value["at_utc"] = serde_json::json!(export_date(event.at, false));
+            value["at_local"] = serde_json::json!(export_date(event.at, true));
+            value
+        })
+        .collect::<Vec<_>>();
     serde_json::to_string_pretty(&serde_json::json!({
-        "scope": scope, "exported_at": bitnet_core::now_secs(), "events": events,
+        "schema_version": 2, "scope": scope, "exported_at": exported_at,
+        "exported_at_utc": export_date(exported_at, false),
+        "exported_at_local": export_date(exported_at, true), "events": events,
     }))
     .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode event history"))
 }

@@ -126,9 +126,12 @@ fn main() {
         .is_some_and(|prefix| prefix == ["--scope", "user", "--action", "setup-probe"])
     {
         let outcome = match &args[4..] {
-            [] => setup_probe::run(false),
+            [] => setup_probe::run(false, false),
             [option] if option == "--json" || option == "--line" => {
-                setup_probe::run(option == "--line")
+                setup_probe::run(option == "--line", false)
+            }
+            [format, approval] if format == "--line" && approval == "--prepare-approval" => {
+                setup_probe::run(true, true)
             }
             _ => Err(AppError::new(
                 ErrorCode::InvalidInput,

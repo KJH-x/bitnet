@@ -65,6 +65,7 @@ pub(super) async fn run(
     consent: &str,
 ) -> Result<Warnings, AppError> {
     let stage = setup_stage()?;
+    let _handoff = bitnet_runtime::maintenance::HandoffLock::acquire()?;
     let client = inventory.client();
     let service = inventory.system.as_ref().filter(|_| mode == Mode::Machine);
     // The client contains the service MSI. Stage it before touching either
@@ -81,13 +82,12 @@ pub(super) async fn run(
     let current = setup_probe::inventory()?;
     validate(mode, &current, consent)?;
     setup_msi::check()?;
-    close_clients(&current, &roots(&current)?).await?;
+    let approved = roots(&current)?;
+    close_clients(&current, &approved).await?;
     let running = current.service.running;
     let result = async {
         if let Some(system) = service {
-            if running {
-                windows_setup::set_service_running(false).await?;
-            }
+            stop_system_service(&approved).await?;
             remove_one(system).await?;
         }
         if let Some(client) = client {

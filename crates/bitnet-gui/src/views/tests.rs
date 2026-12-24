@@ -239,7 +239,8 @@ async fn render_client_surfaces() {
     s.health.ipv6_probes.push(serde_json::from_value(serde_json::json!({"target":0,"attempted":1,"succeeded":1,"timed_out":false,"elapsed_ms":342})).unwrap());
     app.log_size = Some((s.scope, 223949));
     s.health.internet = Health::Healthy;
-    for i in &mut s.interfaces {
+    for (index, i) in s.interfaces.iter_mut().enumerate() {
+        i.virtual_adapter = index < 2; // Hyper-V and Wi-Fi Direct, followed by USB Ethernet.
         i.dns = vec!["10.0.32.32".parse().unwrap(), "10.0.32.33".parse().unwrap()];
     }
     s.health.dns = Health::Healthy;
@@ -543,8 +544,16 @@ async fn render_client_surfaces() {
                         .labels
                         .iter()
                         .find(|(s, _)| s.starts_with(app.t("已启用", "Enabled")))
-                        .expect("startup setting in toolbar");
-                    assert!(bounds.y + bounds.height <= 36., "{bounds:?}");
+                        .expect("floating notice");
+                    assert!(
+                        bounds.y > 36. && bounds.y + bounds.height < size.height - 36.,
+                        "{bounds:?}"
+                    );
+                    assert!(labels
+                        .labels
+                        .iter()
+                        .any(|(t, _)| t == app.t("展开看板", "Expand")
+                            || t == app.t("收起看板", "Compact")));
                 }
                 if h == 286 {
                     assert!(!labels.labels.iter().any(|(v, _)| matches!(
@@ -642,7 +651,7 @@ async fn render_client_surfaces() {
                 } else {
                     Color::from_rgb8(20, 22, 26)
                 };
-                // Measure the actual painted top and bottom edges, including the eye.
+                // Bare buttons paint only their glyphs. Check vertical centering and clear margins.
                 for scale in [1.0_f32, 1.25, 1.5, 1.75, 2.] {
                     let width = (w as f32 * scale) as u32;
                     let rgba = renderer.screenshot(
@@ -656,7 +665,9 @@ async fn render_client_surfaces() {
                         let x = (x * scale) as usize;
                         let px = |y: usize| pixels[y * width as usize + x];
                         let ys = (0..(35. * scale) as usize)
-                            .filter(|y| px(*y) != px(0))
+                            .filter(|y| {
+                                (x - 7..=x + 7).any(|i| pixels[*y * width as usize + i] != px(0))
+                            })
                             .collect::<Vec<_>>();
                         (*ys.first().unwrap(), *ys.last().unwrap())
                     };
@@ -665,9 +676,14 @@ async fn render_client_surfaces() {
                     } else {
                         [658., 720., 789., 834.]
                     };
-                    let reference = edges(centers[3]);
                     for center in centers {
-                        assert_eq!(edges(center), reference, "{scale}x, {lang:?}, x={center}");
+                        let (top, bottom) = edges(center);
+                        assert!(
+                            top as f32 >= 4. * scale
+                                && (bottom as f32) <= 32. * scale
+                                && (((top + bottom) as f32 / scale) * 0.5 - 18.).abs() < 4.5,
+                            "{scale}x, {lang:?}, x={center}, {top}..{bottom}"
+                        );
                     }
                 }
                 renderer.project_region(
@@ -800,6 +816,66 @@ async fn log_pagination_keeps_widget_state_across_last_page() {
 }
 
 #[tokio::test]
+async fn log_export_actions_fit_on_settings_side() {
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::login_fixture();
+    app.snapshot.as_mut().unwrap().session.auth = AuthState::Authenticated;
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        app.dashboard.back = 63;
+        app.dashboard.compact = false;
+        for page in [Page::Dashboard, Page::Settings] {
+            app.page = page;
+            app.settings_tab = SettingsTab::Diagnostics;
+            let size = Size::new(860., 480.);
+            app.dashboard.size = Some(size);
+            let bounds = Rectangle::with_size(size);
+            let mut view = app.shell();
+            let mut tree = Tree::empty();
+            tree.diff(view.as_widget_mut());
+            let node =
+                view.as_widget_mut()
+                    .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+            let mut geometry = AddressRows::default();
+            view.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &bounds,
+                &renderer,
+                &mut geometry,
+            );
+            for label in if page == Page::Dashboard {
+                [app.t("导出", "Export"), app.t("目录", "Folder")]
+            } else {
+                [
+                    app.t("导出全部事件…", "Export all events…"),
+                    app.t("打开日志目录", "Open log folder"),
+                ]
+            } {
+                let (_, rect) = geometry
+                    .labels
+                    .iter()
+                    .rev()
+                    .find(|(text, rect)| {
+                        text == label && (page != Page::Dashboard || rect.y > size.height / 2.)
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}, {page:?}: {:?}", geometry.labels));
+                assert!(
+                    rect.x >= 0.
+                        && rect.y >= 0.
+                        && rect.x + rect.width <= size.width
+                        && rect.y + rect.height <= size.height,
+                    "{label}: {rect:?}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
 async fn log_modal_mask_does_not_start_window_drag() {
     let renderer =
         <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
@@ -913,7 +989,7 @@ async fn log_detail_drag_copy_and_live_insert_preserve_selection() {
         Point::ORIGIN,
     );
     let button = labels.iter().find(|(s, _)| s.contains("JSON")).unwrap().1;
-    let start = Point::new(9., button.y + button.height + 13.);
+    let start = Point::new(9., button.y + button.height + 29.);
     let end = Point::new(118., start.y + 18.);
     dispatch(&mut app, down.clone(), start);
     dispatch(
@@ -928,6 +1004,7 @@ async fn log_detail_drag_copy_and_live_insert_preserve_selection() {
     assert!(!selected.is_empty() && selected.len() < original.len());
     let _ = app.update(Message::NewLogs(
         app.request_epoch,
+        app.dashboard.history_generation,
         Scope::User,
         Some(vec![entry(10)]),
     ));
@@ -955,7 +1032,7 @@ async fn log_detail_drag_copy_and_live_insert_preserve_selection() {
     assert_eq!(app.update(Message::CopyLogJson(9)).units(), 1);
     let bar = labels
         .iter()
-        .rfind(|(s, _)| s == "sample")
+        .rfind(|(s, _)| s == "外网检测未通过")
         .unwrap()
         .1
         .center();
@@ -977,9 +1054,11 @@ fn log_push_merges_latest_and_ignores_stale_readers() {
     let mut app = crate::tests::login_fixture();
     app.page = Page::Logs;
     let scope = app.snapshot.as_ref().unwrap().scope;
+    app.dashboard.show_all = true;
     let batch = |epoch| {
         Message::NewLogs(
             epoch,
+            0,
             scope,
             Some(
                 (1..=3)
@@ -1004,6 +1083,20 @@ fn log_push_merges_latest_and_ignores_stale_readers() {
     assert_eq!(
         app.dashboard.logs.iter().map(|e| e.id).collect::<Vec<_>>(),
         vec![3, 2, 1]
+    );
+}
+
+#[test]
+fn request_failure_preserves_the_http_phase() {
+    let mut app = crate::tests::login_fixture();
+    app.language = Language::Chinese;
+    assert_eq!(
+        app.probe_outcome(ProbeOutcome::RequestFailed, Some(200)),
+        "响应读取失败"
+    );
+    assert_eq!(
+        app.probe_outcome(ProbeOutcome::RequestFailed, None),
+        "连接失败"
     );
 }
 
