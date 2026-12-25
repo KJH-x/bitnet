@@ -76,9 +76,11 @@ impl App {
                 .font(design::family_medium())
                 .style(design::text_style(design::text))
         };
-        let title = report.text.lines().next().unwrap_or_default();
         let mut intro = column![
-            heading(title),
+            heading(report.title),
+            text(report.versions.as_str())
+                .size(13)
+                .style(design::text_style(design::text)),
             text(timestamp(report.checked_at))
                 .size(12)
                 .style(design::text_style(design::muted))

@@ -1,6 +1,6 @@
 //! On-demand diagnostics in the interactive user's context.
 use bitnet_core::{
-    AppError, AuthState, ErrorCode, Health, HealthStatus, Scope, Settings, Snapshot,
+    AppError, AuthState, ErrorCode, Health, HealthStatus, Scope, Settings, Snapshot, APP_VERSION,
 };
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
@@ -35,6 +35,8 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub title: &'static str,
+    pub versions: String,
     pub sections: Vec<Section>,
     pub checked_at: u64,
     pub findings: Vec<String>,
@@ -100,7 +102,26 @@ pub async fn collect_with_ipv6(
     fresh_health: Option<HealthStatus>,
     selected: Option<crate::maintenance::InterfaceTarget>,
 ) -> Report {
+    collect_with_probe_settings(snapshot, english, simulation, fresh_health, selected, None).await
+}
+
+/// Rechecks can reuse saved probe settings even without a connected engine.
+pub async fn collect_with_probe_settings(
+    snapshot: Option<Snapshot>,
+    english: bool,
+    simulation: bool,
+    fresh_health: Option<HealthStatus>,
+    selected: Option<crate::maintenance::InterfaceTarget>,
+    probe_settings: Option<(Vec<String>, u64)>,
+) -> Report {
+    // The local fallback snapshot carries the client's version and user scope.
+    // Only an actual IPC snapshot identifies the connected engine.
+    let engine_scope = snapshot.as_ref().map(|s| s.scope);
     let mut snapshot = snapshot.unwrap_or_else(|| Snapshot::new(Scope::User));
+    if let Some((targets, timeout)) = probe_settings {
+        snapshot.settings.ipv6_targets = targets;
+        snapshot.settings.request_timeout_secs = timeout;
+    }
     let checked_at = bitnet_core::now_secs();
     let simulation = simulation
         || snapshot
@@ -189,6 +210,7 @@ pub async fn collect_with_ipv6(
     snapshot.health.ipv6_probes = ipv6.health.ipv6_probes.clone();
     render(
         snapshot,
+        engine_scope,
         native,
         ReportRows {
             dns,
@@ -1034,6 +1056,7 @@ fn snapshot_adapters(snapshot: &Snapshot) -> Rows {
 
 fn render(
     snapshot: Snapshot,
+    engine_scope: Option<Scope>,
     mut native: NativeEvidence,
     ReportRows {
         dns,
@@ -1544,17 +1567,45 @@ fn render(
         },
     ];
     let title = translate("BitNet 网络诊断", "BitNet network diagnostics");
+    let mut versions = format!("{} {APP_VERSION} · ", translate("客户端", "Client"));
+    match engine_scope {
+        None => versions.push_str(translate("后台未连接", "Engine disconnected")),
+        Some(scope) => {
+            let label = match scope {
+                Scope::User => translate("个人后台", "Personal engine"),
+                Scope::System => translate("系统后台", "System engine"),
+            };
+            let version = snapshot.app_version.trim();
+            if version.is_empty() {
+                let _ = write!(
+                    versions,
+                    "{label} {}",
+                    translate("版本未知", "version unknown")
+                );
+            } else {
+                let _ = write!(versions, "{label} {version}");
+                if version != APP_VERSION {
+                    findings.push(
+                        translate(
+                            "客户端与后台版本不一致，建议将两者更新到同一版本。",
+                            "Client and engine versions differ. Update both to the same version.",
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+    }
     let timestamp = bitnet_core::now_secs();
     let time_label = translate("检测时间", "Checked");
     let generated_label = translate("报告生成时间", "Generated");
     let mut plain = format!(
-        "{title} · {}\n{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)\n",
-        snapshot.app_version
+        "{title}\n{versions}\n{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)\n"
     );
     let mut html = format!(
-        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>BitNet {} · {time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)</p><ul>",
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>{}</p><p>{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)</p><ul>",
         if english { "en" } else { "zh-CN" },
-        escaped(&snapshot.app_version),
+        escaped(&versions),
     );
     for finding in &findings {
         let _ = writeln!(plain, "- {finding}");
@@ -1650,6 +1701,8 @@ fn render(
     }
     html.push_str("</main></html>");
     Report {
+        title,
+        versions,
         checked_at,
         ipv6,
         summary,
@@ -1706,6 +1759,79 @@ mod tests {
     fn diagnostics_can_run_on_the_frontend_task_executor() {
         fn require_send(_: impl Send) {}
         require_send(collect_with_ipv6(None, true, true, None, None));
+    }
+
+    #[tokio::test]
+    async fn report_versions_follow_the_client_and_connected_engine_independently() {
+        for (scope, engine_version, english, expected, mismatch) in [
+            (
+                Scope::System,
+                "0.2.3",
+                false,
+                "系统后台 0.2.3".to_owned(),
+                true,
+            ),
+            (
+                Scope::User,
+                APP_VERSION,
+                false,
+                format!("个人后台 {APP_VERSION}"),
+                false,
+            ),
+            (
+                Scope::User,
+                "0.2.3",
+                true,
+                "Personal engine 0.2.3".to_owned(),
+                true,
+            ),
+            (
+                Scope::System,
+                APP_VERSION,
+                true,
+                format!("System engine {APP_VERSION}"),
+                false,
+            ),
+            (
+                Scope::System,
+                "",
+                false,
+                "系统后台 版本未知".to_owned(),
+                false,
+            ),
+        ] {
+            let mut snapshot = Snapshot::new(scope);
+            snapshot.capabilities.push("simulation".into());
+            snapshot.app_version = engine_version.into();
+            let report = collect(snapshot, english).await;
+            let client = if english { "Client" } else { "客户端" };
+            let versions = format!("{client} {APP_VERSION} · {expected}");
+            assert_eq!(report.versions, versions);
+            assert_eq!(report.text.lines().nth(1), Some(versions.as_str()));
+            assert!(report.html.contains(&format!("<p>{versions}</p>")));
+            let warning = if english {
+                "versions differ"
+            } else {
+                "版本不一致"
+            };
+            assert_eq!(report.text.contains(warning), mismatch);
+            assert_eq!(report.html.contains(warning), mismatch);
+            assert_eq!(
+                report.findings.iter().any(|s| s.contains(warning)),
+                mismatch
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_reports_have_no_synthetic_engine_version() {
+        for (english, suffix) in [(false, "后台未连接"), (true, "Engine disconnected")] {
+            let report = collect_with_ipv6(None, english, true, None, None).await;
+            assert!(report.versions.ends_with(suffix));
+            assert_eq!(report.versions.matches(APP_VERSION).count(), 1);
+            assert!(report.html.contains(suffix));
+            assert!(report.text.contains(suffix));
+        }
     }
 
     #[tokio::test]
