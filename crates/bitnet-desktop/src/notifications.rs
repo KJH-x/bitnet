@@ -15,7 +15,7 @@ pub enum Kind {
 impl Kind {
     pub fn body(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Credentials, false) => "校园网账号需要处理，自动重试已暂停。请打开 BitNet 检查账号并替换密码。",
+            (Self::Credentials, false) => "校园账号需要处理，自动重试已暂停。请打开 BitNet 检查账号并替换密码。",
             (Self::Credentials, true) => "Your campus account needs attention. Automatic retries are paused. Open BitNet to check the account and replace its password.",
             (Self::Vault, false) => "安全凭据存储暂不可用。请打开 BitNet 查看提示并修复或重新输入账号。",
             (Self::Vault, true) => "Protected credentials are unavailable. Open BitNet to review the error and repair storage or enter the account again.",

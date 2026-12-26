@@ -298,42 +298,97 @@ impl ReferenceProbe {
     }
 }
 
-fn probe_result(probe: &bitnet_core::Ipv6ProbeObservation, english: bool) -> String {
-    use bitnet_core::{Ipv6EchoKind, ProbeOutcome};
+/// Shared by the GUI, exported diagnosis and event summaries. Older snapshots
+/// lack the structured failure and can still distinguish a failed body read.
+pub fn ipv6_probe_label(probe: &bitnet_core::Ipv6ProbeObservation, english: bool) -> &'static str {
+    use bitnet_core::{Ipv6EchoKind, ProbeFailureKind as Failure, ProbeOutcome, ProbeStage};
     let label = |zh, en| t(english, zh, en);
-    let status = probe
-        .status
-        .map_or_else(String::new, |code| format!("HTTP {code} · "));
-    let result = if probe.literal_https_reachable {
-        label("直连成功", "direct connection OK")
+    if let Some(failure) = probe.failure {
+        return match failure.category {
+            Failure::LookupFailed => label("域名解析失败", "DNS failure"),
+            Failure::NoDestination => label("检测地址不可用", "No usable address"),
+            Failure::ClientSetup => label("请求初始化失败", "Client setup failed"),
+            Failure::Timeout => match failure.stage {
+                ProbeStage::Dns => label("域名解析超时", "DNS timeout"),
+                ProbeStage::ReadBody => label("响应读取超时", "Body read timeout"),
+                _ => label("请求超时", "Request timeout"),
+            },
+            Failure::ConnectionRefused => label("连接被拒绝", "Connection refused"),
+            Failure::ConnectionReset if failure.stage == ProbeStage::ReadBody => {
+                label("读取时连接中断", "Connection lost during read")
+            }
+            Failure::ConnectionReset => label("连接中断", "Connection lost"),
+            Failure::Connect => label("连接失败", "Connection failed"),
+            Failure::Request => label("请求失败", "Request failed"),
+            Failure::UnexpectedStatus => label("响应状态与预期不同", "Unexpected status"),
+            Failure::IncompleteBody => label("响应正文未收全", "Incomplete response"),
+            Failure::ReadFailed => label("响应读取失败", "Response read failed"),
+            Failure::BodyLimit => label("响应内容过大", "Response too large"),
+            Failure::Challenge => label("返回验证页面", "Challenge page"),
+            Failure::PacketTooSmall => label("大包响应过短", "Short packet reply"),
+            Failure::UnexpectedBody if probe.echo == Some(Ipv6EchoKind::Truncated) => {
+                label("回显被截断", "Echo truncated")
+            }
+            Failure::UnexpectedBody if probe.reported_ipv4 => {
+                label("站点回显 IPv4", "Site reported IPv4")
+            }
+            Failure::UnexpectedBody => label("响应内容与预期不同", "Unexpected response body"),
+        };
+    }
+    if probe.literal_https_reachable {
+        label("直连成功", "Direct connection succeeded")
     } else if probe.confirmed_address().is_some() {
-        label("公网 IPv6", "public IPv6")
+        label("公网 IPv6", "Public IPv6")
     } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
-        label("返回 IPv4", "IPv4 reply")
+        label("站点回显 IPv4", "Site reported IPv4")
     } else if is_dns_failure(probe.dns_result) {
         label("域名解析失败", "DNS failure")
     } else if probe.non_public_target {
-        label("地址不可用", "invalid destination")
-    } else if probe.timed_out {
-        label("超时", "timeout")
+        label("检测地址不可用", "Probe address unavailable")
+    } else if probe.timed_out || probe.outcome == Some(ProbeOutcome::Timeout) {
+        label("超时", "Timed out")
     } else if probe.echo == Some(Ipv6EchoKind::Challenge) {
-        label("验证页面", "challenge page")
+        label("返回验证页面", "Challenge page")
     } else if probe.outcome == Some(ProbeOutcome::Match) {
-        label("可达", "reachable")
+        label("站点可达", "Reachable")
+    } else if probe.echo == Some(Ipv6EchoKind::Truncated) {
+        label("回显被截断", "Echo truncated")
     } else if probe.status.is_some() && probe.outcome == Some(ProbeOutcome::RequestFailed) {
-        label("响应读取失败", "response read failed")
+        label("响应读取失败", "Response read failed")
     } else if probe.outcome == Some(ProbeOutcome::BodyLimit) {
-        label("响应内容过大", "response too large")
+        label("响应内容过大", "Response too large")
     } else if probe.outcome == Some(ProbeOutcome::UnexpectedStatus) {
-        label("响应状态与预期不同", "unexpected status")
+        label("响应状态与预期不同", "Unexpected status")
     } else if probe.status.is_some() {
-        label("响应内容与预期不同", "unexpected response body")
+        label("响应内容与预期不同", "Unexpected response body")
     } else if probe.attempted == 0 {
-        label("未请求", "not requested")
+        label("未请求", "Not requested")
     } else {
-        label("请求失败", "request failed")
-    };
-    format!("{status}{result} · {} ms", probe.elapsed_ms)
+        label("请求失败", "Request failed")
+    }
+}
+
+pub fn ipv6_read_progress(
+    probe: &bitnet_core::Ipv6ProbeObservation,
+    english: bool,
+) -> Option<String> {
+    let failure = probe.failure?;
+    let read = failure.bytes_read?;
+    let label = t(english, "已读", "Read");
+    Some(match failure.expected_bytes {
+        Some(total) if total != read => format!("{label} {read}/{total} B"),
+        _ => format!("{label} {read} B"),
+    })
+}
+
+pub(crate) fn probe_result(probe: &bitnet_core::Ipv6ProbeObservation, english: bool) -> String {
+    let status = probe
+        .status
+        .map_or_else(String::new, |code| format!("HTTP {code} · "));
+    let result = ipv6_probe_label(probe, english);
+    let progress =
+        ipv6_read_progress(probe, english).map_or_else(String::new, |v| format!(" · {v}"));
+    format!("{status}{result}{progress} · {} ms", probe.elapsed_ms)
 }
 
 pub(super) fn route_targets(health: &HealthStatus) -> Vec<IpAddr> {

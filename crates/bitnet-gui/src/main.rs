@@ -21,6 +21,7 @@ use bitnet_core::{
 use bitnet_core::{HealthExpect, HealthTarget as ConfigHealthTarget, MAX_HEALTH_TARGETS};
 use bitnet_desktop::{notifications, Incoming, Intent, Role};
 use bitnet_launcher::{LaunchError, WebAction};
+use bitnet_platform::browser_detection;
 use bitnet_runtime::client::Client;
 use bitnet_runtime::diagnostics;
 use bitnet_runtime::maintenance::{self, InterfaceTarget, MaintenanceAction, MaintenanceResult};
@@ -30,6 +31,7 @@ use ipv6_repair::{Ipv6Repair, Ipv6RepairRequest, RepairResult};
 use settings_actions::{Action as SettingsAction, CheckTrigger, SettingsActions};
 use std::{
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use zeroize::Zeroize;
@@ -168,6 +170,7 @@ enum Page {
     Settings,
     Service,
     Health,
+    Usage,
     Statistics,
     Diagnostics,
 }
@@ -186,19 +189,29 @@ enum HealthDetail {
     Dns,
     Ipv6,
 }
+
+#[derive(Default)]
+enum BrowserDetectionScan {
+    #[default]
+    Ready,
+    Reading,
+    Complete(Arc<browser_detection::Report>),
+    Failed,
+    Preview,
+}
 impl Page {
     fn label(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Logs, false) => "事件日志",
-            (Self::Logs, true) => "Event log",
-            (Self::Report, false) => "诊断报告",
-            (Self::Report, true) => "Diagnostic report",
+            (Self::Logs, false) => "软件日志",
+            (Self::Logs, true) => "Software log",
+            (Self::Report, false) => "完整报告",
+            (Self::Report, true) => "Full report",
             (Self::Dashboard, false) => "看板",
             (Self::Dashboard, true) => "Dashboard",
-            (Self::Status, false) => "连接",
-            (Self::Status, true) => "Connection",
-            (Self::Accounts, false) => "账号",
-            (Self::Accounts, true) => "Accounts",
+            (Self::Status, false) => "详情",
+            (Self::Status, true) => "Details",
+            (Self::Accounts, false) => "管理账号",
+            (Self::Accounts, true) => "Manage accounts",
             (Self::Networks, false) => "网络",
             (Self::Networks, true) => "Network",
             (Self::Settings, false) => "软件设置",
@@ -207,10 +220,12 @@ impl Page {
             (Self::Service, true) => "Service",
             (Self::Health, false) => "详情",
             (Self::Health, true) => "Details",
-            (Self::Statistics, false) => "统计",
-            (Self::Statistics, true) => "Stats",
-            (Self::Diagnostics, false) => "诊断",
-            (Self::Diagnostics, true) => "Diagnostics",
+            (Self::Usage, false) => "用量详情",
+            (Self::Usage, true) => "Usage details",
+            (Self::Statistics, false) => "统计详情",
+            (Self::Statistics, true) => "Statistics details",
+            (Self::Diagnostics, false) => "诊断与修复",
+            (Self::Diagnostics, true) => "Diagnose and repair",
         }
     }
 }
@@ -533,6 +548,9 @@ enum Message {
     ReleaseIp,
     CopyIp(String),
     AddressCopied(bool),
+    CopyVersions,
+    VersionsCopied(bool),
+    Usage,
     Turn(u8),
     TurnMid(Instant),
     EditNetwork(NetworkSection),
@@ -560,6 +578,9 @@ enum Message {
     SetServiceAutostart(bool),
     SwitchPersonal,
     HealthDetail(Option<HealthDetail>),
+    BrowserDetectionOpen(bool),
+    ReadBrowserDetection,
+    BrowserDetectionRead(Result<Arc<browser_detection::Report>, ()>),
     LanguageChanged(Language),
     AppearanceChanged(Appearance),
     LogLevelChanged(String),
@@ -655,6 +676,8 @@ enum Message {
     WebLogsFinished(WebAction, Result<(), LaunchError>),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
+    #[cfg(windows)]
+    CloseAfterExport,
     HideWindow,
     TogglePassword,
     ToggleIps,
@@ -683,6 +706,7 @@ enum DesktopExit {
 struct SettingsWrite {
     before: Settings,
     replaces_draft: bool,
+    importing: bool,
 }
 
 struct SettingsDraft {
@@ -860,6 +884,8 @@ struct App {
     alternate_adapters: bool,
     network_section: NetworkSection,
     health_detail: Option<HealthDetail>,
+    browser_detection_open: bool,
+    browser_detection_scan: BrowserDetectionScan,
     native_service: Option<bitnet_core::ServiceStatus>,
     network_offset: usize,
     notice: Option<(bool, String)>,
@@ -943,9 +969,11 @@ impl App {
             health_preview_offset: 0,
             health_editor: None,
             enabling_automatic: false,
-            alternate_adapters: false,
+            alternate_adapters: gui_preferences::alternate_adapters(),
             network_section: NetworkSection::Adapters,
             health_detail: None,
+            browser_detection_open: false,
+            browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             network_offset: 0,
             notice: None,
@@ -1361,6 +1389,10 @@ impl App {
     }
 
     fn close_window_for_exit(&mut self) -> Task<Message> {
+        #[cfg(windows)]
+        if let Some(wait) = self.cancel_export_before_close() {
+            return wait;
+        }
         self.desktop_exit = DesktopExit::Waiting;
         self.window_ready = false;
         let close = self.window.take().map_or_else(Task::none, window::close);
@@ -1423,14 +1455,76 @@ impl App {
             Message::TrayObserved,
         )
     }
+    fn page_close_action(&self) -> Message {
+        match self.page {
+            Page::Networks if self.network_section == NetworkSection::RuleEditor => {
+                Message::RuleCancel
+            }
+            Page::Networks => Message::NetworkBack,
+            Page::Settings if self.settings_tab == SettingsTab::Trust => {
+                Message::Navigate(Page::Networks)
+            }
+            Page::Report => Message::Navigate(Page::Diagnostics),
+            _ => Message::Navigate(Page::Dashboard),
+        }
+    }
+
+    fn active_usage(&self) -> Result<&bitnet_core::GatewaySession, &'static str> {
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.snapshot_current) else {
+            return Err(self.t("尚未连接后台", "Engine disconnected"));
+        };
+        let session = &snapshot.session;
+        if session.auth != AuthState::Authenticated {
+            return Err(self.t("当前未激活此账号", "This account is not active"));
+        }
+        if session.bytes_used.is_none()
+            && session.online_seconds.is_none()
+            && !session.balance.is_some_and(f64::is_finite)
+        {
+            return Err(self.t(
+                "已登录，网关暂未返回用量数据",
+                "Signed in. The gateway has not reported usage yet.",
+            ));
+        }
+        Ok(session)
+    }
+
+    fn visible_network_prompt(&self) -> Option<&NetworkPrompt> {
+        self.network_prompt.as_ref().filter(|_| {
+            self.snapshot_current
+                && !self.enabling_automatic
+                && self.health_editor.is_none()
+                && !self.account_editing
+                && self.settings_actions.ipv6_editor.is_none()
+                && self.settings_actions.update_install.is_none()
+                && self.health_detail.is_none()
+                && !self.browser_detection_open
+                && self.quick_login.is_none()
+        })
+    }
+
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        if self.snapshot.as_ref().is_some_and(|previous| {
+            previous.scope != snapshot.scope || previous.app_version != snapshot.app_version
+        }) {
+            self.statistics = None;
+            self.dashboard.reset_queries();
+            self.diagnostics = None;
+            self.diagnostics_running = false;
+            self.ipv6_repair.invalidate();
+            if matches!(self.confirmation, Some(Confirmation::Ipv6Repair(_))) {
+                self.confirmation = None;
+            }
+            if self.page == Page::Report {
+                self.page = Page::Diagnostics;
+            }
+        }
         if self
             .snapshot
             .as_ref()
             .is_some_and(|old| old.scope != snapshot.scope)
         {
-            self.statistics = None;
-            self.dashboard.reset_queries();
+            self.reset_scope_inputs();
             self.log_size = None;
         }
         let target = confirmation_target(&snapshot);
@@ -1493,7 +1587,53 @@ impl App {
             })
     }
     fn mode_switch_has_pending_changes(&self) -> bool {
-        self.draft.dirty || !self.account.password.is_empty()
+        self.draft.dirty
+            || !self.account.username.is_empty()
+            || !self.account.password.is_empty()
+            || self
+                .quick_login
+                .as_ref()
+                .is_some_and(|draft| !draft.username.is_empty() || !draft.password.is_empty())
+            || self.health_editor.is_some()
+            || self.settings_actions.ipv6_editor.is_some()
+            || !self.import_content.text().trim().is_empty()
+            || !self.profile_name.trim().is_empty()
+            || self.network_section == NetworkSection::RuleEditor
+    }
+    fn reset_scope_inputs(&mut self) {
+        if self.mode_switch_has_pending_changes() {
+            self.show_notice(
+                true,
+                self.t(
+                    "后台已切换，请在新后台重新输入尚未提交的内容",
+                    "The background engine changed. Enter pending input again.",
+                )
+                .into(),
+            );
+        }
+        self.health_editor = None;
+        self.health_preview_offset = 0;
+        self.profile_name.clear();
+        self.rule = RuleDraft::default();
+        self.import_content = text_editor::Content::new();
+        self.quick_login = None;
+        self.confirmation = None;
+        self.account_editing = false;
+        self.password_revealed_until = None;
+        self.network_prompt = None;
+        self.skipped_network = None;
+        self.trust_offset = 0;
+        self.account_offset = 0;
+        self.account = AccountDraft::default();
+        self.enabling_automatic = false;
+        self.network_section = NetworkSection::Adapters;
+        self.health_detail = None;
+        self.network_offset = 0;
+        self.settings_actions.reset_scope();
+        self.draft = SettingsDraft::new(Settings::default());
+        self.number_edit = None;
+        self.settings_due = false;
+        self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
     fn observed_service(&self) -> Option<&bitnet_core::ServiceStatus> {
         self.native_service
@@ -1584,6 +1724,7 @@ impl App {
                 |snapshot| snapshot.settings.clone(),
             ),
             replaces_draft,
+            importing: false,
         });
         self.pending_check = matches!(command, Command::Check);
         self.credential_request = match &command {
@@ -1846,7 +1987,12 @@ impl App {
             &message,
             Message::OpenHealthEditor | Message::SettingsAction(SettingsAction::OpenIpv6Editor)
         );
+        let importing = self.page == Page::Settings && self.settings_tab == SettingsTab::Transfer;
         let task = self.update_inner(message);
+        if importing && (self.page != Page::Settings || self.settings_tab != SettingsTab::Transfer)
+        {
+            self.import_content = text_editor::Content::new();
+        }
         if self.health_editor.is_none() && self.settings_actions.ipv6_editor.is_none() {
             self.settings_actions.editor_edit = None;
             self.settings_actions.editor_result = None;
@@ -1915,6 +2061,42 @@ impl App {
                 );
                 Task::none()
             }
+            Message::CopyVersions => {
+                let engine = self
+                    .snapshot
+                    .as_ref()
+                    .map_or("—", |s| s.app_version.as_str());
+                let text = format!(
+                    "{} {} · {} {}",
+                    self.t("客户端", "App"),
+                    bitnet_core::APP_VERSION,
+                    self.t("后台", "Engine"),
+                    engine
+                );
+                iced::clipboard::write(text).map(|result| Message::VersionsCopied(result.is_ok()))
+            }
+            Message::VersionsCopied(ok) => {
+                self.show_notice(
+                    !ok,
+                    if ok {
+                        self.t("已复制版本号", "Versions copied")
+                    } else {
+                        self.t("复制失败", "Copy failed")
+                    }
+                    .into(),
+                );
+                Task::none()
+            }
+            Message::Usage => match self.active_usage() {
+                Ok(_) => {
+                    self.clear_notice();
+                    self.update_inner(Message::Navigate(Page::Usage))
+                }
+                Err(message) => {
+                    self.show_notice(false, message.into());
+                    Task::none()
+                }
+            },
             Message::Turn(mask) => {
                 let t = Instant::now();
                 self.dashboard.transition = Some(t);
@@ -1944,6 +2126,7 @@ impl App {
                 Task::none()
             }
             Message::EditNetwork(section) => {
+                self.health_detail = None;
                 let task = self.update_inner(Message::Navigate(Page::Networks));
                 self.network_section = section;
                 task
@@ -2170,6 +2353,11 @@ impl App {
                 let replaces_draft = settings_write
                     .as_ref()
                     .is_some_and(|write| write.replaces_draft);
+                if settings_write.as_ref().is_some_and(|write| write.importing)
+                    && matches!(&result, Ok(ReplyData::Snapshot(_) | ReplyData::Ok { .. }))
+                {
+                    self.import_content = text_editor::Content::new();
+                }
                 let expected_account_settings = self.pending_account_settings.take();
                 match result {
                     Ok(ReplyData::Snapshot(snapshot)) => {
@@ -2429,6 +2617,11 @@ impl App {
                     self.load_logs(None)
                 }
                 Page::Networks => {
+                    if self.page == Page::Settings && self.settings_tab == SettingsTab::Trust {
+                        self.page = Page::Networks;
+                        self.network_section = NetworkSection::Adapters;
+                        return Task::none();
+                    }
                     if self.page != Page::Networks {
                         self.network_return = self.page;
                     }
@@ -2544,16 +2737,7 @@ impl App {
                         return Task::none();
                     }
                 }
-                if self.mode_switch_has_pending_changes() {
-                    self.show_notice(
-                        true,
-                        self.t(
-                            "后台已切换，请在新后台重新输入尚未提交的内容",
-                            "The background engine changed. Enter pending input again.",
-                        )
-                        .into(),
-                    );
-                }
+                self.reset_scope_inputs();
                 self.mode = mode;
                 self.request_epoch = self.request_epoch.wrapping_add(1);
                 self.client = Client::frontend(mode.into());
@@ -2561,31 +2745,13 @@ impl App {
                 self.snapshot = None;
                 self.snapshot_current = false;
                 self.connection_error = None;
-                self.quick_login = None;
-                self.confirmation = None;
-                self.account_editing = false;
-                self.password_revealed_until = None;
-                self.network_prompt = None;
-                self.skipped_network = None;
-                self.trust_offset = 0;
-                self.account_offset = 0;
-                self.account = AccountDraft::default();
-                self.enabling_automatic = false;
-                self.network_section = NetworkSection::Adapters;
-                self.health_detail = None;
-                self.network_offset = 0;
                 self.statistics = None;
                 self.dashboard.reset_queries();
                 self.log_size = None;
                 self.diagnostics = None;
                 self.diagnostics_running = false;
                 self.ipv6_repair.invalidate();
-                self.settings_actions.reset_scope();
                 self.update_policy = UpdatePolicy::new();
-                self.draft = SettingsDraft::new(Settings::default());
-                self.number_edit = None;
-                self.settings_due = false;
-                self.settings_epoch = self.settings_epoch.wrapping_add(1);
                 self.connecting = true;
                 Self::connect(self.client.clone())
             }
@@ -2611,6 +2777,38 @@ impl App {
                 } else {
                     Task::none()
                 }
+            }
+            Message::BrowserDetectionOpen(open) => {
+                self.browser_detection_open = open;
+                Task::none()
+            }
+            Message::ReadBrowserDetection => {
+                if !self.browser_detection_open
+                    || matches!(self.browser_detection_scan, BrowserDetectionScan::Reading)
+                {
+                    return Task::none();
+                }
+                if preview_only() {
+                    self.browser_detection_scan = BrowserDetectionScan::Preview;
+                    return Task::none();
+                }
+                self.browser_detection_scan = BrowserDetectionScan::Reading;
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(browser_detection::scan)
+                            .await
+                            .map(Arc::new)
+                            .map_err(|_| ())
+                    },
+                    Message::BrowserDetectionRead,
+                )
+            }
+            Message::BrowserDetectionRead(result) => {
+                self.browser_detection_scan = match result {
+                    Ok(report) => BrowserDetectionScan::Complete(report),
+                    Err(()) => BrowserDetectionScan::Failed,
+                };
+                Task::none()
             }
             Message::Run(Command::Resume)
                 if self
@@ -2727,49 +2925,51 @@ impl App {
                     return Task::none();
                 }
                 self.password_revealed_until = None;
-                if self.confirmation.take().is_none()
-                    && self.health_editor.take().is_none()
-                    && self.quick_login.take().is_none()
-                {
-                    self.enabling_automatic = false;
+                if self.confirmation.take().is_some() {
+                    return Task::none();
                 }
+                if self.quick_login.take().is_some() {
+                    return Task::none();
+                }
+                if self.health_editor.take().is_some() {
+                    return Task::none();
+                }
+                self.enabling_automatic = false;
                 Task::none()
             }
             Message::Escape => {
-                if self.confirmation.is_some()
-                    || self.health_editor.is_some()
-                    || self.quick_login.is_some()
-                {
+                if self.confirmation.is_some() {
                     return self.update(Message::Cancel);
+                }
+                if self.browser_detection_open {
+                    return self.update(Message::BrowserDetectionOpen(false));
                 }
                 if self.health_detail.is_some() {
                     return self.update(Message::HealthDetail(None));
                 }
-                if self.settings_actions.close_dialog() {
-                    return Task::none();
+                if self.settings_actions.ipv6_editor.is_some() {
+                    return self.update(Message::SettingsAction(SettingsAction::CloseIpv6Editor));
                 }
-                if self.account_editing {
-                    return self.update(Message::AccountCancel);
+                if self.settings_actions.update_install.is_some() {
+                    return self.update(Message::SettingsAction(SettingsAction::CloseInstaller));
                 }
-                if let Some(prompt) = self
-                    .network_prompt
-                    .as_ref()
-                    .filter(|_| !self.enabling_automatic)
-                {
+                if self.quick_login.is_some() {
+                    return self.update(Message::Cancel);
+                }
+                if let Some(prompt) = self.visible_network_prompt() {
                     return self.update(Message::NetworkDecision {
                         fingerprint: prompt.fingerprint.clone(),
                         allow: None,
                     });
                 }
-                if self.page == Page::Networks {
-                    return self.update(Message::NetworkBack);
+                if self.account_editing {
+                    return self.update(Message::AccountCancel);
+                }
+                if self.health_editor.is_some() {
+                    return self.update(Message::CancelHealthEditor);
                 }
                 if self.page != Page::Dashboard {
-                    return self.update(Message::Navigate(if self.page == Page::Report {
-                        Page::Diagnostics
-                    } else {
-                        Page::Dashboard
-                    }));
+                    return self.update(self.page_close_action());
                 }
                 match self.window {
                     Some(id) if self.tray.as_ref().is_some_and(tray::Tray::is_available) => {
@@ -2997,7 +3197,6 @@ impl App {
                             .any(|ip| ip.octets()[0] == 10)
                 });
                 let unique = candidates.next().filter(|_| candidates.next().is_none());
-                self.enabling_automatic = true;
                 if !bitnet_runtime::engine::uses_system_authentication(snapshot)
                     && selected_binding(snapshot).is_some_and(|binding| {
                         snapshot.settings.interface_id.is_some()
@@ -3006,6 +3205,7 @@ impl App {
                 {
                     return self.update(Message::BeginAutomatic);
                 }
+                self.enabling_automatic = true;
                 self.update(Message::Navigate(Page::Networks))
             }
             Message::BeginAutomatic => {
@@ -3132,6 +3332,16 @@ impl App {
             }
             Message::ToggleAlternateAdapters => {
                 self.alternate_adapters = !self.alternate_adapters;
+                if !preview_only()
+                    && !cfg!(test)
+                    && gui_preferences::save_alternate_adapters(self.alternate_adapters).is_err()
+                {
+                    self.show_notice(
+                        true,
+                        self.t("未能保存网卡显示偏好", "Could not save adapter visibility")
+                            .into(),
+                    );
+                }
                 self.network_offset = 0;
                 Task::none()
             }
@@ -3286,7 +3496,6 @@ impl App {
                         ignore: rule.ignore,
                     };
                     self.network_section = NetworkSection::RuleEditor;
-                    self.mark_settings_dirty();
                 }
                 Task::none()
             }
@@ -3310,10 +3519,19 @@ impl App {
                 }
             },
             Message::ImportAction(action) => {
-                self.import_content.perform(action);
+                if !self
+                    .pending_settings
+                    .as_ref()
+                    .is_some_and(|write| write.importing)
+                {
+                    self.import_content.perform(action);
+                }
                 Task::none()
             }
             Message::ImportSettings => {
+                if self.busy || !self.snapshot_current {
+                    return Task::none();
+                }
                 match serde_json::from_str::<Settings>(&self.import_content.text()) {
                     Ok(mut settings) => {
                         if let Some(snapshot) = &self.snapshot {
@@ -3323,7 +3541,11 @@ impl App {
                         }
                         self.draft = SettingsDraft::new(settings);
                         self.mark_settings_dirty();
-                        self.save_settings()
+                        let task = self.save_settings();
+                        if let Some(write) = &mut self.pending_settings {
+                            write.importing = true;
+                        }
+                        task
                     }
                     Err(_) => {
                         self.error(AppError::new(
@@ -3465,6 +3687,14 @@ impl App {
                 }
                 let _ = gui_preferences::save_geometry(geometry);
                 self.close_window_for_exit()
+            }
+            #[cfg(windows)]
+            Message::CloseAfterExport => {
+                if self.desktop_exit == DesktopExit::Capturing {
+                    self.close_window_for_exit()
+                } else {
+                    Task::none()
+                }
             }
             Message::ExitReady => iced::exit(),
         }
@@ -3637,6 +3867,8 @@ mod tests {
             network_section: NetworkSection::Adapters,
             network_offset: 0,
             health_detail: None,
+            browser_detection_open: false,
+            browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             notice: None,
             notice_until: None,
@@ -4046,7 +4278,7 @@ mod tests {
         assert!(app.busy && app.pending_settings.is_some());
         assert_eq!(
             app.notice.as_ref().unwrap().1,
-            "操作已完成 [启用客户端登录时启动]"
+            "操作已完成 [启用登录时启动]"
         );
 
         saved.settings.start_hidden = true;
@@ -4100,6 +4332,87 @@ mod tests {
         assert_eq!(app.settings_tab, SettingsTab::General);
         let _ = app.update(Message::EditSetting(SettingsTab::Updates));
         assert_eq!(app.settings_tab, SettingsTab::Updates);
+    }
+
+    #[test]
+    fn usage_requires_a_live_login_and_accepts_zero_values() {
+        let mut app = login_fixture();
+        app.page = Page::Dashboard;
+        app.snapshot.as_mut().unwrap().session.bytes_used = Some(1);
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Dashboard);
+        let session = &mut app.snapshot.as_mut().unwrap().session;
+        session.auth = AuthState::Authenticated;
+        session.bytes_used = None;
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Dashboard);
+        app.snapshot.as_mut().unwrap().session.balance = Some(0.);
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Usage);
+        app.snapshot_current = false;
+        assert!(app.active_usage().is_err());
+    }
+
+    #[test]
+    fn recent_events_grow_with_the_visible_panel() {
+        let mut app = login_fixture();
+        app.dashboard.compact = false;
+        app.dashboard.size = Some(iced::Size::new(860., 480.));
+        assert_eq!(app.recent_event_capacity(), 6);
+        app.dashboard.size = Some(iced::Size::new(860., 720.));
+        assert!(app.recent_event_capacity() > 6);
+    }
+
+    #[test]
+    fn escape_discards_only_the_visible_editor() {
+        let mut app = login_fixture();
+        app.page = Page::Networks;
+        app.network_section = NetworkSection::RuleEditor;
+        app.rule.name = "uncommitted".into();
+        app.confirmation = Some(Confirmation::Logout);
+        let _ = app.update(Message::Escape);
+        assert!(app.confirmation.is_none());
+        assert_eq!(app.rule.name, "uncommitted");
+        let _ = app.update(Message::Escape);
+        assert!(app.rule.name.is_empty());
+        assert!(matches!(app.network_section, NetworkSection::Rules));
+        assert_eq!(app.page, Page::Networks);
+        app.page = Page::Settings;
+        app.settings_tab = SettingsTab::Transfer;
+        app.import_content = text_editor::Content::with_text("draft");
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Dashboard);
+        assert!(app.import_content.text().trim().is_empty());
+    }
+
+    #[test]
+    fn leaving_trust_records_restores_the_adapter_list_and_its_caller() {
+        let mut app = login_fixture();
+        app.page = Page::Networks;
+        app.network_return = Page::Status;
+        app.network_offset = 3;
+        let _ = app.update(Message::EditSetting(SettingsTab::Trust));
+        assert_eq!(app.page, Page::Settings);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Networks);
+        assert_eq!(app.network_offset, 3);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Status);
+    }
+
+    #[test]
+    fn drafts_do_not_cross_engine_scopes() {
+        let mut app = login_fixture();
+        app.health_editor = Some(Vec::new());
+        app.profile_name = "profile".into();
+        app.rule.name = "rule".into();
+        app.import_content = text_editor::Content::with_text("draft");
+        app.apply_snapshot(Snapshot::new(Scope::System));
+        assert!(app.profile_name.is_empty());
+        assert!(app.rule.name.is_empty());
+        assert!(app.health_editor.is_none());
+        assert!(app.import_content.text().trim().is_empty());
+        assert!(!app.mode_switch_has_pending_changes());
     }
 
     #[test]
@@ -4232,6 +4545,30 @@ mod tests {
         ];
         assert_eq!(profile_id_for(&profiles, "校园", 42), "legacy-campus");
         assert_eq!(profile_id_for(&profiles, "办公室", 42), "profile-42-1");
+    }
+
+    #[test]
+    fn browser_detection_keeps_one_worker_and_closes_before_the_underlying_page() {
+        let mut app = fixture();
+        let _ = app.update(Message::BrowserDetectionOpen(true));
+        assert!(matches!(
+            app.browser_detection_scan,
+            BrowserDetectionScan::Ready
+        ));
+
+        app.browser_detection_scan = BrowserDetectionScan::Reading;
+        assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Status);
+        assert!(!app.browser_detection_open);
+
+        let _ = app.update(Message::BrowserDetectionOpen(true));
+        assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
+        let _ = app.update(Message::BrowserDetectionRead(Ok(Arc::default())));
+        assert!(matches!(
+            app.browser_detection_scan,
+            BrowserDetectionScan::Complete(_)
+        ));
     }
 
     #[test]

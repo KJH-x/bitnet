@@ -105,19 +105,17 @@ impl Client {
         }
     }
     pub async fn command(&self, command: Command) -> Result<ReplyData, AppError> {
-        // A full page of detailed health events must fit a 128 KiB IPC frame.
-        // Keep the caller's requested count and advance by the last SQLite id.
+        // A 128 KiB frame may end before PAGE records. Assemble a complete
+        // page for every caller, including short dashboard and export reads.
         const PAGE: u32 = 40;
-        let large = match command {
-            Command::History { limit } if limit > PAGE => Some((limit, None)),
-            Command::HistoryBefore { limit, before_id } if limit > PAGE => {
-                Some((limit, Some(before_id)))
-            }
+        let history = match command {
+            Command::History { limit } => Some((limit, None)),
+            Command::HistoryBefore { limit, before_id } => Some((limit, Some(before_id))),
             _ => None,
         };
-        if let Some((limit, mut before)) = large {
+        if let Some((limit, mut before)) = history {
             let client = Self::exact(self.effective_scope());
-            let mut remaining = limit.min(1000);
+            let mut remaining = limit.clamp(1, 1000);
             let mut all = Vec::new();
             while remaining > 0 {
                 let take = remaining.min(PAGE);
@@ -136,13 +134,18 @@ impl Client {
                 let ReplyData::History(rows) = reply else {
                     return Err(AppError::new(ErrorCode::Incompatible, "无效的历史记录响应"));
                 };
-                let count = rows.len();
-                before = rows.last().map(|row| row.id);
+                let Some(last) = rows.last().map(|row| row.id) else {
+                    break;
+                };
+                if rows.len() > take as usize || before.is_some_and(|id| last >= id) {
+                    return Err(AppError::new(ErrorCode::Incompatible, "历史记录分页异常"));
+                }
+                remaining -= rows.len() as u32;
+                before = Some(last);
                 all.extend(rows);
-                if count < take as usize {
+                if last <= 1 {
                     break;
                 }
-                remaining -= take;
             }
             return Ok(ReplyData::History(all));
         }

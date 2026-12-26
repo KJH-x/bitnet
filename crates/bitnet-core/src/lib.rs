@@ -943,11 +943,55 @@ pub enum Ipv6EchoKind {
     Invalid,
     /// A bot or JavaScript challenge page instead of the echo.
     Challenge,
-    /// The request timed out before any body arrived.
+    /// The probe timed out before a complete reply arrived.
     Timeout,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Only typed observations cross the IPC and event boundaries. Transport
+/// errors can contain a private request URL, headers, or response fragments.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ipv6ProbeFailure {
+    pub stage: ProbeStage,
+    pub category: ProbeFailureKind,
+    /// Body bytes returned by the HTTP client, excluding headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStage {
+    Dns,
+    Destination,
+    Request,
+    Status,
+    ReadBody,
+    Validate,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailureKind {
+    LookupFailed,
+    NoDestination,
+    ClientSetup,
+    Timeout,
+    ConnectionRefused,
+    ConnectionReset,
+    Connect,
+    Request,
+    UnexpectedStatus,
+    IncompleteBody,
+    ReadFailed,
+    BodyLimit,
+    Challenge,
+    UnexpectedBody,
+    PacketTooSmall,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ipv6ProbeObservation {
     pub target: usize,
     #[serde(default)]
@@ -959,6 +1003,8 @@ pub struct Ipv6ProbeObservation {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ProbeOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Ipv6ProbeFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo: Option<Ipv6EchoKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1186,6 +1232,7 @@ impl Snapshot {
                 "accounts".into(),
                 "rules".into(),
                 "history".into(),
+                "statistics_24h".into(),
                 "diagnostics".into(),
                 "network_trust".into(),
             ],
@@ -1382,6 +1429,17 @@ pub struct Statistics {
     pub longest_observed_online_seconds: u64,
     pub session_interruptions: u64,
     pub health_anomalies: u64,
+    // Rolling 24 hours. Older engines lack the statistics_24h capability.
+    pub today_login_successes: u64,
+    pub today_login_failures: u64,
+    pub today_reconnects: u64,
+    pub today_last_success_at: Option<u64>,
+    pub today_average_recovery_ms: Option<u64>,
+    pub today_events: u64,
+    pub today_observed_online_seconds: u64,
+    pub today_longest_observed_online_seconds: u64,
+    pub today_session_interruptions: u64,
+    pub today_health_anomalies: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

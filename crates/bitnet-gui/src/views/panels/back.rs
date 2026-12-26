@@ -7,12 +7,9 @@ use Message::{EditNetwork as network, EditSetting as setting, Navigate as open};
 
 fn line<'a>(name: impl Into<String>, value: impl Into<String>, ink: Ink) -> Panel<'a> {
     row![
-        label(name, 12., design::muted),
-        label(value, 12., ink)
-            .width(Length::Fill)
-            .align_x(alignment::Horizontal::Right)
+        label(name, 12., design::muted).width(Length::Fill),
+        label(value, 12., ink).width(Length::Fill),
     ]
-    .spacing(6)
     .align_y(alignment::Vertical::Center)
     .into()
 }
@@ -58,11 +55,6 @@ impl App {
             1 => self.client_back(s),
             2 => self.logs_back(s),
             4 => {
-                let strategy = if cfg.interface_id.is_some() {
-                    self.t("手动", "Manual")
-                } else {
-                    self.t("自动", "Auto")
-                };
                 let kind = iface.map_or(self.t("未绑定", "No binding"), |i| {
                     if i.virtual_adapter {
                         self.t("虚拟网卡", "Virtual")
@@ -77,7 +69,7 @@ impl App {
                 let count = cfg.rules.len();
                 let body = column![
                     summary(
-                        format!("{strategy} · {name}"),
+                        name,
                         {
                             let n = networks::alternate_count(s);
                             if en {
@@ -134,7 +126,6 @@ impl App {
                     LocalIpv6Status::Normal => (self.t("已启用", "Enabled"), design::success),
                     LocalIpv6Status::Pending => (self.t("待确认", "Pending"), design::muted),
                 };
-                let ready = self.diagnostics.is_some() && !self.diagnostics_running;
                 let body = column![
                     summary(
                         self.t("认证 / 探测 / 超时", "Auth / probe / timeout"),
@@ -144,35 +135,37 @@ impl App {
                             cfg.health_interval_secs,
                             cfg.request_timeout_secs
                         ),
-                        edit(self.t("修改参数", "Edit"), SettingsTab::Checks).into()
+                        edit(self.t("配置检测", "Configure checks"), SettingsTab::Checks).into()
                     ),
-                    line(
-                        self.t("已配置的探测源", "Configured probes"),
+                    label(
                         if en {
-                            format!("Internet {probes} · IPv6 {v6}")
+                            format!("Configured {probes} Internet · {v6} IPv6 targets")
                         } else {
-                            format!("互联网 {probes} 个 · IPv6 {v6} 个")
+                            format!("已配置 {probes} 个互联网 · {v6} 个 IPv6 测点")
                         },
-                        design::text
+                        12.,
+                        design::muted,
                     ),
                     Self::rule(false),
                     row![
-                        label(format!("IPv6 · {name}"), 12., design::muted).width(Length::Fill),
-                        label(local, 12., ink)
-                    ],
-                    row![net(self.t("IPv6 管理", "IPv6 tools"), NetworkSection::Ipv6),]
+                        row![label("IPv6 ·", 12., design::muted), label(local, 12., ink),]
+                            .spacing(4)
+                            .align_y(alignment::Vertical::Center)
+                            .width(Length::Fill),
+                        net(self.t("IPv6 管理", "IPv6 management"), NetworkSection::Ipv6),
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .spacing(8),
+                    label(name, 12., design::muted),
                 ]
                 .spacing(8);
                 section(
                     self.t("连接检测", "Connectivity"),
                     body.into(),
-                    row![
-                        quick(self.t("诊断", "Diagnose"), Some(open(Page::Diagnostics))),
-                        quick(
-                            self.t("复制报告", "Copy"),
-                            ready.then_some(Message::CopyDiagnostics)
-                        )
-                    ]
+                    row![quick(
+                        self.t("诊断", "Diagnose"),
+                        Some(open(Page::Diagnostics))
+                    )]
                     .spacing(4)
                     .into(),
                 )
@@ -183,69 +176,28 @@ impl App {
                     .iter()
                     .find(|a| Some(&a.id) == cfg.selected_account.as_ref())
                     .map_or("—", |a| a.username.as_str());
-                let forget = bitnet_runtime::engine::network_fingerprint(s)
-                    .filter(|_| {
-                        s.network_trusted
-                            && !self.busy
-                            && s.capabilities.iter().any(|c| c == "network_permissions")
-                    })
-                    .map(|fingerprint| {
-                        Message::Run(Command::ForgetNetworkPermission { fingerprint })
-                    });
-                let body = column![
-                    column![
-                        label(
-                            if s.credential_store_available == Some(false) {
-                                self.t("账号库不可读", "Accounts unavailable").to_owned()
-                            } else {
-                                format!("{} {}", s.accounts.len(), self.t("个账号", "accounts"))
-                            },
-                            12.,
-                            design::muted
-                        ),
-                        label(
-                            format!("{} {user}", self.t("默认", "Default")),
-                            12.,
-                            design::text
-                        )
-                    ],
-                    row![
-                        quick(
-                            self.t("添加账号", "Add"),
-                            (!self.busy && s.credential_store_available != Some(false))
-                                .then_some(Message::AccountAdd)
-                        ),
-                        quick(self.t("管理账号", "Accounts"), Some(open(Page::Accounts)))
-                    ]
-                    .spacing(6),
-                    Self::rule(false),
-                    line(self.t("当前网络", "Network"), name, design::text),
-                    line(
-                        self.t("网络信任", "Trust"),
-                        if s.network_trusted {
-                            self.t("已信任", "Trusted")
-                        } else {
-                            self.t("未信任", "Untrusted")
-                        },
-                        if s.network_trusted {
-                            design::success
-                        } else {
-                            design::muted
-                        }
-                    )
+                let count = if s.credential_store_available == Some(false) {
+                    self.t("无法读取已保存账号", "Saved accounts unavailable")
+                        .to_owned()
+                } else if self.english() {
+                    match s.accounts.len() {
+                        1 => "1 account total".into(),
+                        n => format!("{n} accounts total"),
+                    }
+                } else {
+                    format!("共 {} 个账号", s.accounts.len())
+                };
+                let current = format!("{} {user}", self.t("当前", "Current"));
+                let body = column![row![
+                    label(current, 12., design::text),
+                    gap(),
+                    label(count, 12., design::muted),
                 ]
-                .spacing(7);
-                let mut actions =
-                    row![edit(self.t("信任记录", "Permissions"), SettingsTab::Trust)].spacing(6);
-                if forget.is_some() {
-                    actions = actions.push(
-                        quick(self.t("移除信任", "Forget"), forget).style(design::danger_outline),
-                    );
-                }
+                .align_y(alignment::Vertical::Center)];
                 section(
                     self.t("账号与信任", "Accounts and trust"),
                     body.into(),
-                    actions.into(),
+                    Space::new().into(),
                 )
             }
             32 => {
@@ -267,7 +219,7 @@ impl App {
                             },
                         ))
                         .push(line(
-                            self.t("认证失败", "Failed logins"),
+                            self.t("登录失败", "Failed logins"),
                             stats.login_failures.to_string(),
                             if stats.login_failures > 0 {
                                 design::warning
@@ -284,7 +236,11 @@ impl App {
                         ));
                 } else {
                     body = body.push(label(
-                        self.t("暂无统计数据", "No statistics yet"),
+                        if self.dashboard.stats_read.failed {
+                            self.t("读取统计失败", "Statistics unavailable")
+                        } else {
+                            self.t("正在读取统计", "Loading statistics")
+                        },
                         12.,
                         design::muted,
                     ));
@@ -294,10 +250,10 @@ impl App {
                     body.into(),
                     row![
                         quick(
-                            self.t("完整统计", "Statistics"),
+                            self.t("统计详情", "Stats details"),
                             Some(open(Page::Statistics))
                         ),
-                        quick(self.t("探测详情", "Probes"), Some(open(Page::Health)))
+                        quick(self.t("用量", "Usage"), Some(Message::Usage))
                     ]
                     .spacing(6)
                     .into(),
@@ -346,7 +302,7 @@ impl App {
                 .size(14)
                 .on_toggle_maybe(enabled.then_some(Message::AutomaticChanged)),
             checkbox(s.settings.gui_autostart)
-                .label(self.t("登录时启动", "Start at login"))
+                .label(self.t("登录时启动", "Start at sign-in"))
                 .text_size(12)
                 .size(14)
                 .on_toggle_maybe(
@@ -358,48 +314,87 @@ impl App {
             (!self.busy && self.snapshot_current && !self.settings_actions.export_pending)
                 .then_some(Message::SettingsAction(SettingsAction::Export(target)))
         };
-        let content = column![
-            row![
-                flags,
-                gap(),
-                edit(self.t("常规设置", "Preferences"), SettingsTab::General)
-            ]
-            .align_y(alignment::Vertical::Center),
-            Self::rule(false),
-            row![
-                label(status, 12., design::success).width(Length::Fill),
-                quick(self.t("后台服务", "Service"), Some(open(Page::Service)))
-            ]
-            .align_y(alignment::Vertical::Center),
-            row![
-                label(version, 12., design::muted).width(Length::Fill),
-                quick(
-                    if pending {
-                        self.t("检查中…", "Checking…")
-                    } else if self.settings_actions.update_release.is_some() {
-                        self.t("查看更新", "Update")
-                    } else {
-                        self.t("检查更新", "Check")
-                    },
-                    Some(action)
+        let row_padding = iced::Padding {
+            left: 10.,
+            right: 10.,
+            top: 6.,
+            bottom: 6.,
+        };
+        let content_body = container(
+            column![
+                container(
+                    row![
+                        flags,
+                        gap(),
+                        edit(self.t("常规设置", "Preferences"), SettingsTab::General)
+                    ]
+                    .align_y(alignment::Vertical::Center)
                 )
+                .width(Length::Fill)
+                .padding(row_padding),
+                container(
+                    row![
+                        label(status, 12., design::success).width(Length::Fill),
+                        quick(self.t("后台服务", "Service"), Some(open(Page::Service)))
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                )
+                .width(Length::Fill)
+                .padding(row_padding),
+                button(
+                    container(
+                        row![
+                            label(version, 12., design::muted),
+                            gap(),
+                            quick(
+                                if pending {
+                                    self.t("检查中…", "Checking…")
+                                } else {
+                                    self.t("检查更新", "Check")
+                                },
+                                Some(action)
+                            )
+                        ]
+                        .align_y(alignment::Vertical::Center)
+                    )
+                    .width(Length::Fill)
+                    .padding(iced::Padding {
+                        left: 10.,
+                        right: 10.,
+                        ..Default::default()
+                    })
+                )
+                .on_press(Message::CopyVersions)
+                .width(Length::Fill)
+                .padding([6, 0])
+                .style(|theme, status| {
+                    let mut style = design::bare_button(theme, status);
+                    style.border.radius = 0.0.into();
+                    if !matches!(
+                        status,
+                        iced::widget::button::Status::Hovered
+                            | iced::widget::button::Status::Pressed
+                    ) {
+                        style.background = None;
+                    }
+                    style
+                })
             ]
-            .spacing(4)
-            .align_y(alignment::Vertical::Center)
-        ]
-        .spacing(7);
+            .spacing(7),
+        )
+        .width(Length::Fill)
+        .padding(iced::Padding {
+            top: 7.,
+            bottom: 4.,
+            ..Default::default()
+        });
         container(column![
             panel_header(
                 label(self.t("客户端", "Client"), 14., design::text).into(),
                 true
             ),
             Self::rule(false),
-            container(content).padding(iced::Padding {
-                top: 4.,
-                left: 10.,
-                right: 10.,
-                bottom: 4.
-            }),
+            content_body,
             grow(),
             Self::rule(false),
             container(
@@ -427,7 +422,12 @@ impl App {
         ])
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(|theme| design::panel_tone(theme, -4.))
+        .style(move |theme| {
+            let mut style = design::panel_tone(theme, -4.);
+            style.border.color = iced::Color::from_rgb(0.93, 0.75, 0.38);
+            style.border.width = 1.5;
+            style
+        })
         .padding(1)
         .into()
     }
@@ -435,9 +435,6 @@ impl App {
     fn logs_back<'a>(&'a self, s: &'a Snapshot) -> Panel<'a> {
         let cfg = &s.settings;
         let size = self.current_log_size();
-        let clear = size
-            .filter(|(_, bytes)| self.can_read_log_size() && *bytes > 0)
-            .map(|(scope, bytes)| Message::Ask(Confirmation::ClearLogs { scope, bytes }));
         let body = column![
             line(
                 self.t("日志级别", "Log level"),
@@ -449,26 +446,6 @@ impl App {
                 size.map_or_else(|| "—".into(), |(_, b)| format_log_size(b)),
                 design::text
             ),
-            Self::rule(false),
-            summary(
-                self.t("保留期限", "Retention"),
-                if self.english() {
-                    format!(
-                        "Logs {}d · History {}d",
-                        cfg.log_retention_days, cfg.history_retention_days
-                    )
-                } else {
-                    format!(
-                        "日志 {} 天 · 历史 {} 天",
-                        cfg.log_retention_days, cfg.history_retention_days
-                    )
-                },
-                quick(
-                    self.t("调整", "Edit"),
-                    Some(setting(SettingsTab::Diagnostics))
-                )
-                .into()
-            )
         ]
         .spacing(5);
         section(
@@ -476,19 +453,13 @@ impl App {
             body.into(),
             row![
                 quick(
-                    self.t("查看日志", "View logs"),
+                    self.t("日志设置", "Log settings"),
+                    Some(setting(SettingsTab::Diagnostics))
+                ),
+                quick(
+                    self.t("软件日志", "Software log"),
                     Some(Message::Navigate(Page::Logs))
                 ),
-                quick(
-                    self.t("导出", "Export"),
-                    (self.snapshot_current && !self.busy && !self.settings_actions.export_pending)
-                        .then_some(Message::SettingsAction(SettingsAction::ExportHistory))
-                ),
-                quick(
-                    self.t("目录", "Folder"),
-                    Some(Message::SettingsAction(SettingsAction::OpenLogFolder))
-                ),
-                quick(self.t("清空", "Clear"), clear).style(design::danger_outline)
             ]
             .spacing(5)
             .align_y(alignment::Vertical::Center)

@@ -1,5 +1,6 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
   <Package Name="BitNet Background Service" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ServiceProductCode)" UpgradeCode="{7FBA8135-7341-4F91-A39E-615190032EA2}" Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
+    <Property Id="BitNetExecutableHashes" Value="$(var.ExecutableHashes)" />
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
     <Upgrade Id="{7FBA8135-7341-4F91-A39E-615190032EA2}"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
     <Property Id="BITNET_ALLOW_DOWNGRADE" Secure="yes" />

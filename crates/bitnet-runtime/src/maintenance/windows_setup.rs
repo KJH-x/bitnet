@@ -60,22 +60,31 @@ fn failed(message: &'static str) -> AppError {
 }
 
 fn msi_value(database: &MsiHandle, statement: &str) -> Result<String, AppError> {
+    msi_optional_value(database, statement)?.ok_or_else(|| failed("Missing BitNet MSI property"))
+}
+
+fn msi_optional_value(database: &MsiHandle, statement: &str) -> Result<Option<String>, AppError> {
     let statement = wide(statement);
     let mut view = MsiHandle(0);
     let mut record = MsiHandle(0);
     unsafe {
         if MsiDatabaseOpenViewW(database.0, statement.as_ptr(), &mut view.0) != ERROR_SUCCESS
             || MsiViewExecute(view.0, 0) != ERROR_SUCCESS
-            || MsiViewFetch(view.0, &mut record.0) != ERROR_SUCCESS
         {
             return Err(failed("Could not read a BitNet MSI property"));
         }
-        let mut value = [0; 64];
+        match MsiViewFetch(view.0, &mut record.0) {
+            ERROR_NO_MORE_ITEMS => return Ok(None),
+            ERROR_SUCCESS => {}
+            _ => return Err(failed("Could not read a BitNet MSI property")),
+        }
+        // Seven filename:SHA256 pairs plus separators fit in this bounded buffer.
+        let mut value = [0; 1024];
         let mut length = value.len() as u32;
         if MsiRecordGetStringW(record.0, 1, value.as_mut_ptr(), &mut length) != ERROR_SUCCESS {
             return Err(failed("A BitNet MSI property is invalid"));
         }
-        Ok(String::from_utf16_lossy(&value[..length as usize]))
+        Ok(Some(String::from_utf16_lossy(&value[..length as usize])))
     }
 }
 
@@ -109,8 +118,39 @@ pub struct VerifiedPackage {
     pub identity: PackageIdentity,
 }
 
+fn verify_executable_hashes(
+    directory: &Path,
+    required: &[&str],
+    entries: &str,
+) -> Result<(), AppError> {
+    let mut pending = required.to_vec();
+    let invalid = || failed("Invalid executable hash list in verified MSI");
+    for entry in entries.split(',') {
+        let (name, expected) = entry.split_once(':').ok_or_else(invalid)?;
+        let index = pending
+            .iter()
+            .position(|&file| file == name)
+            .ok_or_else(invalid)?;
+        let file = pending.swap_remove(index);
+        if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid());
+        }
+        let (_, actual) = updates::hash_file(&directory.join(file))?;
+        if !actual.eq_ignore_ascii_case(expected) {
+            return Err(AppError::new(
+                ErrorCode::Unavailable,
+                format!("Installed executable differs from verified MSI: {file}"),
+            ));
+        }
+    }
+    if !pending.is_empty() {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
 impl VerifiedPackage {
-    /// The signed MSI defines the expected hash of each unversioned executable.
+    /// The signed MSI defines the expected hash of each executable.
     /// Check its payload after MSI completes, even on a same-version repair.
     pub fn verify_installed_executables(&self, directory: &Path) -> Result<(), AppError> {
         let required: &[&str] = match self.payload {
@@ -125,13 +165,21 @@ impl VerifiedPackage {
                 "bitnet-web.exe",
             ],
         };
-        let mut verified = vec![false; required.len()];
         let mut database = MsiHandle(0);
         let path = wide(&self.path);
         if unsafe { MsiOpenDatabaseW(path.as_ptr(), ptr::null(), &mut database.0) } != ERROR_SUCCESS
         {
             return Err(failed("Could not open the verified MSI file table"));
         }
+        if let Some(entries) = msi_optional_value(
+            &database,
+            "SELECT `Value` FROM `Property` WHERE `Property`='BitNetExecutableHashes'",
+        )? {
+            return verify_executable_hashes(directory, required, &entries);
+        }
+
+        // Pre-version-resource MSIs use the standard unversioned-file table.
+        let mut verified = vec![false; required.len()];
         let mut view = MsiHandle(0);
         let query = wide("SELECT `File`.`FileName`, `MsiFileHash`.`HashPart1`, `MsiFileHash`.`HashPart2`, `MsiFileHash`.`HashPart3`, `MsiFileHash`.`HashPart4` FROM `File`, `MsiFileHash` WHERE `File`.`File` = `MsiFileHash`.`File_`");
         if unsafe { MsiDatabaseOpenViewW(database.0, query.as_ptr(), &mut view.0) } != ERROR_SUCCESS
@@ -979,11 +1027,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn signed_executable_hashes_require_an_exact_set_and_match_file_contents() {
+        let directory = std::env::current_dir().unwrap();
+        let (_, hash) = updates::hash_file(&directory.join("Cargo.toml")).unwrap();
+        let entry = format!("Cargo.toml:{}", hash.to_ascii_uppercase());
+        let verify = |s: &str| verify_executable_hashes(&directory, &["Cargo.toml"], s);
+        verify(&entry).unwrap();
+        assert!(
+            verify_executable_hashes(&directory, &["Cargo.toml", "missing.exe"], &entry).is_err()
+        );
+        for bad in [
+            String::new(),
+            format!("{entry},{entry}"),
+            format!("../Cargo.toml:{hash}"),
+            "Cargo.toml:bad".into(),
+            format!("Cargo.toml:{}", "0".repeat(64)),
+        ] {
+            assert!(verify(&bad).is_err());
+        }
+    }
+
+    #[test]
     #[ignore = "requires a built MSI and extracted executable fixture; never installs it"]
     fn actual_msi_hashes_match_binaries_and_reject_a_stale_payload() {
         let directory = PathBuf::from(std::env::var_os("BITNET_TEST_MSI_PAYLOAD").unwrap());
         let msi_directory = PathBuf::from(std::env::var_os("BITNET_TEST_MSI_DIRECTORY").unwrap());
         for (payload, suffix) in [
+            (Payload::Personal, "-Client.msi"),
             (Payload::Machine, "-ClientMachine.msi"),
             (Payload::Service, "-Service.msi"),
         ] {

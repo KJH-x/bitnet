@@ -274,6 +274,9 @@ impl Ipv6Repair {
         self.finished_at = None;
         self.last_target = None;
         self.attempted = None;
+        self.active = None;
+        self.result = None;
+        self.before = None;
         self.acknowledged = None;
         self.show_evidence = false;
     }

@@ -55,6 +55,169 @@ impl Operation for AddressRows {
     }
 }
 
+#[derive(Default)]
+struct ControlRegions {
+    containers: Vec<(Rectangle, bool)>,
+    pending: Option<(Rectangle, bool)>,
+    labels: Vec<(String, Rectangle, Vec<Rectangle>)>,
+    account_flip: Option<Rectangle>,
+}
+
+impl Operation for ControlRegions {
+    fn container(&mut self, id: Option<&Id>, bounds: Rectangle, _: &Rectangle) {
+        if self.containers.last().is_some_and(|(_, flip)| *flip) {
+            self.account_flip = Some(bounds);
+        }
+        let flip = id.is_some_and(|id| *id == Id::new(panels::ACCOUNT_FLIP_LAYOUT_ID));
+        self.pending = Some((bounds, flip));
+    }
+
+    fn traverse(&mut self, visit: &mut dyn FnMut(&mut dyn Operation)) {
+        let pending = self.pending.take();
+        if let Some(container) = pending {
+            self.containers.push(container);
+        }
+        visit(self);
+        if pending.is_some() {
+            self.containers.pop();
+        }
+    }
+
+    fn text(&mut self, _: Option<&Id>, bounds: Rectangle, label: &str) {
+        let ancestors = self
+            .containers
+            .iter()
+            .rev()
+            .map(|(bounds, _)| *bounds)
+            .collect();
+        self.labels.push((label.into(), bounds, ancestors));
+    }
+}
+
+impl ControlRegions {
+    fn button(
+        &self,
+        caption: &str,
+        container_depth: usize,
+        renderer: &iced::Renderer,
+    ) -> Rectangle {
+        let (_, label, ancestors) = self
+            .labels
+            .iter()
+            .find(|(text, _, _)| text == caption)
+            .unwrap_or_else(|| panic!("Missing button label {caption}"));
+        let button = ancestors[container_depth];
+        let mut full: Element<'_, Message> =
+            text(caption).size(12).wrapping(text::Wrapping::None).into();
+        let mut tree = Tree::empty();
+        tree.diff(full.as_widget_mut());
+        let natural = full.as_widget_mut().layout(
+            &mut tree,
+            renderer,
+            &layout::Limits::new(Size::ZERO, Size::new(1024., 100.)),
+        );
+        let needed = natural.size();
+        assert!(
+            needed.width <= label.width + 0.5 && needed.height <= label.height + 0.5,
+            "{caption} requires {needed:?} but has {label:?}"
+        );
+        assert!(
+            button.x <= label.x + 0.5
+                && button.y <= label.y + 0.5
+                && label.x + label.width <= button.x + button.width + 0.5
+                && label.y + label.height <= button.y + button.height + 0.5,
+            "{caption} label {label:?} must fit its button {button:?}"
+        );
+        button
+    }
+}
+
+#[tokio::test]
+async fn dashboard_footer_and_compact_toolbar_fit_their_controls() {
+    for bytes in [
+        include_bytes!("../../assets/fonts/BitNetHanSansSC-Regular-3755.otf").as_slice(),
+        include_bytes!("../../assets/fonts/BitNetHanSansSC-Medium-3755.otf").as_slice(),
+    ] {
+        iced::advanced::graphics::text::font_system()
+            .write()
+            .unwrap()
+            .load_font(bytes.into());
+    }
+    let renderer = <iced::Renderer as Headless>::new(
+        renderer::Settings {
+            font: design::family(),
+            text_size: iced::Pixels(design::get().typography.body),
+            line_height: text::LineHeight::Relative(design::get().typography.line_height),
+            ..Default::default()
+        },
+        Some("vello-cpu"),
+    )
+    .await
+    .unwrap();
+    let regions = |app: &App, size: Size| {
+        let mut view = app.shell();
+        let mut tree = Tree::empty();
+        tree.diff(view.as_widget_mut());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+        let mut output = ControlRegions::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &Rectangle::with_size(size),
+            &renderer,
+            &mut output,
+        );
+        output
+    };
+    let separated = |left: Rectangle, right: Rectangle| {
+        assert!(
+            left.x + left.width + 1. <= right.x,
+            "Adjacent controls overlap: {left:?} and {right:?}"
+        );
+    };
+
+    let mut app = crate::tests::login_fixture();
+    app.snapshot.as_mut().unwrap().session.auth = AuthState::Authenticated;
+    app.page = Page::Dashboard;
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        app.dashboard.compact = false;
+        app.dashboard.back = 0;
+        let size = Size::new(860., 480.);
+        app.dashboard.size = Some(size);
+        let controls = regions(&app, size);
+        let add = controls.button(app.t("添加校园账号", "Add account"), 1, &renderer);
+        let manage = controls.button(app.t("管理账号", "Manage accounts"), 1, &renderer);
+        let flip = controls.account_flip.expect("Account panel flip button");
+        separated(add, manage);
+        separated(manage, flip);
+
+        app.dashboard.compact = true;
+        let size = Size::new(320., 262.);
+        app.dashboard.size = Some(size);
+        for back in [false, true] {
+            app.dashboard.back = u8::from(back);
+            let controls = regions(&app, size);
+            let expand = controls.button(app.t("展开看板", "Expand"), 2, &renderer);
+            let settings = controls.button(
+                if back {
+                    app.t("回到主面板", "Home")
+                } else {
+                    app.t("转到设置页", "Settings")
+                },
+                2,
+                &renderer,
+            );
+            let hide = controls.button(app.t("隐藏", "Hide"), 1, &renderer);
+            separated(expand, settings);
+            separated(settings, hide);
+            assert!(hide.x + hide.width <= size.width);
+        }
+    }
+}
+
 #[tokio::test]
 async fn connection_status_fits_four_ipv6_addresses_at_minimum_window_size() {
     let renderer = <iced::Renderer as Headless>::new(
@@ -120,6 +283,117 @@ async fn connection_status_fits_four_ipv6_addresses_at_minimum_window_size() {
 }
 
 #[tokio::test]
+async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
+    use bitnet_platform::browser_detection::{
+        Browser, BrowserReport, Observation, ProbeStatus, Report, Source,
+    };
+
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::login_fixture();
+    let snapshot = app.snapshot.as_mut().unwrap();
+    snapshot.session.auth = AuthState::Authenticated;
+    snapshot.health.ipv6 = Health::Healthy;
+    snapshot.health.ipv6_probes.push(
+        serde_json::from_value(serde_json::json!({
+            "target": 1, "attempted": 1, "succeeded": 1, "timed_out": false, "elapsed_ms": 342
+        }))
+        .unwrap(),
+    );
+    let inspect = |mut view: Element<'_, Message>, size| {
+        let mut tree = Tree::empty();
+        tree.diff(view.as_widget_mut());
+        let node =
+            view.as_widget_mut()
+                .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+        let mut output = AddressRows::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &Rectangle::with_size(size),
+            &renderer,
+            &mut output,
+        );
+        output
+    };
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        app.page = Page::Dashboard;
+        app.dashboard.compact = false;
+        app.browser_detection_open = false;
+        app.browser_detection_scan = BrowserDetectionScan::Preview;
+        app.snapshot_current = true;
+        let size = Size::new(860., 480.);
+        app.dashboard.size = Some(size);
+        let output = inspect(app.shell(), size);
+        let bounds = |name: &str| {
+            output
+                .labels
+                .iter()
+                .find(|(label, _)| label == name)
+                .unwrap_or_else(|| panic!("Missing {name}"))
+                .1
+        };
+        let ipv6 = bounds("IPv6");
+        let browser = bounds(app.t("浏览器", "Browsers"));
+        let count = bounds("2/2");
+        let ipv6_time = bounds("342 ms");
+        let (_, badge) = output
+            .labels
+            .iter()
+            .find(|(label, bounds)| {
+                label == app.t("正常", "OK") && (bounds.center().y - count.center().y).abs() < 1.
+            })
+            .expect("browser health badge beside the count");
+        let footer = bounds(app.t("诊断", "Diagnostics"));
+        assert!(ipv6.y + ipv6.height <= browser.y);
+        assert!(browser.y + browser.height <= footer.y);
+        assert!((browser.x - ipv6.x).abs() < 0.5);
+        assert!((browser.height - ipv6.height).abs() < 0.5);
+        assert!((count.x + count.width - ipv6_time.x - ipv6_time.width).abs() < 0.5);
+        assert!((badge.x - count.x - count.width - 12.).abs() < 0.5);
+
+        app.dashboard.compact = true;
+        app.page = Page::Status;
+        app.browser_detection_open = true;
+        app.browser_detection_scan = BrowserDetectionScan::Complete(Arc::new(Report {
+            system: vec![Observation::new(Source::SystemProxy, ProbeStatus::Observed)],
+            browsers: vec![BrowserReport {
+                browser: Browser::Chrome,
+                status: ProbeStatus::Observed,
+                observations: vec![Observation::new(
+                    Source::TargetRequest,
+                    ProbeStatus::NotTested,
+                )],
+            }],
+        }));
+        let size = Size::new(320., 262.);
+        app.dashboard.size = Some(size);
+        let output = inspect(app.shell(), size);
+        let (_, refresh) = output
+            .labels
+            .iter()
+            .find(|(label, _)| label == app.t("重新读取", "Read again"))
+            .expect("fixed refresh action");
+        assert!(refresh.height > 10. && refresh.y + refresh.height < size.height);
+        assert!(output.horizontal_overflow.iter().all(|width| *width <= 0.5));
+
+        app.page = Page::Dashboard;
+        app.browser_detection_open = false;
+        app.snapshot_current = false;
+        let output = inspect(app.shell(), size);
+        let (_, entry) = output
+            .labels
+            .iter()
+            .find(|(label, _)| label == app.t("浏览器", "Browsers"))
+            .expect("browser detection with engine disconnected");
+        assert!(entry.y + entry.height <= size.height);
+    }
+}
+
+#[tokio::test]
 async fn render_client_surfaces() {
     for bytes in [
         include_bytes!("../../assets/fonts/BitNetHanSansSC-Regular-3755.otf").as_slice(),
@@ -142,6 +416,16 @@ async fn render_client_surfaces() {
         reconnects: 2,
         login_failures: 1,
         observed_online_seconds: 144720,
+        today_login_successes: 4,
+        today_login_failures: 1,
+        today_reconnects: 1,
+        today_events: 6,
+        today_observed_online_seconds: 25800,
+        today_longest_observed_online_seconds: 14400,
+        today_session_interruptions: 1,
+        today_health_anomalies: 2,
+        today_last_success_at: Some(bitnet_core::now_secs().saturating_sub(3600)),
+        today_average_recovery_ms: Some(120),
         ..Statistics::default()
     });
     for (id, kind) in [
@@ -172,6 +456,25 @@ async fn render_client_surfaces() {
         });
     }
 
+    for (id, kind, age) in [
+        (4i64, "health_degraded", 3u64 * 3600),
+        (5, "login_failure", 8 * 3600),
+        (6, "session_lost", 2 * 86400),
+        (7, "account_verification_failed", 4 * 86400),
+        (8, "health_degraded", 6 * 86400),
+        (9, "session_lost", 9 * 86400),
+    ] {
+        app.dashboard.events.push(bitnet_core::HistoryEvent {
+            id,
+            at: bitnet_core::now_secs().saturating_sub(age),
+            kind: kind.into(),
+            message: String::new(),
+            account: None,
+            duration_ms: None,
+            details: None,
+        });
+    }
+
     let s = app.snapshot.as_mut().unwrap();
     s.session.auth = AuthState::Authenticated;
     s.session.username = Some("1020250001".into());
@@ -179,11 +482,12 @@ async fn render_client_surfaces() {
     s.session.bytes_used = Some(11400000000);
     s.session.online_seconds = Some(153000);
     s.session.balance = Some(36.5);
-    s.interfaces[0].name = "vEthernet (HoneypotExt)".into();
+    s.interfaces[0].name = "Ethernet (HoneypotExt)".into();
     s.settings.selected_account = Some("0".into());
     s.network_trusted = true;
     s.capabilities.push("network_permissions".into());
     s.capabilities.push("clear_logs".into());
+    s.capabilities.push("enable_automatic".into());
     s.connection_ipv6.status = LocalIpv6Status::Normal;
     s.connection_ipv6.addresses = ["2001:db8::1", "2001:db8::2"]
         .iter()
@@ -193,6 +497,28 @@ async fn render_client_surfaces() {
     s.app_version = bitnet_core::APP_VERSION.to_string();
     s.settings.automatic = true;
     s.settings.gui_autostart = false;
+    s.settings.rules = vec![
+        bitnet_core::NetworkRule {
+            id: "rule-campus".into(),
+            name: "校园有线优先".into(),
+            interface_id: Some("ethernet".into()),
+            ssid: None,
+            gateway: Some("10.1.2.1".parse().unwrap()),
+            account_id: Some("0".into()),
+            ignore: false,
+            priority: 10,
+        },
+        bitnet_core::NetworkRule {
+            id: "rule-guest".into(),
+            name: "忽略访客网络".into(),
+            interface_id: None,
+            ssid: Some("Guest".into()),
+            gateway: None,
+            account_id: None,
+            ignore: true,
+            priority: 5,
+        },
+    ];
     for (i, name) in ["1020250001", "202401021", "202503085"]
         .into_iter()
         .enumerate()
@@ -212,7 +538,15 @@ async fn render_client_surfaces() {
                 "USB Ethernet"
             }
             .into();
-            card.up = false;
+            card.up = i == 2;
+            card.virtual_adapter = i == 1;
+            card.alternate_adapter = i == 1;
+            if i == 1 {
+                card.ipv4.clear();
+                card.gateway = None;
+            } else {
+                card.ipv4 = vec!["10.1.2.4".parse().unwrap()];
+            }
             s.interfaces.push(card);
         }
     }
@@ -239,8 +573,7 @@ async fn render_client_surfaces() {
     s.health.ipv6_probes.push(serde_json::from_value(serde_json::json!({"target":0,"attempted":1,"succeeded":1,"timed_out":false,"elapsed_ms":342})).unwrap());
     app.log_size = Some((s.scope, 223949));
     s.health.internet = Health::Healthy;
-    for (index, i) in s.interfaces.iter_mut().enumerate() {
-        i.virtual_adapter = index < 2; // Hyper-V and Wi-Fi Direct, followed by USB Ethernet.
+    for i in &mut s.interfaces {
         i.dns = vec!["10.0.32.32".parse().unwrap(), "10.0.32.33".parse().unwrap()];
     }
     s.health.dns = Health::Healthy;
@@ -274,6 +607,9 @@ async fn render_client_surfaces() {
     site.elapsed_ms = 70;
     s.health.health_probes.push(site);
     let online = s.clone();
+    let all_events = app.dashboard.events.clone();
+    app.dashboard.show_all = false;
+    app.dashboard.events.retain(dashboard::abnormal);
     for (lang, theme) in [(Language::Chinese, "dark"), (Language::English, "light")] {
         app.language = lang;
         let theme = design::theme(theme);
@@ -326,6 +662,8 @@ async fn render_client_surfaces() {
             (Page::Diagnostics, 840, 600, "DiagnosticWarning"),
             (Page::Statistics, 840, 600, ""),
             (Page::Health, 840, 600, ""),
+            (Page::Usage, 860, 480, ""),
+            (Page::Usage, 320, 262, ""),
         ] {
             let notice = variant == "Notice";
             let reverse = notice || variant == "Back";
@@ -422,7 +760,10 @@ async fn render_client_surfaces() {
                 let _ = app.update(Message::HealthDetail(Some(HealthDetail::Ipv6)));
                 assert_eq!(app.health_detail, Some(HealthDetail::Ipv6));
             }
-            app.dashboard.logs = app.dashboard.events.clone();
+            app.dashboard.logs = all_events.clone();
+            if !app.dashboard.show_all {
+                app.dashboard.logs.retain(dashboard::abnormal);
+            }
             app.dashboard.logs[0].message = app.t(
                 "校园网已登录。Microsoft 超时 (5000 ms)。Google 返回 HTTP 302（预期 204，23 ms）。DNS 正常 (4 ms)。IPv6 可用。",
                 "Signed in. Microsoft timed out (5000 ms). Google returned HTTP 302 instead of 204 (23 ms). DNS OK (4 ms). IPv6 available."
@@ -827,7 +1168,7 @@ async fn log_export_actions_fit_on_settings_side() {
         app.language = language;
         app.dashboard.back = 63;
         app.dashboard.compact = false;
-        for page in [Page::Dashboard, Page::Settings] {
+        for page in [Page::Dashboard, Page::Settings, Page::Logs] {
             app.page = page;
             app.settings_tab = SettingsTab::Diagnostics;
             let size = Size::new(860., 480.);
@@ -848,10 +1189,18 @@ async fn log_export_actions_fit_on_settings_side() {
                 &mut geometry,
             );
             for label in if page == Page::Dashboard {
-                [app.t("导出", "Export"), app.t("目录", "Folder")]
+                [
+                    app.t("日志设置", "Log settings"),
+                    app.t("软件日志", "Software log"),
+                ]
+            } else if page == Page::Logs {
+                [
+                    app.t("导出日志", "Export logs"),
+                    app.t("打开日志文件夹", "Open log folder"),
+                ]
             } else {
                 [
-                    app.t("导出全部事件…", "Export all events…"),
+                    app.t("导出全部事件", "Export all events"),
                     app.t("打开日志目录", "Open log folder"),
                 ]
             } {

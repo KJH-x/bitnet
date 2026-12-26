@@ -110,6 +110,16 @@ $sid='S-1-5-80-'+($parts -join '-')
 $sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FA;;;$sid)"
 $programFiles=if($Arch -eq 'x86') {'ProgramFilesFolder'} else {'ProgramFiles64Folder'}
 $nsisProgramFiles=if($Arch -eq 'x86') {'$PROGRAMFILES32'} else {'$PROGRAMFILES64'}
+# Versioned files can lack MsiFileHash rows. Bind hashes to the signed
+# database, so same-version repairs are checked against the actual bytes.
+function Get-ExecutableHashes([string[]]$Programs) {
+    $entries=foreach($program in $Programs) {
+        $file="$program.exe"
+        $digest=(Get-FileHash -Algorithm SHA256 -LiteralPath (Join-Path $stage $file)).Hash
+        "${file}:$digest"
+    }
+    return ($entries -join ',')
+}
 $definitions=@('-d',"Version=$msiVersion",'-d',"Stage=$stage")
 function ProductCode([string]$Kind) {
     $bytes=[Security.Cryptography.SHA256]::Create().ComputeHash([Text.Encoding]::UTF8.GetBytes("top.nsapi.bitnet/$Kind/$Version/$Arch"))
@@ -127,7 +137,7 @@ function SignPackage([string]$Package) {
     if($LASTEXITCODE) {throw "Release artifact signature self-check failed: $Package"}
 }
 if($Phase -in @('All','Service')) {
-    WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl"))
+    WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl",'-d',"ExecutableHashes=$(Get-ExecutableHashes @('bitengine','bitmaint'))"))
     if($detached) {
         Write-Output "Staged Windows Service MSI for detached signing: $service"
         return
@@ -141,7 +151,7 @@ if($detached) {
     $service=Join-Path $importDir "BitNet-$Version-windows-$Arch-Service.msi"
 }
 if($Phase -in @('All','Clients')) {
-    $clientDefinitions=$definitions+@('-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig",'-d',"ClientProgramFiles=$programFiles")
+    $clientDefinitions=$definitions+@('-d',"ExecutableHashes=$(Get-ExecutableHashes $clientPrograms)",'-d',"ServiceMsi=$service",'-d',"ServiceSignature=$service.minisig",'-d',"ClientProgramFiles=$programFiles")
     WixBuild "$root\installers\windows\Client.wxs" $client ($clientDefinitions+@('-d','ClientScope=perUser','-d',"ClientProductCode=$(ProductCode 'client')"))
     WixBuild "$root\installers\windows\Client.wxs" $clientMachine ($clientDefinitions+@('-d','ClientScope=perMachine','-d',"ClientProductCode=$(ProductCode 'client-machine')"))
     if($detached) {

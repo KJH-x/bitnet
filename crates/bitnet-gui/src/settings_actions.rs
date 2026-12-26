@@ -6,10 +6,20 @@ use bitnet_runtime::{
     update_policy::{self, DesktopUpdatePath, UpdateOutcome},
 };
 use iced::Task;
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+mod save_dialog;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportError {
+    Dialog,
+    #[cfg(windows)]
+    Windows(&'static str, i32),
+    Write,
+}
 
 #[derive(Default)]
 pub(crate) struct SettingsActions {
@@ -20,6 +30,8 @@ pub(crate) struct SettingsActions {
     pub editor_edit: Option<std::time::Instant>,
     pub ipv6_editor: Option<Vec<String>>,
     pub export_pending: bool,
+    #[cfg(windows)]
+    saving_file: bool,
     log_refresh_requested: bool,
     update_entry_requested: bool,
     request_serial: u64,
@@ -62,11 +74,11 @@ pub(crate) enum Action {
     LogFolderOpened(bool),
     ExportHistory,
     HistoryExportPrepared(Scope, Result<String, AppError>),
-    HistoryExportSaved(Result<bool, ()>),
+    HistoryExportSaved(Result<bool, ExportError>),
     Export(ExportTo),
     ExportPrepared(ExportTo, Scope, Result<String, AppError>),
     ExportCopied(bool),
-    ExportSaved(Result<bool, ()>),
+    ExportSaved(Result<bool, ExportError>),
 }
 
 impl SettingsActions {
@@ -80,13 +92,11 @@ impl SettingsActions {
         self.up_to_date = false;
         self.update_install = None;
         self.ipv6_editor = None;
+        self.editor_edit = None;
+        self.editor_result = None;
         self.update_request = None;
         self.log_refresh_requested = true;
         self.update_entry_requested = true;
-    }
-
-    pub fn close_dialog(&mut self) -> bool {
-        self.ipv6_editor.take().is_some() || self.update_install.take().is_some()
     }
 
     pub fn checking_update(&self) -> bool {
@@ -147,7 +157,7 @@ impl App {
             (
                 previous.gui_autostart,
                 saved.gui_autostart,
-                self.t("客户端登录时启动", "desktop launch at sign-in"),
+                self.t("登录时启动", "Start at sign-in"),
             ),
             (
                 previous.start_hidden,
@@ -258,7 +268,7 @@ impl App {
             changes.push(format!(
                 "{} {}",
                 self.t("日志级别", "Log level"),
-                saved.log_level
+                crate::views::level_name(&saved.log_level, self.english())
             ));
         }
         for (changed, label) in [
@@ -562,7 +572,7 @@ impl App {
             Action::HistoryExportPrepared(scope, result) => {
                 match result {
                     Ok(encoded) if scope == self.update_scope() && self.snapshot_current => {
-                        return save_export(encoded, self.english(), true);
+                        return self.save_export(encoded, true);
                     }
                     Ok(_) => {
                         self.show_notice(
@@ -578,22 +588,7 @@ impl App {
                 }
                 self.settings_actions.export_pending = false;
             }
-            Action::HistoryExportSaved(result) => {
-                self.settings_actions.export_pending = false;
-                match result {
-                    Ok(true) => self.show_notice(
-                        false,
-                        self.t("全部事件日志已导出", "All retained events exported")
-                            .into(),
-                    ),
-                    Ok(false) => {}
-                    Err(()) => self.show_notice(
-                        true,
-                        self.t("无法保存日志文件", "Could not save the event log")
-                            .into(),
-                    ),
-                }
-            }
+            Action::HistoryExportSaved(result) => self.export_finished(result, true),
             Action::Export(destination) => {
                 if self.busy || self.settings_actions.export_pending || !self.snapshot_current {
                     return Task::none();
@@ -649,7 +644,7 @@ impl App {
                     ExportTo::Clipboard => iced::clipboard::write(encoded).map(|result| {
                         Message::SettingsAction(Action::ExportCopied(result.is_ok()))
                     }),
-                    ExportTo::File => save_export(encoded, self.english(), false),
+                    ExportTo::File => self.save_export(encoded, false),
                 };
             }
             Action::ExportCopied(copied) => {
@@ -664,27 +659,85 @@ impl App {
                     .into(),
                 );
             }
-            Action::ExportSaved(saved) => {
-                self.settings_actions.export_pending = false;
-                match saved {
-                    Ok(true) => self.show_notice(
-                        false,
-                        self.t("设置已导出到文件", "Settings exported to file")
-                            .into(),
-                    ),
-                    Ok(false) => {}
-                    Err(()) => self.show_notice(
-                        true,
-                        self.t(
-                            "无法打开保存窗口或写入文件",
-                            "Could not open the save dialog or write the file",
-                        )
-                        .into(),
-                    ),
-                }
-            }
+            Action::ExportSaved(saved) => self.export_finished(saved, false),
         }
         Task::none()
+    }
+
+    fn export_finished(&mut self, result: Result<bool, ExportError>, history: bool) {
+        self.settings_actions.export_pending = false;
+        #[cfg(windows)]
+        {
+            self.settings_actions.saving_file = false;
+        }
+        let message = match result {
+            Ok(false) => return,
+            Ok(true) if history => self
+                .t("全部事件日志已导出", "All retained events exported")
+                .into(),
+            Ok(true) => self
+                .t("设置已导出到文件", "Settings exported to file")
+                .into(),
+            Err(ExportError::Write) if history => self
+                .t("无法写入日志文件", "Could not write the event log")
+                .into(),
+            Err(ExportError::Write) => self
+                .t("无法写入设置文件", "Could not write the settings file")
+                .into(),
+            Err(ExportError::Dialog) => self
+                .t("无法打开保存窗口", "Could not open the save dialog")
+                .into(),
+            #[cfg(windows)]
+            Err(ExportError::Windows(stage, code)) => {
+                let title = self.t("保存窗口出错", "Save dialog failed");
+                format!("{title} ({stage}, 0x{code:08X})")
+            }
+        };
+        self.show_notice(result.is_err(), message);
+    }
+
+    fn save_export(&mut self, encoded: String, history: bool) -> Task<Message> {
+        let english = self.english();
+        #[cfg(windows)]
+        {
+            let Some(id) = self
+                .window
+                .filter(|_| self.window_ready && self.desktop_exit == crate::DesktopExit::Visible)
+            else {
+                self.settings_actions.export_pending = false;
+                return Task::none();
+            };
+            self.settings_actions.saving_file = true;
+            iced::window::run(id, move |window| (save_dialog::owner(window), encoded)).then(
+                move |(owner, encoded)| {
+                    write_export(encoded, history, move || {
+                        save_dialog::choose(owner.ok_or(ExportError::Dialog)?, english, history)
+                    })
+                },
+            )
+        }
+        #[cfg(not(windows))]
+        write_export(encoded, history, move || {
+            save_dialog(english, history).map_err(|_| ExportError::Dialog)
+        })
+    }
+
+    // Keep the owner alive until the modal dialog and any atomic write have finished.
+    // Tray quit can arrive while the shell is still creating the dialog.
+    #[cfg(windows)]
+    pub(super) fn cancel_export_before_close(&self) -> Option<Task<Message>> {
+        if !self.settings_actions.saving_file {
+            return None;
+        }
+        let id = self.window?;
+        Some(
+            iced::window::run(id, |window| save_dialog::dismiss(window))
+                .discard()
+                .chain(Task::perform(
+                    async { tokio::time::sleep(std::time::Duration::from_millis(100)).await },
+                    |_| Message::CloseAfterExport,
+                )),
+        )
     }
 }
 
@@ -791,23 +844,18 @@ async fn export_history(scope: Scope) -> Result<String, AppError> {
     .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode event history"))
 }
 
-fn save_export(encoded: String, english: bool, history: bool) -> Task<Message> {
+fn write_export(
+    encoded: String,
+    history: bool,
+    choose: impl FnOnce() -> Result<Option<PathBuf>, ExportError> + Send + 'static,
+) -> Task<Message> {
     let (send, receive) = iced::futures::channel::oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let result = (|| {
-            let Some(path) = save_dialog(english, history)? else {
-                return Ok(false);
-            };
-            if !path.is_absolute() {
-                return Err(());
-            }
-            bitnet_runtime::persistence::atomic_write(&path, encoded.as_bytes()).map_err(|_| ())?;
-            Ok(true)
-        })();
+        let result = choose().and_then(|choice| save_file(choice, &encoded));
         let _ = send.send(result);
     });
     Task::perform(
-        async move { receive.await.unwrap_or(Err(())) },
+        async move { receive.await.unwrap_or(Err(ExportError::Dialog)) },
         move |result| {
             Message::SettingsAction(if history {
                 Action::HistoryExportSaved(result)
@@ -818,49 +866,16 @@ fn save_export(encoded: String, english: bool, history: bool) -> Task<Message> {
     )
 }
 
-#[cfg(windows)]
-fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
-    use std::os::windows::process::CommandExt as _;
-    let system = std::env::var_os("SystemRoot").ok_or(())?;
-    let program = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut command = Command::new(program);
-    command.creation_flags(0x0800_0000);
-    command.env("BITNET_SAVE_LANGUAGE", if english { "en" } else { "zh" });
-    command.env(
-        "BITNET_SAVE_NAME",
-        if history {
-            "bitnet-events.json"
-        } else {
-            "bitnet-settings.json"
-        },
-    );
-    command.args([
-        "-NoProfile",
-        "-STA",
-        "-Command",
-        r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
-try {
-    Add-Type -AssemblyName System.Windows.Forms
-    $dialog = New-Object Windows.Forms.SaveFileDialog
-    $dialog.Title = if ($env:BITNET_SAVE_LANGUAGE -eq 'en') { 'Export settings' } else {
-        -join [char[]]@(0x5BFC, 0x51FA, 0x8BBE, 0x7F6E)
+fn save_file(choice: Option<PathBuf>, encoded: &str) -> Result<bool, ExportError> {
+    let Some(path) = choice else {
+        return Ok(false);
+    };
+    if !path.is_absolute() {
+        return Err(ExportError::Write);
     }
-    $dialog.FileName = $env:BITNET_SAVE_NAME
-    if ($env:BITNET_SAVE_NAME -eq 'bitnet-events.json') { $dialog.Title = if ($env:BITNET_SAVE_LANGUAGE -eq 'en') { 'Export event history' } else { -join [char[]]@(0x5BFC, 0x51FA, 0x65E5, 0x5FD7) } }
-    $dialog.Filter = 'JSON (*.json)|*.json'
-    $dialog.DefaultExt = 'json'
-    $dialog.RestoreDirectory = $true
-    $dialog.OverwritePrompt = $true
-    if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { exit 1 }
-    [Console]::Write($dialog.FileName)
-} catch {
-    exit 2
-} finally { if ($dialog) { $dialog.Dispose() } }
-"#,
-    ]);
-    dialog_output(command)
+    bitnet_runtime::persistence::atomic_write(&path, encoded.as_bytes())
+        .map_err(|_| ExportError::Write)?;
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
@@ -922,6 +937,7 @@ fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
     dialog_output(command)
 }
 
+#[cfg(not(windows))]
 fn dialog_output(mut command: Command) -> Result<Option<PathBuf>, ()> {
     let output = command
         .stdin(Stdio::null())
@@ -938,4 +954,38 @@ fn dialog_output(mut command: Command) -> Result<Option<PathBuf>, ()> {
     let value = String::from_utf8(output.stdout).map_err(|_| ())?;
     let path = value.trim_end_matches(['\r', '\n']);
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(test)]
+#[test]
+fn save_file_handles_cancel_and_relative_paths_without_writing() {
+    assert_eq!(save_file(None, ""), Ok(false));
+    assert_eq!(
+        save_file(Some("bitnet-settings.json".into()), ""),
+        Err(ExportError::Write)
+    );
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn tray_quit_keeps_dialog_owner_until_cancellation() {
+    use crate::DesktopExit;
+
+    let mut app = crate::tests::fixture();
+    let window = iced::window::Id::unique();
+    app.window = Some(window);
+    app.window_ready = true;
+    app.settings_actions.export_pending = true;
+    let _ = app.save_export("{}".into(), true);
+    assert!(app.request_exit().0);
+    let _ = app.close_window_for_exit();
+    assert_eq!(app.window, Some(window));
+    assert_eq!(app.desktop_exit, DesktopExit::Capturing);
+    let _ = app.update(Message::SettingsAction(Action::HistoryExportSaved(Ok(
+        false,
+    ))));
+    let _ = app.update(Message::CloseAfterExport);
+    assert!(app.window.is_none());
+    assert_eq!(app.desktop_exit, DesktopExit::Exiting);
+    assert!(!app.settings_actions.export_pending);
 }

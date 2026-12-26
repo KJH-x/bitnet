@@ -87,7 +87,7 @@ bitmaint --scope user --action setup-finish --mode user|service --desktop 0|1 --
 
 ### Windows Setup 中断恢复
 
-GUI 与托盘的退出请求和安装事务共用一个 Tokio 运行时。进程退出并复核后，安装器检查个人设置，停止系统后台，再依次替换服务和客户端。相同产品的修复使用 `REINSTALL=ALL REINSTALLMODE=vamus`。每个已安装 EXE 都与签名 MSI 的 `MsiFileHash` 核对。两个 MSI 完成后恢复原服务启动类型，升级系统部署时启动服务，通过 SCM、IPC 版本、范围及账号库和历史库可读性检查。首装继续遵循完成页的启动选项。系统后台 MSI 独立于客户端提交。若只有后台已经升级，下次运行 Setup 会依照各自的 MSI 注册信息选择回退来源。
+GUI 与托盘的退出请求和安装事务共用一个 Tokio 运行时。进程退出并复核后，安装器检查个人设置，停止系统后台，再依次替换服务和客户端。相同产品的修复使用 `REINSTALL=ALL REINSTALLMODE=vamus`。维护工具按签名 MSI 的 `BitNetExecutableHashes` 属性逐项核对已安装 EXE 的文件名和 SHA-256。缺少该属性的旧包使用 `MsiFileHash`。两个 MSI 完成后恢复原服务启动类型，升级系统部署时启动服务，通过 SCM、IPC 版本、范围及账号库和历史库可读性检查。首装继续遵循完成页的启动选项。系统后台 MSI 独立于客户端提交。若只有后台已经升级，下次运行 Setup 会依照各自的 MSI 注册信息选择回退来源。
 
 旧包按签名、UpgradeCode、ProductCode 和 ProductVersion 校验。跳过不匹配的候选后继续检查其他副本。修复同一产品时，允许复用本次已验签且身份完全匹配的 MSI。仅有不匹配的旧包时允许继续，缺少可信副本的已装组件在失败时保留现场，避免误走首次安装的卸载逻辑。完全缺少旧包且无同版本替代时仍在预检停止。新包验签或产品检查失败会中止安装。
 

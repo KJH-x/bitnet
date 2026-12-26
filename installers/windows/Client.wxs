@@ -13,6 +13,7 @@
     <?define ClientScopeCondition = "NOT ALLUSERS" ?>
   <?endif?>
   <Package Name="$(var.ClientName)" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ClientProductCode)" UpgradeCode="$(var.ClientUpgradeCode)" Scope="$(var.ClientScope)" InstallerVersion="500" Compressed="yes" Language="1033">
+    <Property Id="BitNetExecutableHashes" Value="$(var.ExecutableHashes)" />
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
     <Upgrade Id="$(var.ClientUpgradeCode)"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
     <Property Id="BITNET_ALLOW_DOWNGRADE" Secure="yes" />

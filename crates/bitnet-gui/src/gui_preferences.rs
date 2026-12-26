@@ -102,3 +102,27 @@ pub(crate) fn save_event_filter(all: bool) -> Result<(), AppError> {
         if all { b"all" } else { b"issues" },
     )
 }
+
+pub(crate) fn alternate_adapters() -> bool {
+    bitnet_platform::paths(Scope::User)
+        .ok()
+        .and_then(|paths| {
+            bitnet_platform::read_private_file(
+                &paths.data_dir.join(DIRECTORY).join("alternate-adapters"),
+            )
+            .ok()
+            .flatten()
+        })
+        .is_some_and(|data| data == b"show")
+}
+
+pub(crate) fn save_alternate_adapters(show: bool) -> Result<(), AppError> {
+    let dir = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join(DIRECTORY);
+    bitnet_platform::prepare_private_directory(&dir)?;
+    bitnet_platform::write_private_file(
+        &dir.join("alternate-adapters"),
+        if show { b"show" } else { b"hide" },
+    )
+}

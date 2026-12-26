@@ -898,7 +898,7 @@ fn single_scene(screen: Screen) -> Element<'static, Msg> {
             footer_link: "重新检测",
             ..base(
                 Tone::Err,
-                "认证失败",
+                "登录失败",
                 "BIT-Web · en0",
                 "账号 1120230418 · 密码错误",
             )
@@ -1452,7 +1452,7 @@ fn dashboard(d: Dash, masked: bool) -> Element<'static, Msg> {
                     timeline_node(
                         "22:15",
                         if d.err {
-                            "认证失败 · 网关不可达"
+                            "登录失败 · 网关不可达"
                         } else if d.mixed {
                             "双栈探测失败"
                         } else {
@@ -1543,7 +1543,7 @@ fn dashboard(d: Dash, masked: bool) -> Element<'static, Msg> {
                 t("刷新", 12.0, Color::from_rgb(0.55, 0.68, 1.0))
             ),
             row![
-                kpi("28", "认证成功", SUCCESS).width(Length::Fill),
+                kpi("28", "登录成功", SUCCESS).width(Length::Fill),
                 bar_vertical(1.0, 64.0, LINE),
                 kpi("1.4 秒", "平均恢复时间", TEXT).width(Length::Fill)
             ]

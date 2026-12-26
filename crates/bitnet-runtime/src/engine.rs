@@ -255,11 +255,18 @@ impl Engine {
     }
     fn close_online_window(&mut self) {
         if let Some((started, confirmed)) = self.online_window.take() {
-            self.event(
+            // A late loss notification or shutdown may close this segment
+            // well after the last confirmed observation. Keep event order.
+            let mut details = self.event_context("info");
+            let end_ms = now_ms().saturating_sub(confirmed.elapsed().as_millis());
+            details["confirmed_at_ms"] = serde_json::json!(end_ms as u64);
+            self.write_event(
+                "info",
                 "online_segment",
                 "已记录一段在线时间",
                 None,
                 Some(confirmed.duration_since(started).as_millis() as u64),
+                &details,
             );
         }
     }
@@ -712,7 +719,7 @@ impl Engine {
         {
             return Err(AppError::new(
                 ErrorCode::Credentials,
-                "请先保存并选择校园网账号",
+                "请先保存并选择校园账号",
             ));
         }
         // The read-only gateway probe above awaited network I/O. Check again
@@ -823,7 +830,7 @@ impl Engine {
         let account = self
             .selected(self.snapshot.active_binding.as_ref(), id)?
             .cloned()
-            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园网账号"))?;
+            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园账号"))?;
         self.snapshot.state = EngineState::LoggingIn;
         self.emit();
         let start = std::time::Instant::now();
@@ -863,7 +870,7 @@ impl Engine {
                 }
                 self.event(
                     "login_success",
-                    "认证成功并已复核",
+                    "登录成功并已复核",
                     Some(&account.id),
                     Some(start.elapsed().as_millis() as u64),
                 );
@@ -1180,7 +1187,7 @@ impl Engine {
         self.event(
             "login_success",
             match activation {
-                AccountActivation::Verify => "新凭据认证成功并已复核",
+                AccountActivation::Verify => "新凭据登录成功并已复核",
                 AccountActivation::Switch { .. } => "已切换账号并确认登录",
             },
             self.snapshot.settings.selected_account.as_deref(),
@@ -1893,7 +1900,7 @@ impl Engine {
                 {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
-                        "登录启动是个人设置，请通过用户端维护配置；共享后台启动由服务管理控制",
+                        "登录时启动是个人设置，请通过用户端维护配置；共享后台启动由服务管理控制",
                     ));
                 }
                 settings.revision = self.snapshot.settings.revision.saturating_add(1);
@@ -1961,18 +1968,11 @@ impl Engine {
                 });
             }
             Command::Statistics => {
-                let mut statistics = self
+                let statistics = self
                     .history
                     .as_ref()
                     .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                    .statistics()?;
-                if let Some((start, last)) = self.online_window {
-                    let seconds = last.duration_since(start).as_secs();
-                    statistics.observed_online_seconds =
-                        statistics.observed_online_seconds.saturating_add(seconds);
-                    statistics.longest_observed_online_seconds =
-                        statistics.longest_observed_online_seconds.max(seconds);
-                }
+                    .statistics_with_window(self.online_window)?;
                 return Ok(ReplyData::Statistics(statistics));
             }
             Command::Diagnose => return Ok(ReplyData::Diagnostics(self.diagnostics())),
@@ -2094,7 +2094,12 @@ impl Engine {
                 self.record_probe("dns_probe", "DNS 探测", probe.elapsed_ms, probe);
             }
             for probe in &health.ipv6_probes {
-                self.record_probe("ipv6_probe", "IPv6 探测", probe.elapsed_ms, probe);
+                let result = crate::diagnostics::probe_result(
+                    probe,
+                    self.snapshot.settings.language == "en",
+                );
+                let message = format!("IPv6 #{} · {result}", probe.target);
+                self.record_probe("ipv6_probe", &message, probe.elapsed_ms, probe);
             }
         }
         if self.snapshot.health.internet == Health::Degraded {

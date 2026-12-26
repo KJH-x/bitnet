@@ -518,9 +518,17 @@ pub fn picker(
 
 fn button_hover(theme: &Theme) -> Color {
     color(if theme.palette().is_dark {
-        "#232830"
+        "#FFFFFF1F"
     } else {
-        "#EEF1F5"
+        "#0000001F"
+    })
+}
+
+fn button_rest(theme: &Theme) -> Color {
+    color(if theme.palette().is_dark {
+        "#FFFFFF0F"
+    } else {
+        "#0000000F"
     })
 }
 
@@ -716,7 +724,7 @@ pub fn panel_tone(theme: &Theme, amount: f32) -> container::Style {
 pub fn bare_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::Style {
         text_color: text(theme),
-        background: None,
+        background: Some(Background::Color(button_rest(theme))),
         border: Border {
             radius: get().card.radius.into(),
             ..Default::default()
@@ -724,7 +732,10 @@ pub fn bare_button(theme: &Theme, status: button::Status) -> button::Style {
         ..button::Style::default()
     };
     match status {
-        button::Status::Disabled => style.text_color = muted(theme),
+        button::Status::Disabled => {
+            style.text_color = muted(theme);
+            style.background = None;
+        }
         button::Status::Hovered => style.background = Some(Background::Color(button_hover(theme))),
         button::Status::Pressed => style.background = Some(Background::Color(line(theme))),
         _ => {}

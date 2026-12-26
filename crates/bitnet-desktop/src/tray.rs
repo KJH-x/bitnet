@@ -52,6 +52,32 @@ enum Status {
     Checking,
 }
 
+impl Status {
+    fn rgba(self) -> &'static [u8; (ICON_SIZE * ICON_SIZE * 4) as usize] {
+        match self {
+            Self::Stale => include_bytes!("../icons/engine-stale.rgba"),
+            Self::Authenticated => include_bytes!("../icons/all-good.rgba"),
+            Self::Paused => include_bytes!("../icons/off.rgba"),
+            Self::Attention => include_bytes!("../icons/degraded.rgba"),
+            Self::Disconnected => include_bytes!("../icons/not-connected.rgba"),
+            Self::Checking => include_bytes!("../icons/trying.rgba"),
+        }
+    }
+}
+
+/// The same 32 × 32 RGBA status badge used by the native tray.
+pub fn badge_icon(snapshot: &bitnet_core::Snapshot, english: bool) -> &'static [u8] {
+    Appearance::from_snapshot(snapshot, english).status.rgba()
+}
+
+pub fn stale_badge_icon() -> &'static [u8] {
+    Status::Stale.rgba()
+}
+
+pub fn checking_badge_icon() -> &'static [u8] {
+    Status::Checking.rgba()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct Appearance {
     status: Status,
@@ -99,15 +125,7 @@ impl Appearance {
     }
 
     fn pixels(self) -> Vec<u8> {
-        let pixels = match self.status {
-            Status::Stale => include_bytes!("../icons/engine-stale.rgba"),
-            Status::Authenticated => include_bytes!("../icons/all-good.rgba"),
-            Status::Paused => include_bytes!("../icons/off.rgba"),
-            Status::Attention => include_bytes!("../icons/degraded.rgba"),
-            Status::Disconnected => include_bytes!("../icons/not-connected.rgba"),
-            Status::Checking => include_bytes!("../icons/trying.rgba"),
-        };
-        pixels.to_vec()
+        self.status.rgba().to_vec()
     }
     fn tooltip(self) -> String {
         let label = match (self.status, self.english) {

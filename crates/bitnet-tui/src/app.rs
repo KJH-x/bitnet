@@ -68,7 +68,7 @@ impl Request {
             Self::Status | Self::EnterStatus => "读取状态",
             Self::Menu => "执行操作",
             Self::Check => "检测网络",
-            Self::Login => "登录校园网",
+            Self::Login => "登录校园账号",
             Self::Pause => "暂停自动认证",
             Self::Resume => "恢复自动认证",
             Self::History => "读取日志",
@@ -110,7 +110,7 @@ impl Page {
         }
         match self {
             Self::Status => "连接状态",
-            Self::Accounts => "账号管理",
+            Self::Accounts => "管理账号",
             Self::Networks => "网络与规则",
             Self::Service => "后台服务",
             Self::Settings => "软件设置",
@@ -691,7 +691,7 @@ fn engine_state(state: &EngineState) -> &'static str {
         EngineState::Paused => "暂停",
         EngineState::NeedsCredentials => "缺少账号",
         EngineState::CredentialsUnavailable => "无法读取凭据",
-        EngineState::AuthError => "认证失败",
+        EngineState::AuthError => "登录失败",
         EngineState::NetworkDegraded => "连接受限",
         EngineState::Stopping => "正在停止",
     }

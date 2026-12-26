@@ -22,9 +22,13 @@ pub(crate) unsafe fn wide_string(p: *const u16) -> String {
 }
 
 pub(crate) fn current_sid() -> Result<String, AppError> {
+    process_sid(unsafe { GetCurrentProcess() })
+}
+
+pub(crate) fn process_sid(process: HANDLE) -> Result<String, AppError> {
     unsafe {
         let mut token = ptr::null_mut();
-        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+        if OpenProcessToken(process, TOKEN_QUERY, &mut token) == 0 {
             return Err(io_error(std::io::Error::last_os_error()));
         }
         let mut needed = 0;

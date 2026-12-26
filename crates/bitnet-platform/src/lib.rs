@@ -2,6 +2,7 @@
 use bitnet_core::{AppError, ErrorCode, Scope};
 use std::path::{Path, PathBuf};
 
+pub mod browser_detection;
 pub mod credentials;
 #[cfg(target_os = "linux")]
 pub mod linux_credentials;

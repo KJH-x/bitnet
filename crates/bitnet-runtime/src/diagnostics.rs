@@ -17,7 +17,11 @@ type Rows = Vec<Vec<String>>;
 
 #[path = "diagnostics_ipv6.rs"]
 mod ipv6;
-pub use ipv6::{Ipv6Assessment, Ipv6Outcome, Ipv6RepairAdapter, Ipv6RepairKind};
+pub(crate) use ipv6::probe_result;
+pub use ipv6::{
+    ipv6_probe_label, ipv6_read_progress, Ipv6Assessment, Ipv6Outcome, Ipv6RepairAdapter,
+    Ipv6RepairKind,
+};
 
 const DNS_NAME: &str = "www.bit.edu.cn";
 const CAMPUS_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 32, 32), Ipv4Addr::new(10, 0, 32, 33)];
@@ -1307,34 +1311,16 @@ fn render(
         ]
     }));
     checks.extend(snapshot.health.ipv6_probes.iter().map(|probe| {
-        let result = if probe.literal_https_reachable {
-            translate(
-                "公网 IPv6 直连成功",
-                "Direct public IPv6 connection succeeded",
-            )
-            .to_owned()
-        } else if probe.non_public_target {
-            translate("检测地址不可用", "Probe address unavailable").to_owned()
-        } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
-            translate("站点回显 IPv4", "Site reported IPv4").to_owned()
-        } else {
-            probe
-                .outcome
-                .map_or_else(|| "—".into(), |value| format!("{value:?}"))
-        };
         vec![
             format!("IPv6 {:?} #{}", probe.kind, probe.target),
             format!(
-                "{result} · status {} · address {} · {}/{} connections · {} ms",
-                probe
-                    .status
-                    .map_or_else(|| "—".into(), |value| value.to_string()),
+                "{} · address {} · {}/{} connections",
+                probe_result(probe, english),
                 probe
                     .reported_address
                     .map_or_else(|| "—".into(), |ip| ip.to_string()),
                 probe.succeeded,
                 probe.attempted,
-                probe.elapsed_ms,
             ),
         ]
     }));

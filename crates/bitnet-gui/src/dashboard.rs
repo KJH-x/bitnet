@@ -132,6 +132,7 @@ pub(super) struct State {
     pub show_all: bool,
     pub history_generation: u64,
     pub event_cursor: i64,
+    recent_limit: usize,
     pub live_cursor: i64,
     pub logs: Vec<bitnet_core::HistoryEvent>,
     pub expanded: std::collections::HashMap<i64, LogDetail>,
@@ -215,7 +216,7 @@ async fn collect_history<F: std::future::Future<Output = Result<ReplyData, AppEr
 ) -> (i64, Option<Vec<bitnet_core::HistoryEvent>>) {
     let mut page = Vec::new();
     let mut newest = 0;
-    let batch = if show_all { limit as u32 } else { 40 };
+    let batch = if show_all { limit.min(40) as u32 } else { 40 };
     loop {
         let cmd = match before {
             Some(before_id) => Command::HistoryBefore {
@@ -362,6 +363,13 @@ impl App {
             move |rows| Message::NewLogs(epoch, generation, scope, rows),
         )
     }
+    pub(super) fn recent_event_capacity(&self) -> usize {
+        let window_height = self.dashboard.size.map_or(480., |s| s.height);
+        let tile_height = ((window_height - 54.) / 2.).max(120.);
+        let row_height = 12. * design::get().typography.line_height + 4.;
+        (((tile_height - 86. + 4.) / row_height).floor() as usize).max(1)
+    }
+
     pub(crate) fn read_dashboard(&mut self) -> Task<Message> {
         if self.page != Page::Dashboard
             || self.compact_dashboard()
@@ -381,12 +389,18 @@ impl App {
         let events = if self.dashboard.events_read.start(epoch) {
             let client = self.client.clone();
             let generation = self.dashboard.history_generation;
+            let limit = self.recent_event_capacity();
+            // A cursor for a shorter panel cannot supply newly exposed older rows.
+            if limit > self.dashboard.recent_limit {
+                self.dashboard.event_cursor = 0;
+            }
+            self.dashboard.recent_limit = limit;
             Task::perform(
                 history_page(
                     client,
                     self.dashboard.show_all,
                     None,
-                    4,
+                    limit,
                     self.dashboard.event_cursor,
                     self.dashboard.events.clone(),
                 ),

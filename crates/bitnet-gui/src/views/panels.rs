@@ -5,6 +5,12 @@ use iced::widget::column;
 type Panel<'a> = Element<'a, Message>;
 type Ink = fn(&Theme) -> Color;
 
+const SIDE_WIDTH: f32 = 264.;
+const PANEL_BORDER: f32 = 1.;
+const BODY_INSET: f32 = 10.;
+#[cfg(test)]
+pub(super) const ACCOUNT_FLIP_LAYOUT_ID: &str = "account-panel-flip";
+
 pub(super) fn event_ink(event: &bitnet_core::HistoryEvent) -> Ink {
     match event.kind.as_str() {
         "health_degraded" => design::warning,
@@ -33,6 +39,34 @@ fn label<'a>(value: impl Into<String>, size: f32, ink: Ink) -> iced::widget::Tex
         .wrapping(text::Wrapping::None)
         .ellipsis(text::Ellipsis::End)
 }
+
+pub(super) fn probe_row<'a>(
+    name: &'static str,
+    value: String,
+    badge: Element<'a, Message>,
+) -> Element<'a, Message> {
+    row![
+        label(name, 13., design::text).width(Length::Fill),
+        label(value, 12., design::muted)
+            .align_x(alignment::Horizontal::Right)
+            .width(68),
+        Space::new().width(12),
+        badge,
+    ]
+    .align_y(alignment::Vertical::Center)
+    .into()
+}
+
+pub(super) fn probe_badge_width(health: &Health, english: bool) -> f32 {
+    if *health == Health::Healthy {
+        48.
+    } else if english {
+        86.
+    } else {
+        64.
+    }
+}
+
 fn item<'a>(
     title: &'static str,
     msg: Option<Message>,
@@ -73,6 +107,11 @@ impl iced::widget::canvas::Program<Message> for Stripes {
             Point,
         };
         let mut frame = Frame::new(renderer, bounds.size());
+        frame.fill_rectangle(
+            Point::new(0., 0.),
+            bounds.size(),
+            Color::from_rgba(0.45, 0.56, 0.78, 0.12),
+        );
         let lines = Path::new(|p| {
             let mut x = 0.;
             let radius = design::get().card.radius;
@@ -95,7 +134,7 @@ impl iced::widget::canvas::Program<Message> for Stripes {
         frame.stroke(
             &lines,
             Stroke::default()
-                .with_color(design::text(theme).scale_alpha(0.026))
+                .with_color(design::text(theme).scale_alpha(0.07))
                 .with_width(2.),
         );
         vec![frame.into_geometry()]
@@ -127,7 +166,9 @@ fn panel_frame<'a>(title: Panel<'a>, body: Panel<'a>, footer: Panel<'a>, back: b
         column![
             panel_header(title, back),
             App::rule(false),
-            container(body).padding([7, 10]).width(Length::Fill),
+            container(body)
+                .padding([7., BODY_INSET])
+                .width(Length::Fill),
             grow(),
             App::rule(false),
             container(footer)
@@ -142,10 +183,77 @@ fn panel_frame<'a>(title: Panel<'a>, body: Panel<'a>, footer: Panel<'a>, back: b
         ]
         .height(Length::Fill),
     )
-    .padding(1)
+    .padding(PANEL_BORDER)
     .clip(true)
-    .style(move |theme| design::panel_tone(theme, if back { -4. } else { 0. }))
+    .style(move |theme| {
+        let mut style = design::panel_tone(theme, if back { -4. } else { 0. });
+        if back {
+            style.border.color = iced::Color::from_rgb(0.93, 0.75, 0.38);
+            style.border.width = 1.5;
+        }
+        style
+    })
     .into()
+}
+
+struct TrayBadge(&'static [u8]);
+
+#[derive(Default)]
+struct BadgeState {
+    pixels: std::cell::Cell<&'static [u8]>,
+    geometry: iced::widget::canvas::Cache,
+}
+
+impl iced::widget::canvas::Program<Message> for TrayBadge {
+    type State = BadgeState;
+    fn draw(
+        &self,
+        state: &BadgeState,
+        renderer: &iced::Renderer,
+        _theme: &Theme,
+        bounds: Rectangle,
+        _cursor: mouse::Cursor,
+    ) -> Vec<iced::widget::canvas::Geometry> {
+        use iced::Point;
+        let pixels = self.0;
+        // The tray returns a static RGBA slice per status. Reuse the geometry
+        // during animation frames and unrelated dashboard updates.
+        if !std::ptr::eq(state.pixels.replace(pixels), pixels) {
+            state.geometry.clear();
+        }
+        vec![state.geometry.draw(renderer, bounds.size(), |frame| {
+            let w = bounds.width / 32.0;
+            let h = bounds.height / 32.0;
+            for y in 0..32 {
+                for x in 0..32 {
+                    let i = (y * 32 + x) * 4;
+                    let alpha = pixels[i + 3];
+                    if alpha > 0 {
+                        frame.fill_rectangle(
+                            Point::new(x as f32 * w, y as f32 * h),
+                            Size::new(w, h),
+                            Color::from_rgba8(
+                                pixels[i],
+                                pixels[i + 1],
+                                pixels[i + 2],
+                                alpha as f32 / 255.0,
+                            ),
+                        );
+                    }
+                }
+            }
+        })]
+    }
+}
+fn tray_badge_icon(app: &App) -> &'static [u8] {
+    match &app.snapshot {
+        Some(snapshot) if app.snapshot_current => {
+            bitnet_desktop::tray::badge_icon(snapshot, app.english())
+        }
+        Some(_) => bitnet_desktop::tray::stale_badge_icon(),
+        None if app.connection_error.is_some() => bitnet_desktop::tray::stale_badge_icon(),
+        None => bitnet_desktop::tray::checking_badge_icon(),
+    }
 }
 
 impl App {
@@ -160,7 +268,22 @@ impl App {
                 msg,
             )
         };
+        let toolbar_icon = |icon: Glyph, title: &'static str, zh: f32, en: f32, msg| {
+            toolbar_control(
+                row![
+                    icon.icon(),
+                    text(title).size(12).wrapping(text::Wrapping::None)
+                ]
+                .spacing(4)
+                .align_y(alignment::Vertical::Center),
+                if self.english() { en } else { zh },
+                msg,
+            )
+        };
         let mut bar = row![
+            iced::widget::canvas(TrayBadge(tray_badge_icon(self)))
+                .width(20)
+                .height(20),
             label(
                 if preview_only() {
                     self.t("模拟", "Demo")
@@ -191,18 +314,37 @@ impl App {
                     ]
                     .spacing(4)
                     .align_y(alignment::Vertical::Center),
-                    88.,
+                    match (compact, self.english()) {
+                        (true, true) => 68.,
+                        (true, false) => 82.,
+                        (false, _) => 88.,
+                    },
                     Message::TogglePanel,
                 ));
             }
-            bar = bar.push(toolbar(
+            bar = bar.push(toolbar_icon(
                 if self.dashboard.back & 1 == 0 {
-                    self.t("设置", "Settings")
+                    Glyph::Settings
                 } else {
-                    self.t("返回", "Back")
+                    Glyph::Home
                 },
-                40.,
-                62.,
+                if self.dashboard.back & 1 == 0 {
+                    self.t(
+                        "转到设置页",
+                        if compact { "Settings" } else { "Open settings" },
+                    )
+                } else {
+                    self.t(
+                        "回到主面板",
+                        if compact {
+                            "Home"
+                        } else {
+                            "Back to main panel"
+                        },
+                    )
+                },
+                94.,
+                if compact { 74. } else { 132. },
                 Message::Turn(0),
             ));
         } else {
@@ -213,17 +355,21 @@ impl App {
                     60.,
                     Message::Navigate(Page::Service),
                 ))
-                .push(toolbar(
-                    self.t("设置", "Settings"),
-                    40.,
-                    62.,
+                .push(toolbar_icon(
+                    Glyph::Settings,
+                    self.t(
+                        "转到设置页",
+                        if compact { "Settings" } else { "Open settings" },
+                    ),
+                    96.,
+                    if compact { 74. } else { 132. },
                     Message::EditSetting(SettingsTab::General),
                 ));
         }
         bar = bar.push(toolbar(
             self.t("隐藏", "Hide"),
-            40.,
-            44.,
+            36.,
+            if compact && self.english() { 36. } else { 40. },
             Message::HideWindow,
         ));
         let body: Panel = match snap {
@@ -246,7 +392,8 @@ impl App {
                         ),
                         link(self.t("网络诊断", "Diagnostics"), Page::Diagnostics)
                     ]
-                    .spacing(6)
+                    .spacing(6),
+                    container(self.browser_detection_entry()).width(Length::Fill.max(230)),
                 ]
                 .spacing(12)
                 .align_x(alignment::Horizontal::Center),
@@ -256,7 +403,12 @@ impl App {
             Some(s) if first => self.onboarding(s),
             Some(s) if compact => self.tile(1, self.identity(s)),
             Some(s) => {
-                let side = |a, b| column![a, b].spacing(5).width(264).height(Length::Fill);
+                let side = |a, b| {
+                    column![a, b]
+                        .spacing(5)
+                        .width(SIDE_WIDTH)
+                        .height(Length::Fill)
+                };
                 let core = column![
                     self.tile(1, self.identity(s)),
                     self.tile(2, self.event_panel())
@@ -297,28 +449,43 @@ impl App {
     }
 
     fn tile<'a>(&'a self, bit: u8, front: Panel<'a>) -> Panel<'a> {
-        let body = if self.dashboard.back & bit == 0 {
+        let reversed = self.dashboard.back & bit != 0;
+        let body = if !reversed {
             front
         } else {
             self.reverse(bit, self.snapshot.as_ref().expect("dashboard snapshot"))
         };
-        let flip = button(Glyph::Flip.icon())
-            .on_press(Message::Turn(bit))
-            .padding(0)
-            .style(design::bare_button);
+        let flip = button(
+            (if reversed {
+                Glyph::FlipBack
+            } else {
+                Glyph::Flip
+            })
+            .icon(),
+        )
+        .on_press(Message::Turn(bit))
+        .padding(0)
+        .style(design::bare_button);
+        let flip = container(flip)
+            .padding(iced::Padding {
+                right: 7.,
+                bottom: 9.,
+                ..Default::default()
+            })
+            .align_right(Length::Fill)
+            .align_bottom(Length::Fill);
+        #[cfg(test)]
+        let flip = if bit == 16 {
+            flip.id(iced::widget::Id::new(ACCOUNT_FLIP_LAYOUT_ID))
+        } else {
+            flip
+        };
         let tile = stack![
             container(body)
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .clip(true),
-            container(flip)
-                .padding(iced::Padding {
-                    right: 7.,
-                    bottom: 9.,
-                    ..Default::default()
-                })
-                .align_right(Length::Fill)
-                .align_bottom(Length::Fill)
+            flip
         ]
         .into();
         self.reveal_tile(tile, bit)
@@ -367,7 +534,7 @@ impl App {
                         ]
                         .width(Length::Fill),
                         quick(
-                            self.t("修改", "Edit"),
+                            self.t("选择网卡", "Select adapter"),
                             Some(Message::Navigate(Page::Networks))
                         )
                     ]
@@ -379,14 +546,21 @@ impl App {
             .push(
                 container(
                     row![
-                        label("1", 14., design::accent),
-                        label(self.t("登录校园账号", "Campus account"), 13., design::text)
-                            .width(Length::Fill),
+                        column![
+                            row![
+                                label("1", 14., design::accent),
+                                label(self.t("登录校园账号", "Campus account"), 13., design::text),
+                            ]
+                            .spacing(8)
+                            .align_y(alignment::Vertical::Center),
+                            label("", 12., design::muted),
+                        ]
+                        .width(Length::Fill),
                         item(
                             self.t("登录", "Sign in"),
                             (!self.busy && ready).then_some(Message::OpenQuickLogin),
                             ready
-                        )
+                        ),
                     ]
                     .spacing(8)
                     .align_y(alignment::Vertical::Center),
@@ -604,7 +778,7 @@ impl App {
         let primary = if failed {
             link(self.t("管理账号", "Accounts"), Page::Accounts)
         } else if disconnected {
-            link(self.t("选择网卡", "Network"), Page::Networks)
+            link(self.t("选择网卡", "Select adapter"), Page::Networks)
         } else if degraded && (bad(&s.health.internet) || bad(&s.health.dns)) {
             item(
                 self.t("重新检测", "Recheck"),
@@ -635,6 +809,7 @@ impl App {
                 self.t("详情", "Details"),
                 Some(Message::Navigate(Page::Status))
             ),
+            quick(self.t("用量", "Usage"), Some(Message::Usage)),
             primary
         ]
         .spacing(5)
@@ -688,7 +863,10 @@ impl App {
         let mut cards = s
             .interfaces
             .iter()
-            .filter(|i| !networks::is_loopback(i))
+            .filter(|i| {
+                !networks::is_loopback(i)
+                    && (self.alternate_adapters || !networks::optional_adapter(s, i))
+            })
             .collect::<Vec<_>>();
         cards.sort_by_key(|i| {
             (
@@ -747,12 +925,11 @@ impl App {
                 .into()
             };
             body = body.push(column![
-                iced::widget::tooltip(
-                    label(&i.name, 13., design::text).width(Length::Fill),
-                    container(text(&i.name).size(13))
-                        .padding(5)
-                        .style(design::panel),
-                    iced::widget::tooltip::Position::Top
+                networks::adapter_name(
+                    &i.name,
+                    SIDE_WIDTH - 2. * (PANEL_BORDER + BODY_INSET),
+                    design::family_medium(),
+                    13.,
                 ),
                 row![
                     container(info).width(Length::Fill),
@@ -773,7 +950,7 @@ impl App {
             self.t("网卡", "Adapters"),
             body.into(),
             quick(
-                self.t("选择网卡与管理规则", "Adapters and rules"),
+                self.t("选择网卡", "Select adapter"),
                 Some(Message::Navigate(Page::Networks)),
             )
             .into(),
@@ -839,35 +1016,15 @@ impl App {
                     .first()
                     .map(|v| v.elapsed_ms),
             };
-            body = body.push(
-                row![
-                    label(name, 13., design::text).width(Length::Fill),
-                    label(
-                        timing.map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
-                        12.,
-                        design::muted
-                    )
-                    .align_x(alignment::Horizontal::Right)
-                    .width(68),
-                    Space::new().width(12),
-                    self.health_badge(
-                        health,
-                        detail,
-                        if *health == Health::Healthy {
-                            48.
-                        } else if self.english() {
-                            86.
-                        } else {
-                            64.
-                        }
-                    )
-                ]
-                .align_y(alignment::Vertical::Center),
-            );
+            body = body.push(probe_row(
+                name,
+                timing.map_or_else(|| "—".into(), |ms| format!("{ms} ms")),
+                self.health_badge(health, detail, probe_badge_width(health, self.english())),
+            ));
         }
         section(
             self.t("网络检测", "Network health"),
-            body.into(),
+            body.push(self.browser_detection_entry()).into(),
             quick(
                 self.t("诊断", "Diagnostics"),
                 Some(Message::Navigate(Page::Diagnostics)),
@@ -897,7 +1054,7 @@ impl App {
             let target = SavedAccountTarget::capture(s, &a.id);
             let action: Panel =
                 if selected && (active || s.session.auth != AuthState::Authenticated) {
-                    label(
+                    container(label(
                         if active {
                             self.t("当前", "Current")
                         } else {
@@ -905,7 +1062,8 @@ impl App {
                         },
                         12.,
                         design::success,
-                    )
+                    ))
+                    .padding([4, 8])
                     .into()
                 } else {
                     item(
@@ -921,7 +1079,7 @@ impl App {
                         name,
                         label(
                             if selected {
-                                self.t("默认账号", "Selected")
+                                self.t("当前账号", "Current")
                             } else if active {
                                 self.t("已登录", "Online")
                             } else {
@@ -959,14 +1117,16 @@ impl App {
             body.into(),
             row![
                 quick(
-                    self.t("添加账号", "Add"),
+                    self.t("添加校园账号", "Add account"),
                     (!self.busy && s.credential_store_available != Some(false))
                         .then_some(Message::AccountAdd)
-                ),
+                )
+                .clip(true),
                 quick(
-                    self.t("管理账号", "Manage"),
+                    self.t("管理账号", "Manage accounts"),
                     Some(Message::Navigate(Page::Accounts))
                 )
+                .clip(true)
             ]
             .spacing(6)
             .into(),
@@ -996,6 +1156,8 @@ impl App {
         .into()
     }
     fn event_panel(&self) -> Panel<'_> {
+        let capacity = self.recent_event_capacity();
+        let now = bitnet_core::now_secs();
         let mut body = column![].spacing(4);
         if self.dashboard.events.is_empty() {
             body = body.push(label(
@@ -1018,15 +1180,17 @@ impl App {
                 design::muted,
             ));
         }
-        for event in &self.dashboard.events {
+        for event in self.dashboard.events.iter().take(capacity) {
             let base = self.event_title(event);
             let title = match self.event_tag(event) {
                 Some(tag) if !base.contains(tag) => format!("{base} · {tag}"),
                 _ => base.to_owned(),
             };
-            let ink = event_ink(event);
+            let dot_ink = event_ink(event);
+            let stale = now.saturating_sub(event.at) >= 86400;
+            let ink = if stale { design::muted } else { dot_ink };
             let dot = if dashboard::abnormal(event) {
-                label("●", 10., ink)
+                label("●", 10., dot_ink)
             } else {
                 label("", 10., design::muted)
             };
@@ -1057,7 +1221,7 @@ impl App {
             .into(),
             body.into(),
             quick(
-                self.t("全部日志", "Open logs"),
+                self.t("软件日志", "Software log"),
                 Some(Message::Navigate(Page::Logs)),
             )
             .into(),
@@ -1067,7 +1231,16 @@ impl App {
 
     fn stats_panel(&self) -> Panel<'_> {
         let mut body = column![].spacing(7);
-        if let Some(stats) = &self.statistics {
+        if !self.supports_daily_statistics() {
+            body = body.push(label(
+                self.t(
+                    "更新后台后可查看今日统计",
+                    "Update the engine for daily statistics",
+                ),
+                12.,
+                design::muted,
+            ));
+        } else if let Some(stats) = &self.statistics {
             let metric = |v: u64, title, ink: Ink| {
                 column![
                     label(v.to_string(), 19., ink),
@@ -1077,14 +1250,14 @@ impl App {
             };
             body = body.push(row![
                 metric(
-                    stats.login_successes,
+                    stats.today_login_successes,
                     self.t("登录成功", "Sign-ins"),
                     design::success
                 ),
                 metric(
-                    stats.reconnects,
+                    stats.today_reconnects,
                     self.t("重连成功", "Reconnects"),
-                    if stats.reconnects > 0 {
+                    if stats.today_reconnects > 0 {
                         design::warning
                     } else {
                         design::text
@@ -1095,33 +1268,33 @@ impl App {
             for (name, value, warn) in [
                 (
                     self.t("登录失败", "Failures"),
-                    stats.login_failures.to_string(),
-                    stats.login_failures > 0,
+                    stats.today_login_failures.to_string(),
+                    stats.today_login_failures > 0,
                 ),
                 (
                     self.t("中断", "Interruptions"),
-                    stats.session_interruptions.to_string(),
-                    stats.session_interruptions > 0,
+                    stats.today_session_interruptions.to_string(),
+                    stats.today_session_interruptions > 0,
                 ),
                 (
                     self.t("网络异常", "Health anomalies"),
-                    stats.health_anomalies.to_string(),
-                    stats.health_anomalies > 0,
+                    stats.today_health_anomalies.to_string(),
+                    stats.today_health_anomalies > 0,
                 ),
                 (
                     self.t("累计在线", "Online time"),
-                    format_duration(stats.observed_online_seconds),
+                    format_duration(stats.today_observed_online_seconds),
                     false,
                 ),
             ] {
                 details = details.push(row![
-                    label(name, 12., design::muted),
-                    gap(),
+                    label(name, 12., design::muted).width(Length::Fill),
                     label(
                         value,
                         12.,
                         if warn { design::warning } else { design::text }
                     )
+                    .width(Length::Fill)
                 ]);
             }
             body = body.push(details);
@@ -1136,10 +1309,14 @@ impl App {
                 design::muted,
             ));
         }
-        let actions = quick(
-            self.t("统计详情", "Stats details"),
-            Some(Message::Navigate(Page::Statistics)),
-        );
+        let actions = row![
+            quick(
+                self.t("统计详情", "Stats details"),
+                Some(Message::Navigate(Page::Statistics)),
+            ),
+            quick(self.t("用量", "Usage"), Some(Message::Usage)),
+        ]
+        .spacing(5);
         section(
             if self.dashboard.stats_read.failed && self.statistics.is_some() {
                 self.t("运行统计 · 更新延迟", "Statistics · Delayed")
@@ -1157,6 +1334,9 @@ enum Glyph {
     Expand,
     Collapse,
     Flip,
+    FlipBack,
+    Settings,
+    Home,
 }
 impl Glyph {
     fn icon(self) -> Panel<'static> {
@@ -1180,7 +1360,7 @@ impl iced::widget::canvas::Program<Message> for Glyph {
         };
         let mut frame = Frame::new(renderer, bounds.size());
         let n = bounds.width.min(bounds.height);
-        let ink = if cursor.is_over(bounds) {
+        let ink = if matches!(self, Self::FlipBack) || cursor.is_over(bounds) {
             design::accent(theme)
         } else {
             design::muted(theme).scale_alpha(0.68)
@@ -1206,11 +1386,33 @@ impl iced::widget::canvas::Program<Message> for Glyph {
                         p.line_to(pt(x + 7. * dx, y + 7. * dy));
                     }
                 }
-                Self::Flip => {
+                Self::Flip | Self::FlipBack => {
                     for (x, y, d) in [(21., 8., 1.), (3., 16., -1.)] {
                         p.move_to(pt(x - 18. * d, y));
                         p.line_to(pt(x, y));
                         p.line_to(pt(x - 4. * d, y - 4. * d));
+                    }
+                }
+                Self::Settings => {
+                    for (y, knob) in [(6., 9.), (12., 15.), (18., 7.)] {
+                        p.move_to(pt(3., y));
+                        p.line_to(pt(21., y));
+                        p.move_to(pt(knob, y - 3.));
+                        p.line_to(pt(knob, y + 3.));
+                    }
+                }
+                Self::Home => {
+                    for (x, y, w, h) in [
+                        (3., 3., 7., 7.),
+                        (14., 3., 7., 7.),
+                        (3., 14., 7., 7.),
+                        (14., 14., 7., 7.),
+                    ] {
+                        p.move_to(pt(x, y));
+                        p.line_to(pt(x + w, y));
+                        p.line_to(pt(x + w, y + h));
+                        p.line_to(pt(x, y + h));
+                        p.line_to(pt(x, y));
                     }
                 }
             }

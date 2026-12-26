@@ -4,6 +4,51 @@ use bitnet_runtime::engine::fingerprint_for;
 use iced::widget::{column, mouse_area, row, tooltip};
 use std::time::Duration;
 
+/// Measure the unwrapped name with the same face and shaping as its label.
+/// A short adapter name must not cover the adjacent SSID on hover.
+pub(super) fn adapter_name(
+    name: &str,
+    width: f32,
+    font: Font,
+    size: f32,
+) -> Element<'static, Message> {
+    use iced::advanced::text::{self as paragraph, Paragraph};
+    type Para = <iced::Renderer as paragraph::Renderer>::Paragraph;
+    let natural = Para::with_text(paragraph::Text {
+        content: name,
+        bounds: Size::INFINITE,
+        size: iced::Pixels(size),
+        font,
+        line_height: paragraph::LineHeight::default(),
+        align_x: paragraph::Alignment::Left,
+        align_y: alignment::Vertical::Center,
+        shaping: paragraph::Shaping::default(),
+        wrapping: paragraph::Wrapping::None,
+        ellipsis: paragraph::Ellipsis::None,
+        hint_factor: None,
+    })
+    .min_width();
+    let label = text(name.to_owned())
+        .font(font)
+        .size(size)
+        .style(design::text_style(design::text))
+        .width(Length::Fixed(width))
+        .wrapping(text::Wrapping::None)
+        .ellipsis(text::Ellipsis::End);
+    if natural <= width {
+        return label.into();
+    }
+    tooltip(
+        label,
+        container(text(name.to_owned()).size(design::get().typography.meta)).padding(5),
+        tooltip::Position::Top,
+    )
+    .gap(design::get().space.xs)
+    .delay(Duration::from_millis(250))
+    .style(design::panel)
+    .into()
+}
+
 struct AdapterRow<'a> {
     interface: &'a NetworkInterface,
     ssid: Option<&'a str>,
@@ -34,8 +79,13 @@ fn observed_permission(
         snapshot.active_binding.clone()
     } else {
         interface.binding()
-    }?;
-    let fingerprint = fingerprint_for(&snapshot.settings.gateway, interface, &binding)?;
+    };
+    let active_trust = (active && snapshot.network_trusted).then_some(true);
+    let Some(fingerprint) = binding
+        .and_then(|binding| fingerprint_for(&snapshot.settings.gateway, interface, &binding))
+    else {
+        return active_trust;
+    };
     snapshot
         .settings
         .network_permissions
@@ -49,6 +99,7 @@ fn observed_permission(
                 .contains(&fingerprint)
                 .then_some(true)
         })
+        .or(active_trust)
 }
 
 fn adapter_rows<'a>(
@@ -141,45 +192,16 @@ fn fitted_text<'a>(value: impl ToString, size: f32) -> Element<'a, Message> {
 pub(super) fn section_label(section: NetworkSection, english: bool) -> &'static str {
     match (section, english) {
         (NetworkSection::Adapters, false) => "选择网卡",
-        (NetworkSection::Adapters, true) => "Adapters",
-        (NetworkSection::Profiles, false) => "认证环境",
-        (NetworkSection::Profiles, true) => "Profiles",
-        (NetworkSection::Rules, false) => "网络规则",
-        (NetworkSection::Rules, true) => "Rules",
+        (NetworkSection::Adapters, true) => "Select adapter",
+        (NetworkSection::Profiles, false) => "管理认证环境",
+        (NetworkSection::Profiles, true) => "Manage profiles",
+        (NetworkSection::Rules, false) => "管理网络规则",
+        (NetworkSection::Rules, true) => "Edit rules",
         (NetworkSection::RuleEditor, false) => "规则编辑",
         (NetworkSection::RuleEditor, true) => "Edit rule",
-        (NetworkSection::Ipv6, _) => "IPv6",
+        (NetworkSection::Ipv6, false) => "IPv6 管理",
+        (NetworkSection::Ipv6, true) => "IPv6 management",
     }
-}
-
-fn choice_mark<'a>(selected: bool, enabled: bool) -> Element<'a, Message> {
-    let ring = if selected {
-        design::accent
-    } else if enabled {
-        design::muted
-    } else {
-        design::line
-    };
-    container(
-        Space::new()
-            .width(Length::Fixed(11.0))
-            .height(Length::Fixed(11.0)),
-    )
-    .padding(0)
-    .style(move |theme| iced::widget::container::Style {
-        border: iced::Border {
-            color: ring(theme),
-            width: 1.0,
-            radius: 6.0.into(),
-        },
-        background: if selected {
-            Some(iced::Background::Color(design::accent(theme)))
-        } else {
-            None
-        },
-        ..iced::widget::container::Style::default()
-    })
-    .into()
 }
 
 pub(super) fn is_loopback(i: &bitnet_core::NetworkInterface) -> bool {
@@ -238,7 +260,7 @@ impl App {
             NetworkSection::Adapters => self.adapter_page(size),
             NetworkSection::Profiles => self.profile_page(size),
             NetworkSection::Rules => self.rule_page(size),
-            NetworkSection::RuleEditor => self.rule_editor(),
+            NetworkSection::RuleEditor => self.rule_editor(size.width),
             NetworkSection::Ipv6 => self.ipv6_page(size),
         }
     }
@@ -278,11 +300,11 @@ impl App {
 
     fn network_columns(&self, width: f32) -> (f32, f32, f32) {
         if self.english() && width < 700.0 {
-            (44.0, 60.0, 86.0)
+            (76.0, 60.0, 86.0)
         } else if self.english() {
-            (52.0, 72.0, 98.0)
+            (76.0, 72.0, 98.0)
         } else {
-            (44.0, 44.0, 64.0)
+            (64.0, 44.0, 64.0)
         }
     }
 
@@ -299,19 +321,11 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return card(text(self.t("尚未连接后台", "Engine disconnected"))).into();
         };
-        let saved = snapshot.settings.interface_id.as_deref();
-        let active = snapshot
-            .active_binding
-            .as_ref()
-            .map(|binding| binding.interface_id.as_str());
-        let mut interfaces: Vec<_> = snapshot.interfaces.iter().collect();
-        if !self.alternate_adapters {
-            interfaces.retain(|candidate| {
-                !is_alternate_adapter(candidate)
-                    || Some(candidate.id.as_str()) == saved
-                    || Some(candidate.id.as_str()) == active
-            });
-        }
+        let interfaces: Vec<_> = snapshot
+            .interfaces
+            .iter()
+            .filter(|i| self.alternate_adapters || !optional_adapter(snapshot, i))
+            .collect();
         let widths = self.network_columns(size.width);
         let (use_width, type_width, state_width) = widths;
         let name_width = (size.width
@@ -324,12 +338,22 @@ impl App {
             - self.trust_column_width())
         .clamp(160.0, 380.0);
         let header = row![
-            column_label(self.t("使用", "Use"), use_width),
+            button(
+                container(text(self.t("信任", "Trust")).size(d.typography.meta))
+                    .center_x(Length::Fill)
+            )
+            .width(self.trust_column_width())
+            .padding([1, 0])
+            .on_press_maybe(
+                (!self.enabling_automatic && !self.busy)
+                    .then_some(Message::EditSetting(SettingsTab::Trust))
+            )
+            .style(design::bare_button),
             column_label(self.t("类型", "Type"), type_width),
             column_label(self.t("状态", "State"), state_width),
             column_label_start(self.t("网卡", "Adapter"), name_width),
             column_label("DNS", d.networks.dns_width),
-            column_label(self.t("信任", "Trust"), self.trust_column_width()),
+            column_label(self.t("选择", "Select"), use_width),
             Space::new().width(Length::Fill),
         ]
         .spacing(d.space.sm)
@@ -441,24 +465,7 @@ impl App {
             None => item.name.clone(),
         };
         let dns = item.dns.first();
-        let name_text = tooltip(
-            container(
-                text(label.clone())
-                    .size(d.typography.body)
-                    .wrapping(text::Wrapping::None)
-                    .ellipsis(text::Ellipsis::End),
-            )
-            .width(Length::Shrink.max(name_width))
-            .clip(true),
-            container(text(label).size(d.typography.meta)).padding([d.space.xs, d.space.md]),
-            tooltip::Position::Top,
-        )
-        .gap(d.space.xs)
-        .delay(Duration::from_millis(250))
-        .style(design::panel);
-        let name = row![name_text]
-            .spacing(d.space.sm)
-            .align_y(alignment::Vertical::Center);
+        let name = adapter_name(&label, name_width, design::family(), d.typography.body);
         let state = badge_cell(
             if network.connected {
                 self.t("已连接", "Connected")
@@ -485,23 +492,43 @@ impl App {
             ),
             None => column_label("—", self.trust_column_width()),
         };
-        let chooser =
-            button(container(choice_mark(marked, selectable)).center_x(Length::Fill))
+        let action_width = use_width;
+        let chooser: Element<'_, Message> = if marked {
+            container(
+                text(if network.active {
+                    self.t("当前", "Current")
+                } else {
+                    self.t("已选", "Selected")
+                })
+                .size(12.)
+                .style(design::text_style(design::success)),
+            )
+            .width(Length::Fixed(action_width))
+            .align_x(alignment::Horizontal::Center)
+            .into()
+        } else {
+            let chooser =
+                button(
+                    container(
+                        text(self.t("选择", "Select"))
+                            .size(12.)
+                            .style(design::text_style(design::text)),
+                    )
+                    .center_x(Length::Fill),
+                )
                 .on_press_maybe(selectable.then(|| {
                     Message::InterfaceSelected(Some((item.id.clone(), item.ssid.clone())))
                 }))
                 .padding([3.0, 0.0])
-                .width(Length::Fixed(use_width))
-                .style(|theme, status| iced::widget::button::Style {
-                    border: iced::Border::default(),
-                    ..design::bare_button(theme, status)
-                });
-        let chooser: Element<'_, Message> = if selectable {
-            chooser.into()
-        } else {
-            mouse_area(chooser)
-                .interaction(mouse::Interaction::NotAllowed)
-                .into()
+                .width(Length::Fixed(action_width))
+                .style(design::bare_button);
+            if selectable {
+                chooser.into()
+            } else {
+                mouse_area(chooser)
+                    .interaction(mouse::Interaction::NotAllowed)
+                    .into()
+            }
         };
         let kind = badge_cell(
             if virtual_adapter {
@@ -513,28 +540,17 @@ impl App {
             type_width,
         );
         let cells: Element<'_, Message> = if self.compact_dashboard() {
-            column![
-                row![chooser, name].align_y(alignment::Vertical::Center),
-                row![kind, state, trust].spacing(4),
-                row![
-                    text("DNS")
-                        .size(12)
-                        .style(design::text_style(design::muted)),
-                    ip_chip(
-                        &dns.map_or_else(|| "—".to_owned(), ToString::to_string),
-                        self.address_visible()
-                    )
-                ]
-                .spacing(6)
-                .align_y(alignment::Vertical::Center)
-                .wrap(),
-            ]
+            container(
+                row![name, chooser]
+                    .width(Length::Fill)
+                    .align_y(alignment::Vertical::Center),
+            )
+            .width(Length::Fill)
             .padding(6)
-            .spacing(4)
             .into()
         } else {
             row![
-                chooser,
+                trust,
                 kind,
                 state,
                 container(name)
@@ -548,7 +564,7 @@ impl App {
                 ))
                 .width(Length::Fixed(d.networks.dns_width))
                 .align_x(alignment::Horizontal::Center),
-                trust,
+                chooser,
                 Space::new().width(Length::Fill),
             ]
             .spacing(d.space.sm)
@@ -607,17 +623,9 @@ impl App {
                     row![
                         column![
                             fitted_text(&profile.name, 16.0),
-                            row![
-                                fitted_text(summary, 12.0),
-                                container(ip_chip(
-                                    &profile.gateway.base_url,
-                                    self.address_visible()
-                                ))
-                                .width(Length::Fixed(d.networks.dns_width))
-                                .clip(true),
-                            ]
-                            .spacing(d.space.sm)
-                            .align_y(alignment::Vertical::Center),
+                            row![fitted_text(summary, 12.0),]
+                                .spacing(d.space.sm)
+                                .align_y(alignment::Vertical::Center),
                         ]
                         .spacing(3)
                         .width(Length::Fill),
@@ -707,8 +715,8 @@ impl App {
                 .any(|item| item == "simulation")
         {
             self.t(
-                "模拟模式下不能更改网卡 IPv6 设置，这里只显示当前状态；这类开关只在真实 Windows 会话里可用。",
-                "Adapter IPv6 settings cannot be changed in simulation mode; this page only shows the current state. These switches work in a real Windows session.",
+                "模拟模式仅显示网卡状态。请在 Windows 实际会话中更改 IPv6 设置。",
+                "Simulation shows adapter status only. Use a Windows session to change IPv6 settings.",
             )
         } else {
             self.t(
@@ -865,6 +873,7 @@ impl App {
             entries = entries.push(text(self.t("还没有网络规则", "No network rules")));
         }
         column![
+            entries,
             row![
                 button(self.t("添加规则", "Add rule"))
                     .on_press_maybe(enabled.then_some(Message::BeginRule)),
@@ -876,7 +885,6 @@ impl App {
             ]
             .spacing(9)
             .align_y(alignment::Vertical::Center),
-            entries,
             self.page_controls(rules.len(), range, capacity, Message::NetworkPage),
         ]
         .spacing(9)
@@ -943,8 +951,7 @@ impl App {
         .into()
     }
 
-    fn rule_editor(&self) -> Element<'_, Message> {
-        let editing = self.rule.index.is_some();
+    fn rule_editor(&self, width: f32) -> Element<'_, Message> {
         let enabled = self.snapshot_current && !self.busy;
         let account_options: Vec<String> =
             self.snapshot.as_ref().map_or_else(Vec::new, |snapshot| {
@@ -960,92 +967,97 @@ impl App {
                 .and_then(|snapshot| snapshot.accounts.iter().find(|account| &account.id == id))
                 .map_or_else(|| id.clone(), super::account_label)
         };
-        card(
+        let ignore = checkbox(self.rule.ignore)
+            .label(self.t("忽略此网络", "Ignore this network"))
+            .text_size(12)
+            .on_toggle(Message::RuleIgnoreChanged);
+        let accounts = pick_list(
+            account_options
+                .iter()
+                .find(|id| *id == &self.rule.account_id)
+                .cloned(),
+            account_options,
+            account_label,
+        )
+        .placeholder(self.t("选择已保存账号", "Choose saved account"))
+        .text_size(12)
+        .width(158)
+        .on_select(Message::RuleAccountChanged)
+        .style(design::picker);
+        let buttons = row![
+            button(self.t("取消", "Cancel"))
+                .on_press(Message::RuleCancel)
+                .style(action_style),
+            button(self.t("保存规则", "Save rule"))
+                .on_press_maybe(enabled.then_some(Message::RuleSave)),
+        ]
+        .spacing(8);
+        let controls: Element<'_, Message> = if width < 490. {
             column![
-                text(if editing {
-                    self.t("编辑规则", "Edit rule")
-                } else {
-                    self.t("添加规则", "Add rule")
-                })
-                .size(18),
-                row![
-                    super::input(self.t("规则名称", "Rule name"), &self.rule.name)
-                        .on_input(Message::RuleNameChanged),
-                    super::input(self.t("优先级", "Priority"), &self.rule.priority)
-                        .on_input(Message::RulePriorityChanged)
-                        .width(125),
-                ]
-                .spacing(8),
-                row![
-                    super::input(
-                        self.t("网卡 ID（可空）", "Adapter ID (optional)"),
-                        &self.rule.interface_id
-                    )
-                    .on_input(Message::RuleInterfaceChanged),
-                    super::input("SSID", &self.rule.ssid).on_input(Message::RuleSsidChanged),
-                ]
-                .spacing(8),
-                row![
-                    super::input(
-                        self.t("网关 IPv4（可空）", "Gateway IPv4 (optional)"),
-                        &self.rule.gateway
-                    )
-                    .on_input(Message::RuleGatewayChanged),
-                    super::input(
-                        self.t("账号 ID（可空）", "Account ID (optional)"),
-                        &self.rule.account_id
-                    )
-                    .on_input(Message::RuleAccountChanged),
-                ]
-                .spacing(8),
-                row![
-                    checkbox(self.rule.ignore)
-                        .label(self.t("忽略此网络", "Ignore this network"))
-                        .on_toggle(Message::RuleIgnoreChanged),
-                    pick_list(
-                        account_options
-                            .iter()
-                            .find(|id| *id == &self.rule.account_id)
-                            .cloned(),
-                        account_options,
-                        account_label,
-                    )
-                    .placeholder(self.t("选择已保存账号", "Choose saved account"))
-                    .on_select(Message::RuleAccountChanged)
-                    .style(design::picker),
-                ]
+                ignore,
+                accounts,
+                container(buttons).align_right(Length::Fill)
+            ]
+            .spacing(6)
+            .into()
+        } else {
+            row![ignore, accounts, Space::new().width(Length::Fill), buttons]
                 .spacing(8)
                 .align_y(alignment::Vertical::Center)
-                .wrap(),
-                row![
-                    button(self.t("保存规则", "Save rule"))
-                        .on_press_maybe(enabled.then_some(Message::RuleSave)),
-                    button(self.t("取消", "Cancel"))
-                        .on_press(Message::RuleCancel)
-                        .style(action_style),
-                ]
-                .spacing(8),
+                .into()
+        };
+        column![
+            row![
+                super::input(self.t("规则名称", "Rule name"), &self.rule.name)
+                    .on_input(Message::RuleNameChanged),
+                super::input(self.t("优先级", "Priority"), &self.rule.priority)
+                    .on_input(Message::RulePriorityChanged)
+                    .width(125),
             ]
-            .spacing(7),
-        )
+            .spacing(8),
+            row![
+                super::input(
+                    self.t("网卡 ID（可空）", "Adapter ID (optional)"),
+                    &self.rule.interface_id
+                )
+                .on_input(Message::RuleInterfaceChanged),
+                super::input("SSID", &self.rule.ssid).on_input(Message::RuleSsidChanged),
+            ]
+            .spacing(8),
+            row![
+                super::input(
+                    self.t("网关 IPv4（可空）", "Gateway IPv4 (optional)"),
+                    &self.rule.gateway
+                )
+                .on_input(Message::RuleGatewayChanged),
+                super::input(
+                    self.t("账号 ID（可空）", "Account ID (optional)"),
+                    &self.rule.account_id
+                )
+                .on_input(Message::RuleAccountChanged),
+            ]
+            .spacing(8),
+            controls,
+        ]
+        .spacing(7)
         .into()
     }
 }
 
+pub(super) fn optional_adapter(snapshot: &Snapshot, adapter: &NetworkInterface) -> bool {
+    is_alternate_adapter(adapter)
+        && snapshot.settings.interface_id.as_ref() != Some(&adapter.id)
+        && snapshot
+            .active_binding
+            .as_ref()
+            .is_none_or(|binding| binding.interface_id != adapter.id)
+}
+
 pub(super) fn alternate_count(snapshot: &Snapshot) -> usize {
-    let saved = snapshot.settings.interface_id.as_deref();
-    let active = snapshot
-        .active_binding
-        .as_ref()
-        .map(|binding| binding.interface_id.as_str());
     snapshot
         .interfaces
         .iter()
-        .filter(|adapter| {
-            is_alternate_adapter(adapter)
-                && Some(adapter.id.as_str()) != saved
-                && Some(adapter.id.as_str()) != active
-        })
+        .filter(|i| optional_adapter(snapshot, i))
         .count()
 }
 

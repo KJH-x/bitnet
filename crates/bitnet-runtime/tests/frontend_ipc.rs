@@ -81,7 +81,9 @@ async fn frontend_isolates_status_observation_and_paged_history() {
     ));
     let busy_at = Instant::now();
     answer(first, Err(AppError::new(ErrorCode::Busy, "busy")));
-    for (top, size) in [(100, 40), (60, 40), (20, 20)] {
+    // The server splits the requested 40-row page at a byte boundary
+    // and splits a final short request as well.
+    for (top, requested, size) in [(100, 40, 26), (74, 40, 40), (34, 34, 20), (14, 14, 14)] {
         let request = timeout(Duration::from_secs(4), rx.recv())
             .await
             .unwrap()
@@ -90,7 +92,7 @@ async fn frontend_isolates_status_observation_and_paged_history() {
         match request.request.command {
             Command::History { limit } => assert_eq!((top, limit), (100, 40)),
             Command::HistoryBefore { before_id, limit } => {
-                assert_eq!((before_id, limit), (top + 1, size))
+                assert_eq!((before_id, limit), (top + 1, requested))
             }
             _ => panic!("unexpected command"),
         }
