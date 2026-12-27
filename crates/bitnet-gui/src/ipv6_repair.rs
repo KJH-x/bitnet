@@ -211,25 +211,13 @@ impl ProbeContext {
         } else {
             self.probe().await
         };
-        let snapshot = match self.snapshot {
-            Some(mut snapshot) => {
-                snapshot.settings.ipv6_targets = self.settings.ipv6_targets.clone();
-                snapshot.settings.request_timeout_secs = self.settings.timeout_secs;
-                Some(snapshot)
-            }
-            None if self.settings != ProbeSettings::from(&Settings::default()) => {
-                let mut snapshot = Snapshot::new(Scope::User);
-                snapshot.settings = self.settings.settings();
-                Some(snapshot)
-            }
-            None => None,
-        };
-        diagnostics::collect_with_ipv6(
-            snapshot,
+        diagnostics::collect_with_probe_settings(
+            self.snapshot,
             self.english,
             self.simulation,
             Some(health),
             selected,
+            Some((self.settings.ipv6_targets, self.settings.timeout_secs)),
         )
         .await
     }
@@ -286,6 +274,9 @@ impl Ipv6Repair {
         self.finished_at = None;
         self.last_target = None;
         self.attempted = None;
+        self.active = None;
+        self.result = None;
+        self.before = None;
         self.acknowledged = None;
         self.show_evidence = false;
     }
@@ -389,7 +380,6 @@ impl App {
         if stack_reset {
             let prior = self.ipv6_repair.attempted.as_ref()?.ipv6_target()?;
             return (cfg!(windows)
-                && self.show_advanced
                 && report.local_stack_suspected
                 && report.target.as_ref() == Some(prior)
                 && matches!(
@@ -764,6 +754,24 @@ mod tests {
         fs,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    #[tokio::test]
+    async fn offline_recheck_with_saved_targets_keeps_engine_disconnected() {
+        let context = ProbeContext {
+            settings: ProbeSettings {
+                ipv6_targets: vec!["https://[2001:db8::1]/".into()],
+                timeout_secs: 9,
+            },
+            snapshot: None,
+            english: false,
+            simulation: true,
+        };
+        let report = context.report(None, false).await;
+        assert_eq!(
+            report.versions,
+            format!("客户端 {} · 后台未连接", bitnet_core::APP_VERSION)
+        );
+    }
 
     const RESET: &str = "reset-2468-1700000000000-0";
     const OTHER_RESET: &str = "reset-2468-1700000000001-0";

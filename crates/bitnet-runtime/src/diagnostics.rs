@@ -1,6 +1,6 @@
 //! On-demand diagnostics in the interactive user's context.
 use bitnet_core::{
-    AppError, AuthState, ErrorCode, Health, HealthStatus, Scope, Settings, Snapshot,
+    AppError, AuthState, ErrorCode, Health, HealthStatus, Scope, Settings, Snapshot, APP_VERSION,
 };
 use futures_util::{stream, StreamExt};
 use serde::Deserialize;
@@ -17,7 +17,11 @@ type Rows = Vec<Vec<String>>;
 
 #[path = "diagnostics_ipv6.rs"]
 mod ipv6;
-pub use ipv6::{Ipv6Assessment, Ipv6Outcome, Ipv6RepairAdapter, Ipv6RepairKind};
+pub(crate) use ipv6::probe_result;
+pub use ipv6::{
+    ipv6_probe_label, ipv6_read_progress, Ipv6Assessment, Ipv6Outcome, Ipv6RepairAdapter,
+    Ipv6RepairKind,
+};
 
 const DNS_NAME: &str = "www.bit.edu.cn";
 const CAMPUS_DNS: [Ipv4Addr; 2] = [Ipv4Addr::new(10, 0, 32, 32), Ipv4Addr::new(10, 0, 32, 33)];
@@ -35,8 +39,12 @@ const OUTPUT_LIMIT: usize = 512 * 1024;
 
 #[derive(Debug, Clone)]
 pub struct Report {
+    pub title: &'static str,
+    pub versions: String,
+    pub sections: Vec<Section>,
     pub checked_at: u64,
     pub findings: Vec<String>,
+    pub summary: Vec<(String, String)>,
     pub text: String,
     pub ipv6: Ipv6Assessment,
     html: String,
@@ -56,6 +64,8 @@ struct NativeEvidence {
     reachability: Rows,
     controllers: Rows,
     unavailable: Vec<String>,
+    #[cfg(windows)]
+    partial: bool,
     ipv6: ipv6::NativeIpv6,
 }
 
@@ -96,7 +106,26 @@ pub async fn collect_with_ipv6(
     fresh_health: Option<HealthStatus>,
     selected: Option<crate::maintenance::InterfaceTarget>,
 ) -> Report {
+    collect_with_probe_settings(snapshot, english, simulation, fresh_health, selected, None).await
+}
+
+/// Rechecks can reuse saved probe settings even without a connected engine.
+pub async fn collect_with_probe_settings(
+    snapshot: Option<Snapshot>,
+    english: bool,
+    simulation: bool,
+    fresh_health: Option<HealthStatus>,
+    selected: Option<crate::maintenance::InterfaceTarget>,
+    probe_settings: Option<(Vec<String>, u64)>,
+) -> Report {
+    // The local fallback snapshot carries the client's version and user scope.
+    // Only an actual IPC snapshot identifies the connected engine.
+    let engine_scope = snapshot.as_ref().map(|s| s.scope);
     let mut snapshot = snapshot.unwrap_or_else(|| Snapshot::new(Scope::User));
+    if let Some((targets, timeout)) = probe_settings {
+        snapshot.settings.ipv6_targets = targets;
+        snapshot.settings.request_timeout_secs = timeout;
+    }
     let checked_at = bitnet_core::now_secs();
     let simulation = simulation
         || snapshot
@@ -104,8 +133,9 @@ pub async fn collect_with_ipv6(
             .iter()
             .any(|item| item == "simulation");
     let fresh = match fresh_health {
-        Some(health) if !simulation => health,
-        _ => probe_ipv6_locally(&snapshot.settings, simulation).await,
+        _ if simulation => snapshot.health.clone(),
+        Some(health) => health,
+        None => probe_ipv6_locally(&snapshot.settings, false).await,
     };
     let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = if simulation {
         (
@@ -119,14 +149,22 @@ pub async fn collect_with_ipv6(
     } else {
         let destinations = ipv6::route_targets(&fresh);
         let native = tokio::task::spawn_blocking(move || native_evidence(&destinations, None));
-        let (native, dns, probes, reference, repeated_dns_failure, campus_icmp) = tokio::join!(
+        let interface = snapshot.active_binding.as_ref().and_then(|bound| {
+            snapshot
+                .interfaces
+                .iter()
+                .find(|i| i.index == bound.interface_index)
+        });
+        let (native, dns, probes, reference, repeated_dns_failure, campus_icmp, web) = tokio::join!(
             native,
             check_dns(&snapshot),
             check_targets(),
             ipv6::reference_probe(&fresh, &snapshot.settings),
             ipv6::confirm_dns_failure(&fresh, &snapshot.settings),
             campus_icmp(english),
+            crate::health_probe::run_web(&snapshot.settings, interface),
         );
+        snapshot.health = web;
         (
             native.unwrap_or_else(|_| NativeEvidence {
                 unavailable: vec!["operating-system evidence".into()],
@@ -153,7 +191,7 @@ pub async fn collect_with_ipv6(
         } else {
             None
         };
-    let ipv6 = ipv6::assess(
+    let mut ipv6 = ipv6::assess(
         &native.ipv6,
         fresh,
         selected.as_ref(),
@@ -162,6 +200,7 @@ pub async fn collect_with_ipv6(
         repeated_dns_failure,
         english,
     );
+    ipv6.add_probe_results(&snapshot.settings, english);
     let mut ipv6_rows = ipv6::evidence_rows(&native.ipv6, &ipv6.health, &reference);
     if let Some(resampled) = &resampled {
         ipv6_rows.extend(ipv6::resample_rows(&resampled.ipv6));
@@ -175,6 +214,7 @@ pub async fn collect_with_ipv6(
     snapshot.health.ipv6_probes = ipv6.health.ipv6_probes.clone();
     render(
         snapshot,
+        engine_scope,
         native,
         ReportRows {
             dns,
@@ -227,6 +267,18 @@ pub async fn open_in_browser(
     .map_err(|_| failure())?
 }
 
+/// Open the engine's log directory in the user's desktop file manager.
+pub async fn open_log_folder(scope: bitnet_core::Scope) -> bool {
+    tokio::task::spawn_blocking(move || {
+        let Ok(paths) = bitnet_platform::paths(scope) else {
+            return false;
+        };
+        paths.log_dir.is_dir() && paths.log_dir.to_str().is_some_and(launch_browser)
+    })
+    .await
+    .unwrap_or(false)
+}
+
 #[cfg(windows)]
 pub(super) fn launch_browser(uri: &str) -> bool {
     use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -260,6 +312,7 @@ pub(super) fn launch_browser(uri: &str) -> bool {
         .is_ok_and(|status| status.success())
 }
 
+#[cfg(unix)]
 fn capture(program: &Path, args: &[&str], timeout: Duration) -> Option<String> {
     capture_result(program, args, timeout)
         .and_then(|(ok, output)| (ok == Some(true)).then_some(output))
@@ -434,12 +487,12 @@ fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> Nativ
     let command = format!(
         "& ([ScriptBlock]::Create([Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('{encoded}'))))"
     );
-    std::env::var_os("SystemRoot")
+    let result = std::env::var_os("SystemRoot")
         .map(std::path::PathBuf::from)
         .map(|root| root.join("System32/WindowsPowerShell/v1.0/powershell.exe"))
         .filter(|path| path.is_absolute())
         .and_then(|path| {
-            capture(
+            capture_result(
                 &path,
                 &[
                     "-NoLogo",
@@ -450,14 +503,46 @@ fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> Nativ
                 ],
                 Duration::from_secs(18),
             )
-        })
-        .and_then(|output| serde_json::from_str(output.trim()).ok())
-        .unwrap_or_else(|| NativeEvidence {
-            unavailable: vec![
-                "Windows adapters, routes, proxy settings, processes and sockets".into(),
-            ],
-            ..NativeEvidence::default()
-        })
+        });
+    windows_output(result)
+}
+
+#[cfg(windows)]
+fn windows_output(result: Option<(Option<bool>, String)>) -> NativeEvidence {
+    let Some((exit, output)) = result else {
+        return NativeEvidence {
+            unavailable: vec!["Windows PowerShell: launch, capture or output size error".into()],
+            ..Default::default()
+        };
+    };
+    let mut reason = match exit {
+        None => "Windows PowerShell: 18 s timeout",
+        Some(false) => "Windows PowerShell: execution failed",
+        Some(true) => "Windows PowerShell: invalid or incomplete JSON",
+    }
+    .to_owned();
+    for line in output.lines().rev().filter(|line| !line.trim().is_empty()) {
+        match serde_json::from_str::<NativeEvidence>(line.trim().trim_start_matches('\u{feff}')) {
+            Ok(mut data) => {
+                if data.partial {
+                    data.unavailable
+                        .push(format!("TCP / UDP / ICMP · {reason}"));
+                }
+                return data;
+            }
+            Err(err) if exit == Some(true) => {
+                reason = format!(
+                    "Windows PowerShell: invalid JSON at column {}",
+                    err.column()
+                );
+            }
+            Err(_) => {}
+        }
+    }
+    NativeEvidence {
+        unavailable: vec![reason],
+        ..Default::default()
+    }
 }
 
 #[cfg(unix)]
@@ -923,11 +1008,12 @@ async fn read_controller_chains(controllers: &Rows) -> Rows {
         .collect()
 }
 
-struct Section {
+#[derive(Debug, Clone)]
+pub struct Section {
     id: &'static str,
-    title: &'static str,
-    columns: &'static [&'static str],
-    rows: Rows,
+    pub title: &'static str,
+    pub columns: &'static [&'static str],
+    pub rows: Rows,
 }
 
 fn snapshot_adapters(snapshot: &Snapshot) -> Rows {
@@ -974,6 +1060,7 @@ fn snapshot_adapters(snapshot: &Snapshot) -> Rows {
 
 fn render(
     snapshot: Snapshot,
+    engine_scope: Option<Scope>,
     mut native: NativeEvidence,
     ReportRows {
         dns,
@@ -998,12 +1085,107 @@ fn render(
             .into(),
         );
     }
-    if !simulation {
-        findings.push(format!(
-            "IPv6 · {} · {}",
-            ipv6.outcome.label(english),
-            ipv6.summary
-        ));
+    let health = &snapshot.health;
+    let interface = snapshot.active_binding.as_ref().and_then(|bound| {
+        snapshot
+            .interfaces
+            .iter()
+            .find(|i| i.index == bound.interface_index)
+    });
+    let auth = match snapshot.session.auth {
+        AuthState::Authenticated => translate("已登录", "Signed in"),
+        AuthState::Unauthenticated => translate("未登录", "Signed out"),
+        _ => translate("未确认", "Unconfirmed"),
+    };
+    let mut summary = vec![(
+        translate("校园网认证", "Campus sign-in").to_owned(),
+        interface.map_or_else(
+            || auth.into(),
+            |i| format!("{auth} · {} (#{})", i.name, i.index),
+        ),
+    )];
+    let web = crate::health_probe::web_results(&snapshot.settings, health, english);
+    let passed = health
+        .health_probes
+        .iter()
+        .filter(|p| p.outcome == bitnet_core::ProbeOutcome::Match)
+        .count();
+    let total = health.health_probes.len();
+    let site_label = translate("互联网", "Internet");
+    summary.push((
+        if total == 0 {
+            site_label.into()
+        } else {
+            format!("{site_label} · {passed}/{total}")
+        },
+        if total == 0 {
+            translate("未执行站点检测", "No site checks ran").into()
+        } else {
+            web.join("\n")
+        },
+    ));
+    summary.push((
+        translate("系统 DNS", "System DNS").into(),
+        match &health.dns_probe {
+            Some(dns) => format!(
+                "{} · {} · {} {}",
+                dns.host,
+                crate::health_probe::dns_result(dns, english),
+                dns.addresses,
+                translate(
+                    "个地址",
+                    if dns.addresses == 1 {
+                        "address"
+                    } else {
+                        "addresses"
+                    }
+                )
+            ),
+            None => translate("未执行", "Not run").into(),
+        },
+    ));
+    summary.push((
+        format!("IPv6 · {}", ipv6.outcome.label(english)),
+        ipv6.summary.clone(),
+    ));
+    if health.internet == Health::Degraded {
+        use bitnet_core::ProbeOutcome;
+        let web = &health.health_probes;
+        let advice = if web
+            .iter()
+            .any(|p| p.status.is_some_and(|code| (300..400).contains(&code)))
+        {
+            translate(
+                "检测请求被重定向。请检查浏览器是否跳转到登录页，以及代理是否改写了请求。",
+                "A site redirected the request. Check for a sign-in page or a proxy redirect.",
+            )
+        } else if web.iter().any(|p| {
+            matches!(
+                p.outcome,
+                ProbeOutcome::UnexpectedBody | ProbeOutcome::BodyLimit
+            )
+        }) {
+            translate(
+                "已收到网页，内容与检测规则不符。请核对检测地址和正文匹配条件。",
+                "The page content did not match. Review the URL and body matching rule.",
+            )
+        } else if health.dns == Health::Degraded {
+            translate(
+                "系统域名解析异常。请对照报告中各 DNS 服务器的查询结果。",
+                "System DNS failed. Compare the individual resolver results in the report.",
+            )
+        } else if !web.is_empty() && web.iter().all(|p| p.outcome == ProbeOutcome::Timeout) {
+            translate(
+                "所有站点均超时。请核对出口网卡、代理分流和站点响应时间。",
+                "All sites timed out. Check the outbound adapter, proxy rules and site latency.",
+            )
+        } else {
+            translate(
+                "外网检测未通过。请核对站点响应与检测规则。",
+                "Site checks failed. Compare the responses with the configured rules.",
+            )
+        };
+        findings.push(advice.into());
     }
     if snapshot.active_binding.is_none() {
         findings.push(
@@ -1070,29 +1252,27 @@ fn render(
             ]
         }));
     let ipv6_status = snapshot.health.observed_ipv6_status();
-    for detail in [
-        snapshot.health.internet_detail.as_ref(),
-        snapshot.health.dns_detail.as_ref(),
-        snapshot.health.ipv6_detail.as_ref().filter(|_| {
-            ipv6_status == snapshot.health.ipv6_status
-                && ipv6_status != bitnet_core::Ipv6Status::Normal
-        }),
-    ] {
-        if let Some(detail) = detail.filter(|text| !text.is_empty()) {
-            findings.push(detail.clone());
-        }
+    if let Some(detail) = &snapshot.health.dns_detail {
+        findings.push(detail.clone());
     }
     if !native.unavailable.is_empty() {
-        findings.push(
-            translate(
-                "有些系统证据无法读取。",
-                "Some operating-system evidence was unavailable.",
-            )
-            .into(),
-        );
-    }
-    if findings.is_empty() {
-        findings.push(translate("未发现需要处理的问题。", "No issues were found.").into());
+        for source in &native.unavailable {
+            let label = match (english, source.as_str()) {
+                (false, "TCP / UDP / ICMP · Windows PowerShell: 18 s timeout") => {
+                    "连接列表和 ICMP 采集超过 18 秒。网卡和路由已保留。"
+                }
+                (false, "Windows PowerShell: 18 s timeout") => {
+                    "Windows 网络信息采集超过 18 秒。网卡信息取自后台快照。"
+                }
+                (false, "TCP sockets") => "系统未返回完整的 TCP 连接列表。",
+                (false, "adapters") => "系统未返回网卡列表。",
+                _ => source,
+            };
+            findings.push(format!(
+                "{} · {label}",
+                translate("采集未完成", "Incomplete collection")
+            ));
+        }
     }
 
     let mut checks = vec![
@@ -1131,34 +1311,16 @@ fn render(
         ]
     }));
     checks.extend(snapshot.health.ipv6_probes.iter().map(|probe| {
-        let result = if probe.literal_https_reachable {
-            translate(
-                "公网 IPv6 直连成功",
-                "Direct public IPv6 connection succeeded",
-            )
-            .to_owned()
-        } else if probe.non_public_target {
-            translate("检测地址不可用", "Probe address unavailable").to_owned()
-        } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
-            translate("站点回显 IPv4", "Site reported IPv4").to_owned()
-        } else {
-            probe
-                .outcome
-                .map_or_else(|| "—".into(), |value| format!("{value:?}"))
-        };
         vec![
             format!("IPv6 {:?} #{}", probe.kind, probe.target),
             format!(
-                "{result} · status {} · address {} · {}/{} connections · {} ms",
-                probe
-                    .status
-                    .map_or_else(|| "—".into(), |value| value.to_string()),
+                "{} · address {} · {}/{} connections",
+                probe_result(probe, english),
                 probe
                     .reported_address
                     .map_or_else(|| "—".into(), |ip| ip.to_string()),
                 probe.succeeded,
                 probe.attempted,
-                probe.elapsed_ms,
             ),
         ]
     }));
@@ -1195,6 +1357,19 @@ fn render(
     let relationship_count = native.relations.len();
     let socket_count = native.sockets.len();
     let sections = [
+        Section {
+            id: "summary",
+            title: translate("本次检测", "Current checks"),
+            columns: if english {
+                &["Check", "Observation"]
+            } else {
+                &["检测项", "实测结果"]
+            },
+            rows: summary
+                .iter()
+                .map(|(name, value)| vec![name.clone(), value.replace('\n', " · ")])
+                .collect(),
+        },
         Section {
             id: "campus",
             title: translate("校园认证路径", "Campus authentication path"),
@@ -1378,17 +1553,45 @@ fn render(
         },
     ];
     let title = translate("BitNet 网络诊断", "BitNet network diagnostics");
+    let mut versions = format!("{} {APP_VERSION} · ", translate("客户端", "Client"));
+    match engine_scope {
+        None => versions.push_str(translate("后台未连接", "Engine disconnected")),
+        Some(scope) => {
+            let label = match scope {
+                Scope::User => translate("个人后台", "Personal engine"),
+                Scope::System => translate("系统后台", "System engine"),
+            };
+            let version = snapshot.app_version.trim();
+            if version.is_empty() {
+                let _ = write!(
+                    versions,
+                    "{label} {}",
+                    translate("版本未知", "version unknown")
+                );
+            } else {
+                let _ = write!(versions, "{label} {version}");
+                if version != APP_VERSION {
+                    findings.push(
+                        translate(
+                            "客户端与后台版本不一致，建议将两者更新到同一版本。",
+                            "Client and engine versions differ. Update both to the same version.",
+                        )
+                        .into(),
+                    );
+                }
+            }
+        }
+    }
     let timestamp = bitnet_core::now_secs();
     let time_label = translate("检测时间", "Checked");
     let generated_label = translate("报告生成时间", "Generated");
     let mut plain = format!(
-        "{title} · {}\n{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)\n",
-        snapshot.app_version
+        "{title}\n{versions}\n{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)\n"
     );
     let mut html = format!(
-        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>BitNet {} · {time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)</p><ul>",
+        "<!doctype html><html lang=\"{}\"><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width,initial-scale=1\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; style-src 'unsafe-inline'\"><title>{title}</title><style>{STYLE}</style><main><h1>{title}</h1><p>{}</p><p>{time_label} {checked_at} · {generated_label} {timestamp} (Unix UTC)</p><ul>",
         if english { "en" } else { "zh-CN" },
-        escaped(&snapshot.app_version),
+        escaped(&versions),
     );
     for finding in &findings {
         let _ = writeln!(plain, "- {finding}");
@@ -1441,7 +1644,7 @@ fn render(
             translate("套接字", "Sockets"), translate("进程及网卡关联", "Process and adapter relationships"), translate("代理转发规则", "Proxy rules"),
         );
     }
-    for section in sections {
+    for section in &sections {
         let _ = writeln!(
             plain,
             "\n{}\n{}",
@@ -1451,7 +1654,7 @@ fn render(
         let _ = write!(
             html,
             "<section><details {}><summary>{} <small>({})</small></summary><div class=\"evidence\" id=\"{}\">",
-            if section.id == "egress" || section.id == "health" {
+            if matches!(section.id, "summary" | "egress" | "health") {
                 "open"
             } else {
                 ""
@@ -1470,11 +1673,11 @@ fn render(
                 let _ = write!(html, "<th>{column}</th>");
             }
             html.push_str("</tr></thead><tbody>");
-            for (index, row) in section.rows.into_iter().enumerate() {
+            for (index, row) in section.rows.iter().enumerate() {
                 let _ = writeln!(plain, "{}", row.join(" | "));
                 let _ = write!(html, "<tr id=\"{}-{index}\">", section.id);
                 for cell in row {
-                    let _ = write!(html, "<td>{}</td>", escaped(&cell));
+                    let _ = write!(html, "<td>{}</td>", escaped(cell));
                 }
                 html.push_str("</tr>");
             }
@@ -1484,10 +1687,14 @@ fn render(
     }
     html.push_str("</main></html>");
     Report {
+        title,
+        versions,
         checked_at,
         ipv6,
+        summary,
         findings,
         text: plain,
+        sections: sections.into(),
         html,
     }
 }
@@ -1541,6 +1748,79 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn report_versions_follow_the_client_and_connected_engine_independently() {
+        for (scope, engine_version, english, expected, mismatch) in [
+            (
+                Scope::System,
+                "0.2.3",
+                false,
+                "系统后台 0.2.3".to_owned(),
+                true,
+            ),
+            (
+                Scope::User,
+                APP_VERSION,
+                false,
+                format!("个人后台 {APP_VERSION}"),
+                false,
+            ),
+            (
+                Scope::User,
+                "0.2.3",
+                true,
+                "Personal engine 0.2.3".to_owned(),
+                true,
+            ),
+            (
+                Scope::System,
+                APP_VERSION,
+                true,
+                format!("System engine {APP_VERSION}"),
+                false,
+            ),
+            (
+                Scope::System,
+                "",
+                false,
+                "系统后台 版本未知".to_owned(),
+                false,
+            ),
+        ] {
+            let mut snapshot = Snapshot::new(scope);
+            snapshot.capabilities.push("simulation".into());
+            snapshot.app_version = engine_version.into();
+            let report = collect(snapshot, english).await;
+            let client = if english { "Client" } else { "客户端" };
+            let versions = format!("{client} {APP_VERSION} · {expected}");
+            assert_eq!(report.versions, versions);
+            assert_eq!(report.text.lines().nth(1), Some(versions.as_str()));
+            assert!(report.html.contains(&format!("<p>{versions}</p>")));
+            let warning = if english {
+                "versions differ"
+            } else {
+                "版本不一致"
+            };
+            assert_eq!(report.text.contains(warning), mismatch);
+            assert_eq!(report.html.contains(warning), mismatch);
+            assert_eq!(
+                report.findings.iter().any(|s| s.contains(warning)),
+                mismatch
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn offline_reports_have_no_synthetic_engine_version() {
+        for (english, suffix) in [(false, "后台未连接"), (true, "Engine disconnected")] {
+            let report = collect_with_ipv6(None, english, true, None, None).await;
+            assert!(report.versions.ends_with(suffix));
+            assert_eq!(report.versions.matches(APP_VERSION).count(), 1);
+            assert!(report.html.contains(suffix));
+            assert!(report.text.contains(suffix));
+        }
+    }
+
+    #[tokio::test]
     async fn simulation_report_is_openable_document_and_escapes_inventory() {
         let mut snapshot = Snapshot::new(Scope::User);
         snapshot.capabilities.push("simulation".into());
@@ -1552,6 +1832,88 @@ mod tests {
         assert!(report.html.contains("<details open>"));
         assert!(report.text.contains("Simulation mode"));
         assert!(report.text.contains("Default routes and effective metrics"));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn timeout_and_malformed_output_preserve_the_last_complete_network_sample() {
+        let early =
+            r#"{"partial":true,"adapters":[["Ethernet"]],"ipv6":{"routes":[{"index":18}]}}"#;
+        for status in [None, Some(false), Some(true)] {
+            let json = format!("{early}\r\n{{\"adapters\":");
+            let collected = windows_output(Some((status, json)));
+            assert_eq!(collected.adapters[0][0], "Ethernet");
+            assert_eq!(collected.ipv6.routes.len(), 1);
+            assert!(collected.unavailable[0].contains("TCP / UDP / ICMP"));
+            if status.is_none() {
+                assert!(collected.unavailable[0].contains("18 s timeout"));
+            }
+        }
+        let json = format!("{early}\n{{\"sockets\":[[\"TCP\"]]}}\r\n");
+        let complete = windows_output(Some((Some(true), json)));
+        assert_eq!(complete.sockets[0][0], "TCP");
+        assert!(complete.unavailable.is_empty());
+        assert!(windows_output(Some((None, String::new()))).unavailable[0].contains("timeout"));
+    }
+
+    #[tokio::test]
+    async fn summary_identifies_each_failed_check_without_conflating_ipv6() {
+        use bitnet_core::{HealthProbeExpectation, HealthProbeObservation, ProbeOutcome};
+        let mut snapshot = Snapshot::new(Scope::User);
+        snapshot.session.auth = AuthState::Authenticated;
+        snapshot.health.internet = Health::Degraded;
+        let timeout = HealthProbeObservation {
+            target: 1,
+            expect: HealthProbeExpectation::BodyEquals,
+            outcome: ProbeOutcome::Timeout,
+            status: None,
+            elapsed_ms: 5000,
+            body_match: None,
+            used_ipv6: None,
+            on_selected_interface: None,
+        };
+        let redirect = HealthProbeObservation {
+            target: 2,
+            expect: HealthProbeExpectation::Status(204),
+            outcome: ProbeOutcome::UnexpectedStatus,
+            status: Some(302),
+            elapsed_ms: 23,
+            ..timeout.clone()
+        };
+        snapshot.health.health_probes = vec![timeout, redirect];
+        snapshot.health.ipv6_checked_at = Some(10);
+        snapshot.health.ipv6_probes = vec![serde_json::from_value(serde_json::json!({
+            "target":1,"reported_address":"2001:4860::82","attempted":1,"succeeded":1,
+            "timed_out":false,"status":200,"elapsed_ms":50
+        }))
+        .unwrap()];
+        let report = collect_with_ipv6(Some(snapshot), false, true, None, None).await;
+        assert!(report.ipv6.recovered);
+        assert!(report.findings.iter().any(|v| v.contains("重定向")));
+        assert!(report
+            .ipv6
+            .evidence
+            .iter()
+            .all(|(_, value)| !value.contains("0/0")));
+        assert!(report
+            .ipv6
+            .evidence
+            .iter()
+            .any(|(_, value)| value.contains("未执行")));
+        for fact in [
+            "已登录",
+            "Microsoft 超时 (5000 ms)",
+            "Google 返回 HTTP 302",
+            "预期 204",
+            "公网 IPv6",
+        ] {
+            assert!(report.text.contains(fact), "{fact}");
+            assert!(report.html.contains(fact), "{fact}");
+            assert!(
+                report.summary.iter().any(|(_, v)| v.contains(fact)),
+                "{fact}"
+            );
+        }
     }
 
     #[test]

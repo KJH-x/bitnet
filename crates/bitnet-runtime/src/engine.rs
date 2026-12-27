@@ -5,7 +5,7 @@ use crate::{
 };
 use bitnet_core::*;
 use bitnet_gateway::GatewayClient;
-use bitnet_platform::{credentials::CredentialStore, AppPaths};
+use bitnet_platform::{credentials::CredentialStore, service, AppPaths};
 use fs2::FileExt;
 use std::{
     fs::{File, OpenOptions},
@@ -45,6 +45,7 @@ pub struct Engine {
     next_check: u64,
     next_health: u64,
     last_health_finished: Option<Instant>,
+    last_gateway_status_at: Option<u64>,
     health_job: Option<HealthJob>,
     ipv6_observe_until: Option<Instant>,
     ipv6_local_sampled_at: Option<Instant>,
@@ -115,9 +116,15 @@ impl Engine {
                 }
             }
         };
+        snapshot.capabilities.push("history_since".into());
         let history = History::open(&paths.history_file).ok();
         if let Some(h) = &history {
             let _ = h.prune(snapshot.settings.history_retention_days);
+            snapshot.history_cursor = h
+                .recent(1)
+                .ok()
+                .and_then(|v| v.first().map(|e| e.id))
+                .unwrap_or_default();
             snapshot.last_success_at = h.statistics().ok().and_then(|s| s.last_success_at);
         }
         let mut result = Self {
@@ -131,6 +138,7 @@ impl Engine {
             next_check: 0,
             next_health: 0,
             last_health_finished: None,
+            last_gateway_status_at: None,
             health_job: None,
             ipv6_observe_until: None,
             ipv6_local_sampled_at: None,
@@ -150,6 +158,7 @@ impl Engine {
             network_changes: None,
         };
         result.account_metadata();
+        result.snapshot.history_available = Some(result.history.is_some());
         prune_logs(
             &result.paths.log_dir,
             result.snapshot.settings.log_retention_days,
@@ -168,6 +177,7 @@ impl Engine {
         Ok(result)
     }
     fn account_metadata(&mut self) {
+        self.snapshot.credential_store_available = Some(self.vault.is_some());
         self.snapshot.accounts = self
             .accounts
             .iter()
@@ -179,18 +189,42 @@ impl Engine {
             .collect();
     }
     fn emit(&mut self) {
+        self.snapshot.credential_store_available = Some(self.vault.is_some());
+        self.snapshot.history_available = Some(self.history.is_some());
         self.snapshot.sequence = self.snapshot.sequence.wrapping_add(1);
+        self.snapshot.history_cursor = self
+            .publish
+            .borrow()
+            .history_cursor
+            .max(self.snapshot.history_cursor);
         self.publish.send_replace(self.snapshot.clone());
     }
     fn event(&self, kind: &str, message: &str, account: Option<&str>, duration: Option<u64>) {
         let level = match kind {
             "error" | "login_failure" => "error",
-            "health_degraded" | "session_lost" => "warning",
+            "session_lost" => "warning",
             _ => "info",
         };
-        let details = serde_json::json!({"level":level,"state":self.snapshot.state,"environment":self.snapshot.environment,"auth_state":self.snapshot.session.auth,"network":network_fingerprint(&self.snapshot),"generation":self.snapshot.network_generation,"retry_count":self.snapshot.retry_count,"next_retry_at":self.snapshot.next_retry_at,"error_code":self.snapshot.last_error.as_ref().map(|e|e.code)});
+        let details = self.event_context(level);
         self.write_event(level, kind, message, account, duration, &details);
     }
+
+    fn event_context(&self, level: &str) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": 2, "level": level, "app_version": APP_VERSION,
+            "scope": self.snapshot.scope, "engine_pid": std::process::id(),
+            "credential_store_available": self.vault.is_some(),
+            "history_available": self.history.is_some(),
+            "state": self.snapshot.state, "environment": self.snapshot.environment,
+            "auth_state": self.snapshot.session.auth,
+            "last_gateway_status_at": self.last_gateway_status_at,
+            "network": network_fingerprint(&self.snapshot), "generation": self.snapshot.network_generation,
+            "interface_index": self.snapshot.active_binding.as_ref().map(|b| b.interface_index),
+            "retry_count": self.snapshot.retry_count, "next_retry_at": self.snapshot.next_retry_at,
+            "error_code": self.snapshot.last_error.as_ref().map(|e| e.code)
+        })
+    }
+
     fn write_event(
         &self,
         level: &str,
@@ -201,7 +235,14 @@ impl Engine {
         details: &serde_json::Value,
     ) {
         if let Some(history) = &self.history {
-            let _ = history.record_details(kind, message, account, duration, details);
+            if history
+                .record_details(kind, message, account, duration, details)
+                .is_ok()
+            {
+                let cursor = history.last_insert_id();
+                self.publish
+                    .send_modify(|state| state.history_cursor = cursor);
+            }
         }
         if log_rank(level) > log_rank(&self.snapshot.settings.log_level) {
             return;
@@ -210,29 +251,22 @@ impl Engine {
         if !self.simulation && self.snapshot.scope == Scope::System {
             crate::os_log::write(level, message);
         }
-        let _ = std::fs::create_dir_all(&self.paths.log_dir);
-        let path = self.paths.log_dir.join(ENGINE_LOG_FILES[0]);
-        if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
-            for files in ENGINE_LOG_FILES.windows(2).rev() {
-                let from = self.paths.log_dir.join(files[0]);
-                let to = self.paths.log_dir.join(files[1]);
-                if to.exists() {
-                    let _ = std::fs::remove_file(&to);
-                }
-                let _ = std::fs::rename(from, to);
-            }
-        }
-        if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&path) {
-            let _ = writeln!(file, "{value}");
-        }
+        let _ = append_engine_log(&self.paths.log_dir, &value);
     }
     fn close_online_window(&mut self) {
         if let Some((started, confirmed)) = self.online_window.take() {
-            self.event(
+            // A late loss notification or shutdown may close this segment
+            // well after the last confirmed observation. Keep event order.
+            let mut details = self.event_context("info");
+            let end_ms = now_ms().saturating_sub(confirmed.elapsed().as_millis());
+            details["confirmed_at_ms"] = serde_json::json!(end_ms as u64);
+            self.write_event(
+                "info",
                 "online_segment",
                 "已记录一段在线时间",
                 None,
                 Some(confirmed.duration_since(started).as_millis() as u64),
+                &details,
             );
         }
     }
@@ -402,6 +436,50 @@ impl Engine {
                         || old.virtual_adapter != current.virtual_adapter
                         || old.alternate_adapter != current.alternate_adapter
                 });
+        let network_change = network_changed.then(|| {
+            let mut changes = Vec::new();
+            for old in previous_interfaces {
+                match interfaces.iter().find(|current| current.id == old.id) {
+                    None => changes.push(serde_json::json!({"interface_index": old.index, "change": "removed"})),
+                    Some(current) => {
+                        let mut fields = Vec::new();
+                        if old.index != current.index { fields.push("interface_index"); }
+                        if old.name != current.name { fields.push("name"); }
+                        if old.ipv4 != current.ipv4 { fields.push("ipv4_addresses"); }
+                        if old.gateway != current.gateway { fields.push("gateway"); }
+                        if old.up != current.up { fields.push("link"); }
+                        if old.wireless != current.wireless { fields.push("wireless"); }
+                        if old.ssid != current.ssid { fields.push("ssid"); }
+                        if old.virtual_adapter != current.virtual_adapter { fields.push("virtual_adapter"); }
+                        if old.alternate_adapter != current.alternate_adapter { fields.push("alternate_adapter"); }
+                        if !fields.is_empty() {
+                            changes.push(serde_json::json!({
+                                "interface_index": current.index, "previous_index": old.index,
+                                "change": "updated", "fields": fields,
+                                "link_up_before": old.up, "link_up_after": current.up,
+                                "ipv4_count_before": old.ipv4.len(), "ipv4_count_after": current.ipv4.len()
+                            }));
+                        }
+                    }
+                }
+            }
+            for current in &interfaces {
+                if !previous_interfaces.iter().any(|old| old.id == current.id) {
+                    changes.push(serde_json::json!({
+                        "interface_index": current.index, "change": "added",
+                        "link_up": current.up, "ipv4_count": current.ipv4.len()
+                    }));
+                }
+            }
+            serde_json::json!({
+                "binding_changed": self.snapshot.active_binding != binding,
+                "previous_interface_index": self.snapshot.active_binding.as_ref().map(|b| b.interface_index),
+                "interface_index": binding.as_ref().map(|b| b.interface_index),
+                "previous_auth_state": self.snapshot.session.auth,
+                "interface_order_changed": previous_interfaces.iter().map(|i| &i.id).ne(interfaces.iter().map(|i| &i.id)),
+                "interfaces": changes
+            })
+        });
         let interface = binding.as_ref().and_then(|binding| {
             interfaces.iter().find(|candidate| {
                 candidate.id == binding.interface_id && candidate.index == binding.interface_index
@@ -428,6 +506,7 @@ impl Engine {
             self.snapshot.retry_count = 0;
             self.snapshot.next_retry_at = None;
             self.snapshot.session = GatewaySession::default();
+            self.last_gateway_status_at = None;
             self.snapshot.health = HealthStatus::default();
         } else if ipv6_changed {
             self.snapshot.health.ipv6_probes.clear();
@@ -453,12 +532,16 @@ impl Engine {
         self.snapshot.connection_ipv6 = connection_ipv6(interface);
         self.snapshot.interfaces = interfaces;
         self.snapshot.active_binding = binding;
-        if network_changed {
-            self.event(
+        if let Some(change) = network_change {
+            let mut details = self.event_context("info");
+            details["network_change"] = change;
+            self.write_event(
+                "info",
                 "network_change",
                 "网络接口或出口发生变化，重新评估认证环境",
                 None,
                 None,
+                &details,
             );
         }
         let system_authentication = uses_system_authentication(&self.snapshot);
@@ -548,7 +631,13 @@ impl Engine {
         }
         self.snapshot.state = EngineState::Checking;
         self.emit();
-        let session = self.gateway_status().await?;
+        let session = read_until_stop(self.gateway_status(), service::stopped())
+            .await?
+            .map_err(|mut error| {
+                error.message = format!("网关认证状态查询: {}", error.message);
+                error
+            })?;
+        self.last_gateway_status_at = Some(now_secs());
         // A private default gateway is normal on campus too. Only report an
         // upstream router when the gateway actually observes a different IP.
         let routed = session
@@ -571,7 +660,17 @@ impl Engine {
             && self.recovery_started.is_none()
         {
             self.recovery_started = Some(std::time::Instant::now());
-            self.event("session_lost", "认证会话已失效，等待恢复条件", None, None);
+            let mut details = self.event_context("warning");
+            details["previous_auth_state"] = serde_json::json!(self.snapshot.session.auth);
+            details["observed_auth_state"] = serde_json::json!(session.auth);
+            self.write_event(
+                "warning",
+                "session_lost",
+                "认证会话已失效，等待恢复条件",
+                None,
+                None,
+                &details,
+            );
         }
         if session.auth != AuthState::Authenticated {
             self.close_online_window();
@@ -580,11 +679,16 @@ impl Engine {
         if previous_environment != self.snapshot.environment
             || previous_auth != self.snapshot.session.auth
         {
-            self.event(
+            let mut details = self.event_context("info");
+            details["previous_environment"] = serde_json::json!(previous_environment);
+            details["previous_auth_state"] = serde_json::json!(previous_auth);
+            self.write_event(
+                "info",
                 "environment_observed",
                 "已检查当前网络和认证状态",
                 None,
                 None,
+                &details,
             );
         }
         self.reconcile_auth(allow_login).await
@@ -615,7 +719,7 @@ impl Engine {
         {
             return Err(AppError::new(
                 ErrorCode::Credentials,
-                "请先保存并选择校园网账号",
+                "请先保存并选择校园账号",
             ));
         }
         // The read-only gateway probe above awaited network I/O. Check again
@@ -709,6 +813,9 @@ impl Engine {
             }) {
                 self.snapshot.state = EngineState::AuthError;
             } else if selected.is_some() {
+                if service::is_stopping() {
+                    return Ok(());
+                }
                 self.login_selected(selected.as_deref()).await?;
             } else {
                 self.snapshot.state = EngineState::NeedsCredentials;
@@ -723,7 +830,7 @@ impl Engine {
         let account = self
             .selected(self.snapshot.active_binding.as_ref(), id)?
             .cloned()
-            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园网账号"))?;
+            .ok_or_else(|| AppError::new(ErrorCode::Credentials, "请先添加并选择校园账号"))?;
         self.snapshot.state = EngineState::LoggingIn;
         self.emit();
         let start = std::time::Instant::now();
@@ -763,7 +870,7 @@ impl Engine {
                 }
                 self.event(
                     "login_success",
-                    "认证成功并已复核",
+                    "登录成功并已复核",
                     Some(&account.id),
                     Some(start.elapsed().as_millis() as u64),
                 );
@@ -1080,7 +1187,7 @@ impl Engine {
         self.event(
             "login_success",
             match activation {
-                AccountActivation::Verify => "新凭据认证成功并已复核",
+                AccountActivation::Verify => "新凭据登录成功并已复核",
                 AccountActivation::Switch { .. } => "已切换账号并确认登录",
             },
             self.snapshot.settings.selected_account.as_deref(),
@@ -1263,17 +1370,12 @@ impl Engine {
         command: Command,
         caller: &Caller,
     ) -> Result<ReplyData, AppError> {
-        if self.snapshot.scope == Scope::User && !caller.owner && !caller.administrator {
-            return Err(AppError::new(
-                ErrorCode::PermissionDenied,
-                "只有当前用户可以修改个人配置",
-            ));
-        }
+        caller.check_scope(self.snapshot.scope)?;
         match command {
             Command::Status => {}
             Command::Check => {
                 let result = self.check(true).await;
-                self.health_check().await;
+                read_until_stop(self.health_check(), service::stopped()).await?;
                 result?;
             }
             Command::ProbeIpv6 => {
@@ -1290,13 +1392,16 @@ impl Engine {
                                 && adapter.index == binding.interface_index
                         })
                     });
-                    crate::health_probe::run_ipv6(
-                        &self.snapshot.settings,
-                        interface,
-                        &interfaces,
-                        &mut health,
+                    read_until_stop(
+                        crate::health_probe::run_ipv6(
+                            &self.snapshot.settings,
+                            interface,
+                            &interfaces,
+                            &mut health,
+                        ),
+                        service::stopped(),
                     )
-                    .await;
+                    .await?;
                 }
                 self.snapshot.health = health;
                 self.last_health_finished = Some(Instant::now());
@@ -1795,7 +1900,7 @@ impl Engine {
                 {
                     return Err(AppError::new(
                         ErrorCode::InvalidInput,
-                        "登录启动是个人设置，请通过用户端维护配置；共享后台启动由服务管理控制",
+                        "登录时启动是个人设置，请通过用户端维护配置；共享后台启动由服务管理控制",
                     ));
                 }
                 settings.revision = self.snapshot.settings.revision.saturating_add(1);
@@ -1813,21 +1918,14 @@ impl Engine {
                 self.gateway = gateway;
                 self.next_check = 0;
             }
-            Command::History { limit } => {
-                return Ok(ReplyData::History(
-                    self.history
-                        .as_ref()
-                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                        .recent(limit)?,
-                ));
-            }
-            Command::HistoryBefore { limit, before_id } => {
-                return Ok(ReplyData::History(
-                    self.history
-                        .as_ref()
-                        .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                        .recent_before(limit, before_id)?,
-                ));
+            Command::History { .. }
+            | Command::HistorySince { .. }
+            | Command::HistoryBefore { .. } => {
+                return self
+                    .history
+                    .as_ref()
+                    .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
+                    .read_events(&command);
             }
             Command::LogSize => {
                 let bytes = engine_log_files(&self.paths.log_dir)?
@@ -1870,18 +1968,11 @@ impl Engine {
                 });
             }
             Command::Statistics => {
-                let mut statistics = self
+                let statistics = self
                     .history
                     .as_ref()
                     .ok_or_else(|| AppError::new(ErrorCode::Unavailable, "历史数据库不可用"))?
-                    .statistics()?;
-                if let Some((start, last)) = self.online_window {
-                    let seconds = last.duration_since(start).as_secs();
-                    statistics.observed_online_seconds =
-                        statistics.observed_online_seconds.saturating_add(seconds);
-                    statistics.longest_observed_online_seconds =
-                        statistics.longest_observed_online_seconds.max(seconds);
-                }
+                    .statistics_with_window(self.online_window)?;
                 return Ok(ReplyData::Statistics(statistics));
             }
             Command::Diagnose => return Ok(ReplyData::Diagnostics(self.diagnostics())),
@@ -1989,6 +2080,7 @@ impl Engine {
         let Some(health) = health else {
             return;
         };
+        let internet_before = self.snapshot.health.internet.clone();
         self.snapshot.health = health;
         if self.simulation || !context.full {
             return;
@@ -2002,18 +2094,62 @@ impl Engine {
                 self.record_probe("dns_probe", "DNS 探测", probe.elapsed_ms, probe);
             }
             for probe in &health.ipv6_probes {
-                self.record_probe("ipv6_probe", "IPv6 探测", probe.elapsed_ms, probe);
+                let result = crate::diagnostics::probe_result(
+                    probe,
+                    self.snapshot.settings.language == "en",
+                );
+                let message = format!("IPv6 #{} · {result}", probe.target);
+                self.record_probe("ipv6_probe", &message, probe.elapsed_ms, probe);
             }
         }
         if self.snapshot.health.internet == Health::Degraded {
             self.next_health = now_secs() + 30.min(self.snapshot.settings.health_interval_secs);
             self.snapshot.state = EngineState::NetworkDegraded;
-            self.event(
-                "health_degraded",
-                "校园认证仍有效，互联网连接异常；保持现有认证",
-                None,
-                None,
-            );
+            let (mut message, evidence) =
+                crate::health_probe::degraded_event(&self.snapshot.settings, &self.snapshot.health);
+            if self
+                .snapshot
+                .last_error
+                .as_ref()
+                .is_some_and(|error| error.code == ErrorCode::GatewayUnavailable)
+            {
+                message = if self.snapshot.settings.language == "en" {
+                    message.replacen(
+                        "Signed in. ",
+                        "Last confirmed signed in. Gateway status is unavailable. ",
+                        1,
+                    )
+                } else {
+                    message.replacen(
+                        "校园网已登录。",
+                        "上次确认校园网已登录，当前网关状态待复核。",
+                        1,
+                    )
+                };
+            }
+            let mut details = self.event_context("warning");
+            details["health"] = evidence;
+            self.write_event("warning", "health_degraded", &message, None, None, &details);
+        } else if self.snapshot.health.internet == Health::Healthy {
+            if self.snapshot.state == EngineState::NetworkDegraded {
+                self.snapshot.state = EngineState::Online;
+            }
+            if matches!(internet_before, Health::Degraded | Health::Unavailable) {
+                let (_, evidence) = crate::health_probe::degraded_event(
+                    &self.snapshot.settings,
+                    &self.snapshot.health,
+                );
+                let mut details = self.event_context("info");
+                details["health"] = evidence;
+                self.write_event(
+                    "info",
+                    "health_recovered",
+                    "互联网检测已恢复",
+                    None,
+                    None,
+                    &details,
+                );
+            }
         }
     }
     fn record_probe(
@@ -2023,8 +2159,8 @@ impl Engine {
         duration: u64,
         observation: &impl serde::Serialize,
     ) {
-        let mut details = serde_json::json!(observation);
-        details["level"] = serde_json::json!("debug");
+        let mut details = self.event_context("debug");
+        details["observation"] = serde_json::json!(observation);
         self.write_event("debug", kind, message, None, Some(duration), &details);
     }
 }
@@ -2166,6 +2302,53 @@ fn log_rank(level: &str) -> u8 {
         "info" => 2,
         _ => 3,
     }
+}
+
+fn append_engine_log(
+    directory: &std::path::Path,
+    value: &serde_json::Value,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(directory)?;
+    let path = directory.join(ENGINE_LOG_FILES[0]);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > 5 * 1024 * 1024) {
+        for files in ENGINE_LOG_FILES.windows(2).rev() {
+            let from = directory.join(files[0]);
+            let to = directory.join(files[1]);
+            if to.exists() {
+                let _ = std::fs::remove_file(&to);
+            }
+            let _ = std::fs::rename(from, to);
+        }
+    }
+    let mut file = OpenOptions::new().create(true).append(true).open(path)?;
+    let mut line = value.to_string();
+    line.push('\n');
+    file.write_all(line.as_bytes())
+}
+
+// Lifecycle diagnostics live in the rotated log, not the network history.
+// They must be available after the engine, IPC and tracing have shut down.
+#[cfg(windows)]
+pub fn service_phase(stage: &'static str) {
+    let Some(details) = service::service_timing(stage) else {
+        return;
+    };
+    let record = service_record(details);
+    if !bitnet_platform::paths(Scope::System).is_ok_and(|paths| {
+        crate::maintenance::reject_links(&paths.log_dir.join(ENGINE_LOG_FILES[0])).is_ok()
+            && append_engine_log(&paths.log_dir, &record).is_ok()
+    }) {
+        crate::os_log::write("info", &record.to_string());
+    }
+}
+
+#[cfg(windows)]
+fn service_record(details: serde_json::Value) -> serde_json::Value {
+    let at = now_ms();
+    serde_json::json!({
+        "at": at / 1000, "at_ms": at, "level": "info",
+        "kind": "service_timing", "message": details["stage"], "details": details,
+    })
 }
 
 fn engine_log_files(
@@ -2426,6 +2609,19 @@ fn ignored_network(settings: &Settings, interface: Option<&NetworkInterface>) ->
     matching.iter().any(|r| r.priority == priority && r.ignore)
 }
 
+// Cancel only read-only I/O. In particular, check(true) may progress from
+// reading gateway status to logging in, and credential changes need cleanup.
+async fn read_until_stop<T>(
+    read: impl std::future::Future<Output = T>,
+    stopped: impl std::future::Future<Output = ()>,
+) -> Result<T, AppError> {
+    tokio::select! {
+        biased;
+        _ = stopped => Err(AppError::new(ErrorCode::Cancelled, "后台正在停止")),
+        value = read => Ok(value),
+    }
+}
+
 pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     if scope == Scope::System && !crate::maintenance::system_service_supported() {
         return Err(AppError::new(
@@ -2435,6 +2631,8 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     }
     let paths = bitnet_platform::paths(scope)?;
     let _instance = InstanceLock::acquire(&paths.data_dir)?;
+    #[cfg(windows)]
+    service_phase("runtime_enter");
     let (tx, mut requests) = mpsc::channel::<Envelope>(24);
     let (publish, state) = watch::channel(Snapshot::new(scope));
     let mut engine = Engine::open(scope, simulation, publish)?;
@@ -2469,13 +2667,18 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
             .push("native_network_events".into());
     }
     engine.emit();
+    let reader = engine
+        .history
+        .as_ref()
+        .and_then(|_| History::open_reader(&paths.history_file).ok());
     let ipc = if strict_service_startup {
         let (listening_tx, listening_rx) = tokio::sync::oneshot::channel();
-        let ipc = tokio::spawn(crate::ipc::serve_with_readiness(
+        let ipc = tokio::spawn(crate::ipc::serve_engine(
             scope,
             tx,
             state,
-            listening_tx,
+            reader,
+            Some(listening_tx),
         ));
         if listening_rx.await.is_err() {
             ipc.await.map_err(|_| {
@@ -2488,7 +2691,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
         }
         ipc
     } else {
-        tokio::spawn(crate::ipc::serve(scope, tx, state))
+        tokio::spawn(crate::ipc::serve_engine(scope, tx, state, reader, None))
     };
     let mut tick = tokio::time::interval(Duration::from_secs(1));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2519,9 +2722,15 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
     let mut next_prune = now_secs() + 3600;
     let shutdown = shutdown_signal();
     tokio::pin!(shutdown);
-    loop {
+    let service_stop = service::stopped();
+    tokio::pin!(service_stop);
+    // Check the latch before every iteration while keeping select! fair
+    // between commands, periodic work and network events.
+    while !service::is_stopping() {
         tokio::select! {
+            _ = &mut service_stop => break,
             envelope=requests.recv()=>{
+                if service::is_stopping() { break; }
                 let Some(envelope)=envelope else{break};
                 let request_id=envelope.request.request_id;
                 let verification=matches!(&envelope.request.command,Command::VerifyAccount{..}|Command::SwitchAccount{..});
@@ -2554,13 +2763,21 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 }else{network_events_open=false;}
             },
             _=tick.tick()=>{
-                if bitnet_platform::service::is_stopping(){break;}
+                if service::is_stopping(){break;}
                 let current=now_secs();
-                if current.saturating_sub(last_tick)>5{engine.next_check=0;engine.next_health=0;engine.stable_checks=0;engine.event("resume_check","系统恢复或时钟发生变化，重新检查网络",None,None);}
+                if current.saturating_sub(last_tick)>5 || current<last_tick {
+                    engine.next_check=0;engine.next_health=0;engine.stable_checks=0;
+                    let mut details=engine.event_context("info");
+                    details["previous_tick_at"]=serde_json::json!(last_tick);
+                    details["current_tick_at"]=serde_json::json!(current);
+                    details["tick_gap_seconds"]=serde_json::json!(i128::from(current)-i128::from(last_tick));
+                    engine.write_event("info","resume_check","检查循环出现时间间隔，重新检查网络",None,None,&details);
+                }
                 last_tick=current;
                 if engine.next_check<=now_secs(){
                     let mut event=changes.receiver.clone();event.borrow_and_update();
                     let result=if network_events_open&&!simulation{tokio::select!{result=engine.check(true)=>result,_=event.changed()=>{engine.next_check=now_secs()+2;Ok(())}}}else{engine.check(true).await};
+                    if service::is_stopping() { break; }
                     if let Err(e)=result{engine.set_error(e);engine.emit();}
                 }
                 let now = Instant::now();
@@ -2574,7 +2791,12 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                     && changes.receiver.has_changed().is_ok()
                     && next_setup_accept.is_some_and(|due| now >= due)
                 {
-                    next_setup_accept = match accept_installed_settings(&paths.config_file, scope).await {
+                    let result = tokio::select! {
+                        biased;
+                        _ = &mut service_stop => break,
+                        result = accept_installed_settings(&paths.config_file, scope, engine.vault.is_some() && engine.history.is_some()) => result,
+                    };
+                    next_setup_accept = match result {
                         Ok(true) => None,
                         Ok(false) => Some(now + Duration::from_secs(5)),
                         Err(error) => {
@@ -2603,14 +2825,40 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 .map_err(|_| AppError::new(ErrorCode::Internal, "本地通信任务异常退出"))?;
         }
     }
+    #[cfg(windows)]
+    service_phase("loop_exit");
     ipc.abort();
     engine.cancel_health_check();
+    #[cfg(windows)]
+    service_phase("cancel_requested");
     engine.close_online_window();
+    #[cfg(windows)]
+    service_phase("online_closed");
     engine.event("engine_stop", "引擎停止，保持校园认证会话", None, None);
+    #[cfg(windows)]
+    service_phase("stop_event_written");
+    #[cfg(windows)]
+    {
+        let _ = ipc.await;
+        service_phase("ipc_closed");
+        drop(changes);
+        service_phase("network_watch_dropped");
+        drop(engine);
+        service_phase("engine_dropped");
+    }
     Ok(())
 }
 
-async fn accept_installed_settings(path: &std::path::Path, scope: Scope) -> Result<bool, AppError> {
+async fn accept_installed_settings(
+    path: &std::path::Path,
+    scope: Scope,
+    data_available: bool,
+) -> Result<bool, AppError> {
+    if !data_available {
+        // An authenticated network session can survive an unreadable account
+        // store. Keep the settings backup until both data stores can be read.
+        return Ok(!persistence::has_setup_settings_backup(path, APP_VERSION)?);
+    }
     if !persistence::setup_settings_ready(path, APP_VERSION)? {
         return Ok(!persistence::has_setup_settings_backup(path, APP_VERSION)?);
     }
@@ -2674,6 +2922,32 @@ impl InstanceLock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_interrupts_in_flight_reads_and_preempts_ready_work() {
+        use std::future::{pending, ready};
+        let (send, stop) = tokio::sync::oneshot::channel::<()>();
+        let read = read_until_stop(pending::<()>(), async { stop.await.unwrap() });
+        tokio::pin!(read);
+        tokio::select! {
+            biased;
+            _ = &mut read => panic!("read completed before stop"),
+            _ = ready(()) => send.send(()).unwrap(),
+        }
+        let result = tokio::time::timeout(Duration::from_secs(1), read)
+            .await
+            .unwrap();
+        assert_eq!(result.unwrap_err().code, ErrorCode::Cancelled);
+        assert_eq!(
+            read_until_stop(ready(42), ready(()))
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Cancelled
+        );
+        assert_eq!(read_until_stop(ready(42), pending()).await.unwrap(), 42);
+    }
+
     fn isolated(name: &str) -> (Engine, AppPaths) {
         let data_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../target/runtime-tests")
@@ -2698,6 +2972,25 @@ mod tests {
             owner: true,
             administrator: false,
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn service_timing_survives_engine_drop_and_log_retention() {
+        let (engine, paths) = isolated("service-timing");
+        drop(engine);
+        let details = serde_json::json!({
+            "stage": "runtime_drop_end", "since_stop_ms": 18, "thread_cpu_us": 15625,
+        });
+        let record = service_record(details.clone());
+        append_engine_log(&paths.log_dir, &record).unwrap();
+        prune_logs(&paths.log_dir, 1);
+        let log = std::fs::read_to_string(paths.log_dir.join(ENGINE_LOG_FILES[0])).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(saved["kind"], "service_timing");
+        assert_eq!(saved["message"], "runtime_drop_end");
+        assert_eq!(saved["details"], details);
+        assert_eq!(saved["at"], saved["at_ms"].as_u64().unwrap() / 1000);
     }
 
     #[test]
@@ -3419,6 +3712,84 @@ mod tests {
         assert_eq!(error.code, ErrorCode::Busy);
         assert!(engine.snapshot.settings.paused);
     }
+    #[test]
+    fn degraded_event_has_bounded_redacted_evidence_and_recovers_without_reauth() {
+        let (mut engine, _) = isolated("probe-evidence");
+        engine.simulation = false;
+        engine.snapshot.session.auth = AuthState::Authenticated;
+        engine.snapshot.environment = Environment::Campus;
+        engine.snapshot.settings.language = "zh-CN".into();
+        engine.snapshot.settings.health_targets.resize(
+            MAX_HEALTH_TARGETS,
+            "https://private.test/token-secret".into(),
+        );
+        let mut health = HealthStatus {
+            internet: Health::Degraded,
+            checked_at: Some(123),
+            ipv6_status: Ipv6Status::Normal,
+            public_ipv6: Some("2001:db8::5".parse().unwrap()),
+            dns_probe: Some(DnsProbeObservation {
+                host: "private.test".into(),
+                result: DnsProbeResult::Ok,
+                addresses: 1,
+                resolved_addresses: vec!["192.0.2.10".parse().unwrap()],
+                elapsed_ms: 4,
+            }),
+            ..Default::default()
+        };
+        health.health_probes = (1..=MAX_HEALTH_TARGETS)
+            .map(|target| HealthProbeObservation {
+                target,
+                expect: HealthProbeExpectation::Status(204),
+                outcome: ProbeOutcome::UnexpectedStatus,
+                status: Some(302),
+                body_match: None,
+                used_ipv6: Some(false),
+                on_selected_interface: Some(true),
+                elapsed_ms: 23,
+            })
+            .collect();
+        health.health_probes[0].outcome = ProbeOutcome::Timeout;
+        health.health_probes[0].status = None;
+        health.health_probes[0].elapsed_ms = 5000;
+        let context = HealthContext::from(&engine.snapshot);
+        engine.apply_health_result(context, Some(health));
+        let events = engine.history.as_ref().unwrap().recent(1).unwrap();
+        let entry = &events[0];
+        assert_eq!(entry.kind, "health_degraded");
+        assert!(entry.message.contains("Microsoft 超时 (5000 ms)"));
+        assert!(
+            entry.message.contains("Google 返回 HTTP 302") && entry.message.contains("预期 204")
+        );
+        assert!(entry.message.contains("DNS 正常") && entry.message.contains("IPv6 可用"));
+        let details = entry.details.as_ref().unwrap();
+        assert_eq!(details["level"], "warning");
+        assert_eq!(details["schema_version"], 2);
+        assert_eq!(details["scope"], "user");
+        assert_eq!(details["engine_pid"], std::process::id());
+        assert_eq!(details["health"]["checked_at"], 123);
+        assert_eq!(details["health"]["probes"][0]["outcome"], "timeout");
+        assert_eq!(details["health"]["probes"][1]["status"], 302);
+        assert_eq!(details["health"]["dns"]["elapsed_ms"], 4);
+        let encoded = serde_json::to_string(entry).unwrap();
+        for private in ["private.test", "token-secret", "192.0.2.10", "2001:db8"] {
+            assert!(!encoded.contains(private));
+        }
+        assert!(encoded.len() * 40 + 512 < crate::ipc::MAX_FRAME);
+        assert_eq!(engine.snapshot.state, EngineState::NetworkDegraded);
+        engine.apply_health_result(
+            context,
+            Some(HealthStatus {
+                internet: Health::Healthy,
+                ..Default::default()
+            }),
+        );
+        assert_eq!(engine.snapshot.state, EngineState::Online);
+        assert_eq!(engine.snapshot.session.auth, AuthState::Authenticated);
+        let events = engine.history.as_ref().unwrap().recent(1).unwrap();
+        assert_eq!(events[0].kind, "health_recovered");
+    }
+
     #[tokio::test]
     async fn degraded_internet_preserves_authenticated_session() {
         let (mut engine, _) = isolated("degraded");

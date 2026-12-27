@@ -1,9 +1,9 @@
 use super::setup_processes::{self, ApprovedRoot, RootKind, Snapshot};
 use bitnet_core::{AppError, ErrorCode, ServiceStatus, APP_VERSION};
 use semver::Version;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{ffi::OsString, os::windows::ffi::OsStringExt, path::PathBuf, ptr};
+use std::{ffi::OsString, io::Read, os::windows::ffi::OsStringExt, path::PathBuf, ptr};
 use windows_sys::Win32::{
     Foundation::{ERROR_NO_MORE_ITEMS, ERROR_UNKNOWN_PROPERTY},
     System::{
@@ -13,7 +13,7 @@ use windows_sys::Win32::{
     UI::Shell::{FOLDERID_LocalAppData, FOLDERID_ProgramFiles, SHGetKnownFolderPath},
 };
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum Package {
     User,
@@ -57,17 +57,17 @@ impl Package {
     }
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Product {
     pub code: String,
     pub version: String,
     pub package: Package,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(super) struct Inventory {
     schema_version: u32,
-    payload_version: &'static str,
+    payload_version: String,
     pub user: Option<Product>,
     pub machine: Option<Product>,
     pub system: Option<Product>,
@@ -170,7 +170,7 @@ pub(super) fn inventory() -> Result<Inventory, AppError> {
     let roots = approved_roots(user.is_some(), machine.is_some(), system.is_some())?;
     Ok(Inventory {
         schema_version: 2,
-        payload_version: APP_VERSION,
+        payload_version: APP_VERSION.into(),
         user,
         machine,
         system,
@@ -188,8 +188,35 @@ impl Inventory {
             .iter()
             .filter(|identity| identity.root == RootKind::Client)
             .collect::<Vec<_>>();
-        let data = serde_json::to_vec(&clients)
-            .map_err(|_| unavailable("Could not encode the approved process inventory"))?;
+        // A service process can be unreadable until elevation. Bind the PID in
+        // either representation, and require full identities for client shutdown.
+        let mut engines: Vec<_> = self
+            .processes
+            .verified
+            .iter()
+            .filter(|p| p.role == setup_processes::Role::Engine)
+            .map(|p| p.pid)
+            .chain(
+                self.processes
+                    .unverified
+                    .iter()
+                    .filter(|p| p.role == setup_processes::Role::Engine)
+                    .map(|p| p.pid),
+            )
+            .collect();
+        engines.sort_unstable();
+        let data = serde_json::to_vec(&(
+            &self.user,
+            &self.machine,
+            &self.system,
+            self.service.installed,
+            self.service.running,
+            clients,
+            engines,
+            &self.processes.current_user_sid,
+            self.processes.current_session,
+        ))
+        .map_err(|_| unavailable("Could not encode the approved process inventory"))?;
         Ok(format!("{:x}", Sha256::digest(data)))
     }
 
@@ -254,7 +281,100 @@ impl Inventory {
     }
 }
 
-pub(super) fn run(lines: bool) -> Result<(), AppError> {
+#[derive(Deserialize)]
+struct Approval {
+    inventory: Inventory,
+    prepared_at: u64,
+}
+
+fn approval_path() -> Result<PathBuf, AppError> {
+    let image =
+        std::env::current_exe().map_err(|_| unavailable("Could not locate setup helper"))?;
+    Ok(image.with_file_name("setup-approval.json"))
+}
+
+fn filetime_now() -> u64 {
+    let ticks = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos()
+        / 100;
+    (ticks as u64).saturating_add(116_444_736_000_000_000)
+}
+
+fn save_approval(inventory: &Inventory) -> Result<String, AppError> {
+    let data = serde_json::to_vec(&serde_json::json!({
+        "inventory": inventory, "prepared_at": filetime_now()
+    }))
+    .map_err(|_| unavailable("Could not encode setup process approval"))?;
+    let revision = format!("{:x}", Sha256::digest(&data));
+    bitnet_runtime::persistence::atomic_write(&approval_path()?, &data)?;
+    Ok(revision)
+}
+
+fn same_deployment(previous: &Inventory, current: &Inventory) -> bool {
+    previous.payload_version == current.payload_version
+        && previous.user == current.user
+        && previous.machine == current.machine
+        && previous.system == current.system
+        && previous.service.installed == current.service.installed
+        && previous.processes.current_session == current.processes.current_session
+        && previous.processes.current_user_sid == current.processes.current_user_sid
+}
+
+fn approval_allows(approval: &Approval, current: &Inventory) -> bool {
+    let previous = &approval.inventory;
+    same_deployment(previous, current)
+        && current
+            .processes
+            .verified
+            .iter()
+            .filter(|p| p.root == RootKind::Client)
+            .all(|p| {
+                previous.processes.verified.contains(p)
+                    || previous.processes.unverified.iter().any(|listed| {
+                        // A process inaccessible before UAC can become identifiable after
+                        // elevation. Its PID and role were displayed, and its creation
+                        // time must precede the approval to reject PID reuse.
+                        listed.access_unavailable
+                            && listed.pid == p.pid
+                            && listed.role == p.role
+                            && listed.session.is_none_or(|session| session == p.session)
+                            && p.creation_time <= approval.prepared_at
+                    })
+            })
+}
+
+/// A stored consent snapshot allows natural exits between the wizard page and
+/// installation, while requiring a fresh approval for new, unlisted processes.
+pub(super) fn consent_matches(current: &Inventory, revision: &str) -> Result<bool, AppError> {
+    if current.process_revision()? == revision {
+        return Ok(true);
+    }
+    let path = approval_path()?;
+    let metadata = match std::fs::symlink_metadata(&path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(_) => return Err(unavailable("Could not read setup process approval")),
+    };
+    use std::os::windows::fs::MetadataExt;
+    if !metadata.is_file() || metadata.file_attributes() & 0x400 != 0 || metadata.len() > 128 * 1024
+    {
+        return Ok(false);
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(128 * 1024 + 1).read_to_end(&mut bytes))
+        .map_err(|_| unavailable("Could not read setup process approval"))?;
+    if bytes.len() > 128 * 1024 || format!("{:x}", Sha256::digest(&bytes)) != revision {
+        return Ok(false);
+    }
+    let approval: Approval = serde_json::from_slice(&bytes)
+        .map_err(|_| unavailable("Could not decode setup process approval"))?;
+    Ok(approval_allows(&approval, current))
+}
+
+pub(super) fn run(lines: bool, prepare_approval: bool) -> Result<(), AppError> {
     let inventory = inventory()?;
     if lines {
         let version = |product: &Option<Product>| {
@@ -281,7 +401,12 @@ pub(super) fn run(lines: bool) -> Result<(), AppError> {
             inventory.service.detail.is_none()
         );
         println!("running_images={}", inventory.running_images());
-        println!("process_revision={}", inventory.process_revision()?);
+        let revision = if prepare_approval {
+            save_approval(&inventory)?
+        } else {
+            inventory.process_revision()?
+        };
+        println!("process_revision={revision}");
     } else {
         println!("{}", serde_json::json!({"ok":true, "details":inventory}));
     }
@@ -289,8 +414,119 @@ pub(super) fn run(lines: bool) -> Result<(), AppError> {
 }
 
 #[cfg(test)]
+impl Inventory {
+    pub(super) fn fixture() -> Self {
+        Inventory {
+            schema_version: 2,
+            payload_version: APP_VERSION.into(),
+            user: None,
+            machine: None,
+            system: None,
+            service: ServiceStatus::default(),
+            processes: Snapshot {
+                current_session: 2,
+                current_user_sid: "test".into(),
+                verified: vec![],
+                unverified: vec![],
+            },
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn approval_is_bound_to_the_products_service_and_desktop() {
+        let mut inventory = Inventory::fixture();
+        let revision = inventory.process_revision().unwrap();
+        inventory.service.running = true;
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        inventory.service.running = false;
+        inventory.processes.current_session = 3;
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        inventory.processes.current_session = 2;
+        inventory.machine = Some(Product {
+            code: "fixture".into(),
+            version: "0.3.3".into(),
+            package: Package::Machine,
+        });
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        let revision = inventory.process_revision().unwrap();
+        inventory
+            .processes
+            .unverified
+            .push(setup_processes::Unverified {
+                role: setup_processes::Role::Engine,
+                pid: 42,
+                session: Some(0),
+                access_unavailable: true,
+            });
+        assert_ne!(revision, inventory.process_revision().unwrap());
+        let revision = inventory.process_revision().unwrap();
+        inventory.processes.unverified.clear();
+        inventory
+            .processes
+            .verified
+            .push(setup_processes::ProcessIdentity {
+                role: setup_processes::Role::Engine,
+                pid: 42,
+                session: 0,
+                user_sid: "service".into(),
+                creation_time: 1,
+                root: RootKind::Service,
+            });
+        assert_eq!(revision, inventory.process_revision().unwrap());
+    }
+
+    #[test]
+    fn approved_processes_can_exit_but_new_or_reused_pids_need_consent() {
+        use setup_processes::{ProcessIdentity, Role, Unverified};
+        let mut before = Inventory::fixture();
+        let exact = ProcessIdentity {
+            pid: 41,
+            creation_time: 50,
+            session: 2,
+            user_sid: "test".into(),
+            role: Role::Tray,
+            root: RootKind::Client,
+        };
+        before.processes.verified.push(exact.clone());
+        before.processes.unverified.push(Unverified {
+            pid: 42,
+            role: Role::Gui,
+            session: Some(3),
+            access_unavailable: true,
+        });
+        let approval = Approval {
+            inventory: before,
+            prepared_at: 100,
+        };
+        let mut current = Inventory::fixture();
+        assert!(approval_allows(&approval, &current)); // both exited
+        current.processes.verified.push(exact.clone());
+        assert!(approval_allows(&approval, &current));
+        current.processes.verified[0].creation_time += 1;
+        assert!(!approval_allows(&approval, &current)); // PID reused
+        current.processes.verified.clear();
+        current.processes.verified.push(ProcessIdentity {
+            pid: 42,
+            creation_time: 80,
+            session: 3,
+            user_sid: "other".into(),
+            role: Role::Gui,
+            root: RootKind::Client,
+        });
+        assert!(approval_allows(&approval, &current)); // verified after UAC
+        current.processes.verified[0].creation_time = 101;
+        assert!(!approval_allows(&approval, &current));
+        current.processes.verified[0].pid = 43;
+        assert!(!approval_allows(&approval, &current));
+        current.processes.verified.clear();
+        current.processes.current_session += 1;
+        assert!(!approval_allows(&approval, &current));
+    }
 
     #[test]
     fn msi_family_identifiers_match_the_installer_sources() {

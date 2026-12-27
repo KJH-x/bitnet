@@ -23,6 +23,10 @@ if((Property $client 'UpgradeCode') -ne '{81E2553E-095D-49AF-A95A-B0FD47A3E61E}'
    (Property $service 'UpgradeCode') -ne '{7FBA8135-7341-4F91-A39E-615190032EA2}') {throw 'MSI UpgradeCode mismatch'}
 if((Property $client 'ALLUSERS') -ne '' -or (Property $clientMachine 'ALLUSERS') -ne '1' -or
    (Property $service 'ALLUSERS') -ne '1') {throw 'Client/service installation scope mismatch'}
+foreach($database in @($client,$clientMachine,$service)) {
+    if((Property $database 'MSIFASTINSTALL') -ne '1') {throw 'Expected MSIFASTINSTALL=1 for every BitNet package'}
+    if((Property $database 'DISABLEROLLBACK') -ne '') {throw 'MSI rollback must remain enabled'}
+}
 $products=@($client,$clientMachine,$service) | ForEach-Object {Property $_ 'ProductCode'} | Sort-Object -Unique
 if($products.Count -ne 3 -or $products -contains '') {throw 'Client/service ProductCode must be independent'}
 foreach($database in @($client,$clientMachine)) {

@@ -1,8 +1,10 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.2.9。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.3.7。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
-输出目录形如 `dist/BitNet-0.2.9-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
+输出目录形如 `dist/BitNet-0.3.7-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
+
+0.3.7 Windows x64 开发包包含 Setup、便携 EXE、ZIP、个人客户端 MSI、全机客户端 MSI 和服务 MSI。六个文件的 Minisign 签名及 `SHA256SUMS` 校验通过，源码指纹和构建参数见输出目录的 `build-source.json` 与 `build-info.json`。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
@@ -10,7 +12,7 @@
 | --- | --- |
 | Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
 | Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可测试 Windows 2025、macOS 26 Intel/ARM。选择 `verify_release_payloads` 可从分支执行生产载荷打包，检查 Linux 完整包和 macOS 内嵌服务 PKG。该模式使用公开信任根，产物留在 Actions。 |
-| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
+| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 和 `v0.3.7` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
 
 单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
 
@@ -40,7 +42,7 @@ WiX 固定源码 v7.0.0、提交 `b8977d6f88e7b68e000bac226a2814f236770570`。�
 
 Windows 打包先把公钥编译进维护工具并构建、签名 `Service.msi`。`Client.msi` 安装给当前用户，`ClientMachine.msi` 安装给所有用户。两者各自签名并保留同一份已签名的离线服务包。Setup 内嵌三个 MSI 及其签名，独立 MSI 同时随发行包发布。`-SkipBuild` 仅复用已带同一公钥并通过源码指纹校验的产物。
 
-Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿用已安装的模式。Setup 在事务前把用于回退的 MSI 及签名复制到受保护的暂存目录，并核对产品标识与版本。旧 Setup 尚未缓存前版安装包时，将对应的旧包及 `.minisig` 放在 Setup 同目录的 `rollback` 下，按产品分别命名为 `Client.msi`、`ClientMachine.msi` 和 `Service.msi`。缺少本次涉及的前版资料时，Setup 停在预检阶段。
+Windows 静默 Setup 必须指定 `/MODE=user` 或 `/MODE=service`。升级沿用已安装的模式。Setup 在事务前把用于回退的 MSI 及签名复制到受保护的暂存目录，并核对产品标识与版本。旧 Setup 尚未缓存前版安装包时，将对应的旧包及 `.minisig` 放在 Setup 同目录的 `rollback` 下，按产品分别命名为 `Client.msi`、`ClientMachine.msi` 和 `Service.msi`。开发分支会依次检查回退目录、维护缓存和客户端内的服务安装包。同一产品、同一版本的已验签安装包也可用于修复中断的安装。旧包不匹配时跳过该副本，完成页按组件提示，详见[维护流程](UPDATES.md)。完全缺少回退来源时仍会停止预检。
 
 ## Linux 与 macOS
 
@@ -110,6 +112,42 @@ minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
 ```
 
 ## 现有证据与待验收
+
+### 0.3.4 Windows 安装器开发检查
+
+`scripts/test-windows-setup-preflight.ps1` 以模拟维护工具检查静默模式和 1618 处理。`scripts/inspect-windows-packages.ps1` 对三个 MSI 的 Property 表检查 `MSIFASTINSTALL=1` 和 `DISABLEROLLBACK` 缺省。构建目录 `target/x86_64-pc-windows-msvc/release` 包含 7 个已编译程序和 `bitnet-build-source.json`。复用时需核对源码指纹和公钥。`/uninstall` 交互路径使用与安装相同的版本和维护工具，保留两个独立的 Windows 卸载项。
+
+在一次性离线 Windows x64 环境按 [观察器](../../scripts/test-windows-setup-vm.ps1) 的示例分开运行 `before`、`watch` 与 `after`。首装分别覆盖普通和已提权向导。升级分别覆盖窗口可见、仅托盘和已退出。联合卸载复核取消、单次授权、服务移除后客户端失败、回退与账号数据保留。记录同一快照下直接卸载和联合卸载的进程 CPU 与经过时间。真实部署与性能验证见[验收状态](STATUS.md)。
+
+### 0.3.3 Windows x64 覆盖构建
+
+`dist/BitNet-0.3.3-windows-x64/` 的 `build-source.json` 记录 152 个输入，源指纹 `6e85a19d1a32b41ff3a13cd9e67f5ee5cb0eba247d7981c51bbcd252cb6f6f5d`。6 个文件的 SHA-256 与清单一致，独立开发签名均通过校验。该构建包含中断恢复处理，MSI 事务预检与服务计时属于 0.3.4 开发分支。
+
+| 文件 | 字节数 | SHA-256 前缀 |
+| --- | ---: | --- |
+| `BitNet-0.3.3-windows-x64-Service.msi` | 2,367,488 | `9381a9ba5f8c74aa` |
+| `BitNet-0.3.3-windows-x64-Client.msi` | 13,639,680 | `2cec743122fe20f5` |
+| `BitNet-0.3.3-windows-x64-ClientMachine.msi` | 13,635,584 | `7c7be623bb622507` |
+| `BitNetSetup-0.3.3-windows-x64.exe` | 28,576,765 | `3d87b47570f42633` |
+| `BitNet-0.3.3-windows-x64.zip` | 16,437,767 | `66417e0abcdd1c69` |
+| `BitNetPortable-0.3.3-windows-x64.exe` | 7,596,519 | `eb3f33fab44ee480` |
+
+### 0.3.3 Windows x64 开发包初版
+
+`dist/BitNet-0.3.3-windows-x64/` 使用 Rust 1.98.1、Vello CPU 和静态 CRT。152 个构建输入的 SHA-256 指纹为 `c4e5c81decc27a8a59411bed24d78685fa70112cd8e59b52f8b76fbbb4658c67`，与 `build-source.json` 一致。
+
+| 文件 | 字节数 | SHA-256 前缀 |
+| --- | ---: | --- |
+| `BitNet-0.3.3-windows-x64-Service.msi` | 2,363,392 | `87ca9053d32dd3c0` |
+| `BitNet-0.3.3-windows-x64-Client.msi` | 13,639,680 | `425b35657bcf60b9` |
+| `BitNet-0.3.3-windows-x64-ClientMachine.msi` | 13,635,584 | `43d302684c84c948` |
+| `BitNetSetup-0.3.3-windows-x64.exe` | 28,580,646 | `8d018a95f65c77e3` |
+| `BitNet-0.3.3-windows-x64.zip` | 16,434,967 | `1e387ff0a42f6d8c` |
+| `BitNetPortable-0.3.3-windows-x64.exe` | 7,593,036 | `3a7a79d836250370` |
+
+Minisign 0.12 与本地开发公钥验证了全部 6 个独立签名，重算哈希与 `SHA256SUMS` 一致。3 个 MSI 的只读审计覆盖安装范围、托盘快捷方式、服务身份和数据保护。构建记录为 `development=true`、`installation_tested=false`。正式发布使用独立的 Minisign 2 签名流程。
+
+### 历史构建记录
 
 Windows x64 0.2.6 开发包位于 `dist/BitNet-0.2.6-windows-x64/`，内含 Setup（26.75 MiB，内嵌三个 MSI）、便携 EXE（7.02 MiB）、ZIP（15.31 MiB）、`Client.msi`（12.73 MiB）、`ClientMachine.msi`（12.73 MiB）、`Service.msi`（2.24 MiB），以及 6 个 `.minisig`、`SHA256SUMS`、`build-info.json` 与 `build-source.json`。`SHA256SUMS` 6 行重算一致（Setup `5bb34f25…`、Portable `f10345cd…`、ZIP `a8ea4026…`、Client `24d43253…`、ClientMachine `82b782d3…`、Service `f33b1266…`），用开发公钥验证 6 个签名全部通过；`build-info.json` 记录 `version=0.2.6`、`renderer=vello-cpu`、`source_sha256=5dd113b6fdc658c19a0ecbbe78f80e7171e3881e9889fe5c199d09bc1c07ac73`（127 个应用输入）、`development=true`、`installation_tested=false`。
 

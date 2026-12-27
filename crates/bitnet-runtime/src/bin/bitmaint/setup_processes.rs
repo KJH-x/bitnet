@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::windows::named_pipe::ClientOptions,
+    net::windows::named_pipe::{ClientOptions, NamedPipeClient},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -149,7 +149,7 @@ pub(super) struct ProcessIdentity {
     pub root: RootKind,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Unverified {
     pub pid: u32,
     pub role: Role,
@@ -157,7 +157,7 @@ pub(super) struct Unverified {
     pub access_unavailable: bool,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Deserialize, Serialize)]
 pub(super) struct Snapshot {
     pub current_session: u32,
     pub current_user_sid: String,
@@ -170,6 +170,7 @@ pub(super) struct Snapshot {
 pub(super) struct FrontendState {
     pub gui: bool,
     pub tray: bool,
+    pub personal_engine: bool,
     session: u32,
     user_sid: String,
 }
@@ -284,8 +285,8 @@ fn process_sid(process: HANDLE) -> io::Result<String> {
     Ok(text)
 }
 
-fn current_process_is_elevated() -> io::Result<bool> {
-    let token = process_token(unsafe { GetCurrentProcess() })?;
+fn process_is_elevated(process: HANDLE) -> io::Result<bool> {
+    let token = process_token(process)?;
     let mut elevation = TOKEN_ELEVATION::default();
     let mut size = 0;
     if unsafe {
@@ -327,6 +328,34 @@ fn creation_time(process: HANDLE) -> io::Result<u64> {
     Ok(u64::from(created.dwHighDateTime) << 32 | u64::from(created.dwLowDateTime))
 }
 
+fn process_exists(pid: u32) -> io::Result<bool> {
+    let snapshot = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+    if snapshot == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let _snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    if unsafe { Process32FirstW(snapshot, &mut entry) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    loop {
+        if entry.th32ProcessID == pid {
+            return Ok(true);
+        }
+        if unsafe { Process32NextW(snapshot, &mut entry) } == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+    }
+}
+
 fn process_handle(pid: u32, terminate: bool) -> io::Result<Option<OwnedHandle>> {
     let mut rights = PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE;
     if terminate {
@@ -337,10 +366,26 @@ fn process_handle(pid: u32, terminate: bool) -> io::Result<Option<OwnedHandle>> 
         return Ok(Some(unsafe { OwnedHandle::from_raw_handle(handle) }));
     }
     let error = io::Error::last_os_error();
-    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32) {
+    if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER as i32)
+        || process_exists(pid).is_ok_and(|exists| !exists)
+    {
         return Ok(None);
     }
     Err(error)
+}
+
+pub(super) fn pid_is_running(pid: u32) -> io::Result<bool> {
+    match process_handle(pid, false) {
+        Ok(Some(process)) => Ok(wait(&process, Duration::ZERO)? == ExitState::StillRunning),
+        Ok(None) => Ok(false),
+        Err(error) => {
+            if process_exists(pid)? {
+                Err(error)
+            } else {
+                Ok(false)
+            }
+        }
+    }
 }
 
 fn wait(process: &OwnedHandle, timeout: Duration) -> io::Result<ExitState> {
@@ -412,18 +457,27 @@ pub(super) fn snapshot(roots: &[ApprovedRoot]) -> io::Result<Snapshot> {
             .filter(|_| pid != std::process::id())
         {
             let identity = match process_handle(pid, false) {
-                Ok(Some(process)) => identify(&process, pid, role, roots),
-                Ok(None) => Ok(None),
-                Err(error) => Err(error),
+                Ok(Some(process)) => {
+                    let identity = identify(&process, pid, role, roots);
+                    if wait(&process, Duration::ZERO).is_ok_and(|state| state == ExitState::Exited)
+                    {
+                        None
+                    } else {
+                        Some(identity)
+                    }
+                }
+                Ok(None) => None,
+                Err(error) => Some(Err(error)),
             };
             match identity {
-                Ok(Some(identity)) => result.verified.push(identity),
-                other => result.unverified.push(Unverified {
+                Some(Ok(Some(identity))) => result.verified.push(identity),
+                Some(other) => result.unverified.push(Unverified {
                     pid,
                     role,
                     session: session(pid).ok(),
                     access_unavailable: other.is_err(),
                 }),
+                None => {}
             }
         }
         if unsafe { Process32NextW(raw, &mut entry) } == 0 {
@@ -441,24 +495,56 @@ pub(super) fn snapshot(roots: &[ApprovedRoot]) -> io::Result<Snapshot> {
     Ok(result)
 }
 
+fn stopped_service() -> bool {
+    let state = bitnet_platform::service::status();
+    state.installed && !state.running && state.detail.is_none()
+}
+
 fn revalidate(
     identity: &ProcessIdentity,
     roots: &[ApprovedRoot],
     terminate: bool,
 ) -> io::Result<Option<OwnedHandle>> {
-    if identity.pid <= 4 || identity.pid == std::process::id() || identity.root == RootKind::Service
+    if identity.pid <= 4
+        || identity.pid == std::process::id()
+        || (identity.root == RootKind::Service
+            && terminate
+            && (identity.role != Role::Engine || !stopped_service()))
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let Some(process) = process_handle(identity.pid, terminate)? else {
+    let handle = process_handle(identity.pid, terminate);
+    let Some(process) = (match handle {
+        Err(error) if terminate => {
+            // Termination access can fail after the target has already exited.
+            if let Ok(Some(query)) = process_handle(identity.pid, false) {
+                if wait(&query, Duration::ZERO)? == ExitState::Exited
+                    || creation_time(query.as_raw_handle())? != identity.creation_time
+                {
+                    return Ok(None);
+                }
+            }
+            return Err(error);
+        }
+        other => other?,
+    }) else {
         return Ok(None);
     };
-    if wait(&process, Duration::ZERO)? == ExitState::Exited
-        || creation_time(process.as_raw_handle())? != identity.creation_time
-    {
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
         return Ok(None);
     }
-    if identify(&process, identity.pid, identity.role, roots)?.as_ref() != Some(identity) {
+    let created = creation_time(process.as_raw_handle());
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
+        return Ok(None);
+    }
+    if created? != identity.creation_time {
+        return Ok(None);
+    }
+    let actual = identify(&process, identity.pid, identity.role, roots);
+    if wait(&process, Duration::ZERO)? == ExitState::Exited {
+        return Ok(None);
+    }
+    if actual?.as_ref() != Some(identity) {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
     Ok(Some(process))
@@ -469,7 +555,7 @@ enum DesktopRequest {
     Quit,
 }
 
-fn desktop_request(
+async fn desktop_request(
     identity: &ProcessIdentity,
     request: DesktopRequest,
     timeout: Duration,
@@ -486,49 +572,54 @@ fn desktop_request(
         r"\\.\pipe\BitNet{role}-v1-{}-{}",
         identity.session, identity.user_sid
     );
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?
-        .block_on(async {
-            tokio::time::timeout(timeout, async {
-                let mut pipe = ClientOptions::new().open(&pipe_name)?;
-                let (mut pid, mut session) = (0, 0);
-                if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0
-                    || pid != identity.pid
-                    || unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut session) }
-                        == 0
-                    || session != identity.session
-                {
-                    return Err(io::ErrorKind::PermissionDenied.into());
-                }
-                let (command, expected): (&[u8], Vec<u8>) = match request {
-                    DesktopRequest::Ping => (b"PING\n", b"PONG\n".to_vec()),
-                    DesktopRequest::Quit => (b"QUIT\n", format!("ACK {pid}\n").into_bytes()),
-                };
-                pipe.write_all(command).await?;
-                for byte in expected {
-                    if pipe.read_u8().await? != byte {
-                        return Ok(false);
-                    }
-                }
-                Ok(true)
-            })
-            .await
-        })?
+    tokio::time::timeout(timeout, async {
+        let pipe = ClientOptions::new().open(&pipe_name)?;
+        exchange(pipe, identity, request).await
+    })
+    .await?
+}
+
+async fn exchange(
+    mut pipe: NamedPipeClient,
+    identity: &ProcessIdentity,
+    request: DesktopRequest,
+) -> io::Result<bool> {
+    let (mut pid, mut session) = (0, 0);
+    if unsafe { GetNamedPipeServerProcessId(pipe.as_raw_handle(), &mut pid) } == 0
+        || pid != identity.pid
+        || unsafe { GetNamedPipeServerSessionId(pipe.as_raw_handle(), &mut session) } == 0
+        || session != identity.session
+    {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
+    let (command, expected): (&[u8], Vec<u8>) = match request {
+        DesktopRequest::Ping => (b"PING\n", b"PONG\n".to_vec()),
+        DesktopRequest::Quit => (b"QUIT\n", format!("ACK {pid}\n").into_bytes()),
+    };
+    pipe.write_all(command).await?;
+    for byte in expected {
+        if pipe.read_u8().await? != byte {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 impl Snapshot {
-    pub(super) fn current_frontends(&self, roots: &[ApprovedRoot]) -> FrontendState {
+    pub(super) async fn current_frontends(&self, roots: &[ApprovedRoot]) -> FrontendState {
         let mut state = FrontendState {
             gui: false,
             tray: false,
+            personal_engine: false,
             session: self.current_session,
             user_sid: self.current_user_sid.clone(),
         };
         for identity in self.verified.iter().filter(|identity| {
-            identity.session == state.session && identity.user_sid == state.user_sid
+            identity.root == RootKind::Client
+                && identity.session == state.session
+                && identity.user_sid == state.user_sid
         }) {
-            if matches!(identity.role, Role::Gui | Role::Tray) {
+            if matches!(identity.role, Role::Gui | Role::Tray | Role::Engine) {
                 if let Ok(Some(_handle)) = revalidate(identity, roots, false) {
                     match identity.role {
                         Role::Gui => {
@@ -537,9 +628,11 @@ impl Snapshot {
                                 DesktopRequest::Ping,
                                 Duration::from_millis(500),
                             )
+                            .await
                             .unwrap_or(false)
                         }
                         Role::Tray => state.tray = true,
+                        Role::Engine => state.personal_engine = true,
                         _ => {}
                     }
                 }
@@ -550,7 +643,7 @@ impl Snapshot {
 }
 
 /// Request graceful desktop shutdown and wait on the verified process itself.
-pub(super) fn request_exit(
+pub(super) async fn request_exit(
     identity: &ProcessIdentity,
     roots: &[ApprovedRoot],
     timeout: Duration,
@@ -560,15 +653,18 @@ pub(super) fn request_exit(
     };
     if !matches!(identity.role, Role::Gui | Role::Tray)
         || identity.session != session(std::process::id())?
+        || identity.user_sid != process_sid(unsafe { GetCurrentProcess() })?
     {
-        return Ok(ExitState::StillRunning);
+        // Never send another desktop a request on our own session's pipe.
+        return wait(&process, timeout);
     }
     let deadline = Instant::now() + timeout;
     let _ = desktop_request(
         identity,
         DesktopRequest::Quit,
         timeout.min(Duration::from_secs(2)),
-    );
+    )
+    .await;
     wait(&process, deadline.saturating_duration_since(Instant::now()))
 }
 
@@ -592,6 +688,9 @@ pub(super) fn force_exit(
     let Some(process) = revalidate(identity, roots, true)? else {
         return Ok(ExitState::Exited);
     };
+    if identity.root == RootKind::Service && !stopped_service() {
+        return Err(io::ErrorKind::PermissionDenied.into());
+    }
     if unsafe { TerminateProcess(process.as_raw_handle(), 1) } == 0 {
         let error = io::Error::last_os_error();
         if wait(&process, Duration::ZERO)? != ExitState::Exited {
@@ -601,32 +700,43 @@ pub(super) fn force_exit(
     wait(&process, timeout)
 }
 
-/// The original, unelevated participant restores only its own desktop state.
-pub(super) fn restore_current_frontends(
+#[path = "setup_launch.rs"]
+mod launch;
+
+pub(super) async fn open_client(root: &ApprovedRoot) -> io::Result<()> {
+    launch::start(root, launch::DesktopAction::Window).await
+}
+
+/// Only the initiating user session may restore its own desktop.
+pub(super) async fn restore_current_frontends(
     state: &FrontendState,
     root: &ApprovedRoot,
     tray_can_show: bool,
+    system: bool,
 ) -> io::Result<()> {
-    if !state.gui && !state.tray {
-        return Ok(());
-    }
+    use launch::DesktopAction;
     if root.kind != RootKind::Client
         || state.session != session(std::process::id())?
         || state.user_sid != process_sid(unsafe { GetCurrentProcess() })?
-        || current_process_is_elevated()?
+        || root.user_sid.as_ref() != Some(&state.user_sid)
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    let (role, args): (_, &[&str]) = if !state.gui {
-        (Role::Tray, &[])
-    } else if tray_can_show {
-        (Role::Tray, &["--show"])
-    } else {
-        (Role::Gui, &["--show"])
-    };
-    std::process::Command::new(root.image(role)?)
-        .args(args)
-        .spawn()?;
+    if state.personal_engine {
+        launch::start(root, DesktopAction::PersonalEngine).await?;
+    }
+    if state.gui {
+        let action = if system && tray_can_show {
+            DesktopAction::SystemWindow
+        } else if tray_can_show {
+            DesktopAction::Window
+        } else {
+            DesktopAction::LegacyWindow
+        };
+        launch::start(root, action).await?;
+    } else if state.tray {
+        launch::start(root, DesktopAction::TrayOnly).await?;
+    }
     Ok(())
 }
 
@@ -657,17 +767,18 @@ mod tests {
         assert!(Role::from_image("bitnet-gui.exe.backup").is_none());
     }
 
-    #[test]
-    fn frontend_recovery_rejects_a_different_session() {
+    #[tokio::test]
+    async fn frontend_recovery_rejects_a_different_session() {
         let path = std::env::current_exe().unwrap();
         let root = ApprovedRoot::current_user_client(path.parent().unwrap()).unwrap();
         let inventory = snapshot(&[]).unwrap();
-        let mut state = inventory.current_frontends(&[]);
+        let mut state = inventory.current_frontends(&[]).await;
         assert!(!state.gui && !state.tray);
         state.gui = true;
         state.session ^= 1;
         assert_eq!(
-            restore_current_frontends(&state, &root, true)
+            restore_current_frontends(&state, &root, true, false)
+                .await
                 .unwrap_err()
                 .kind(),
             io::ErrorKind::PermissionDenied
@@ -696,15 +807,21 @@ mod tests {
         }
     }
 
-    #[test]
-    fn shutdown_cannot_act_on_unapproved_image_or_stale_process_identity() {
+    #[tokio::test(flavor = "current_thread")]
+    async fn shutdown_cannot_act_on_unapproved_image_or_stale_process_identity() {
+        for role in [Role::Tui, Role::Gui, Role::Tray] {
+            exercise_shutdown(role).await;
+        }
+    }
+
+    async fn exercise_shutdown(role: Role) {
         let test_image = std::env::current_exe().unwrap();
         let directory = test_image
             .parent()
             .unwrap()
             .join(format!("setup-process-test-{}", std::process::id()));
         std::fs::create_dir(&directory).unwrap();
-        let image = directory.join(Role::Tui.image());
+        let image = directory.join(role.image());
         std::fs::copy(test_image, &image).unwrap();
         let child = Command::new(&image)
             .args([
@@ -752,12 +869,24 @@ mod tests {
             io::ErrorKind::PermissionDenied
         );
         assert_eq!(
-            request_exit(exact, &roots, Duration::ZERO).unwrap(),
+            request_exit(exact, &roots, Duration::ZERO).await.unwrap(),
             ExitState::StillRunning
         );
         assert!(fixture.child.try_wait().unwrap().is_none());
         assert_eq!(
             force_exit(exact, &roots, Duration::from_secs(2)).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            force_exit(exact, &roots, Duration::ZERO).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            await_exit(exact, &roots, Duration::ZERO).unwrap(),
+            ExitState::Exited
+        );
+        assert_eq!(
+            request_exit(exact, &roots, Duration::ZERO).await.unwrap(),
             ExitState::Exited
         );
     }

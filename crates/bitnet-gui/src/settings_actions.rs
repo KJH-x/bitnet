@@ -6,17 +6,32 @@ use bitnet_runtime::{
     update_policy::{self, DesktopUpdatePath, UpdateOutcome},
 };
 use iced::Task;
-use std::{
-    path::PathBuf,
-    process::{Command, Stdio},
-};
+use std::path::PathBuf;
+#[cfg(not(windows))]
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+mod save_dialog;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum ExportError {
+    Dialog,
+    #[cfg(windows)]
+    Windows(&'static str, i32),
+    Write,
+}
 
 #[derive(Default)]
 pub(crate) struct SettingsActions {
     pub update_release: Option<String>,
+    pub up_to_date: bool,
     pub update_install: Option<UpdateInstall>,
+    pub editor_result: Option<Result<(), String>>,
+    pub editor_edit: Option<std::time::Instant>,
     pub ipv6_editor: Option<Vec<String>>,
     pub export_pending: bool,
+    #[cfg(windows)]
+    saving_file: bool,
     log_refresh_requested: bool,
     update_entry_requested: bool,
     request_serial: u64,
@@ -55,16 +70,15 @@ pub(crate) enum Action {
     VerifiedUpdate(u64, Result<Option<CheckedUpdate>, AppError>),
     InstallVerifiedUpdate,
     CloseInstaller,
+    OpenLogFolder,
+    LogFolderOpened(bool),
+    ExportHistory,
+    HistoryExportPrepared(Scope, Result<String, AppError>),
+    HistoryExportSaved(Result<bool, ExportError>),
     Export(ExportTo),
     ExportPrepared(ExportTo, Scope, Result<String, AppError>),
     ExportCopied(bool),
-    ExportSaved(Result<bool, ()>),
-}
-
-impl Action {
-    pub(crate) fn requires_advanced(&self) -> bool {
-        matches!(self, Self::OpenIpv6Editor | Self::Export(_))
-    }
+    ExportSaved(Result<bool, ExportError>),
 }
 
 impl SettingsActions {
@@ -75,15 +89,14 @@ impl SettingsActions {
 
     pub fn reset_scope(&mut self) {
         self.update_release = None;
+        self.up_to_date = false;
         self.update_install = None;
         self.ipv6_editor = None;
+        self.editor_edit = None;
+        self.editor_result = None;
         self.update_request = None;
         self.log_refresh_requested = true;
         self.update_entry_requested = true;
-    }
-
-    pub fn close_dialog(&mut self) -> bool {
-        self.ipv6_editor.take().is_some() || self.update_install.take().is_some()
     }
 
     pub fn checking_update(&self) -> bool {
@@ -125,6 +138,15 @@ impl App {
     }
 
     pub(crate) fn setting_completed(&self, change: &str) -> String {
+        if self.compact_dashboard() && self.page == Page::Dashboard {
+            return if self.english() {
+                change.to_owned()
+            } else if change.starts_with("启用") || change.starts_with("停用") {
+                format!("已{change}")
+            } else {
+                format!("已保存 · {change}")
+            };
+        }
         let completed = self.t("操作已完成", "Operation completed");
         format!("{completed} [{change}]")
     }
@@ -135,7 +157,7 @@ impl App {
             (
                 previous.gui_autostart,
                 saved.gui_autostart,
-                self.t("客户端登录时启动", "desktop launch at sign-in"),
+                self.t("登录时启动", "Start at sign-in"),
             ),
             (
                 previous.start_hidden,
@@ -246,7 +268,7 @@ impl App {
             changes.push(format!(
                 "{} {}",
                 self.t("日志级别", "Log level"),
-                saved.log_level
+                crate::views::level_name(&saved.log_level, self.english())
             ));
         }
         for (changed, label) in [
@@ -293,15 +315,12 @@ impl App {
     }
 
     pub(crate) fn refresh_settings_log_size(&mut self) -> Task<Message> {
-        if self.page != Page::Settings
-            || self.settings_tab != SettingsTab::Diagnostics
-            || !self.settings_actions.log_refresh_requested
-            || !self.can_read_log_size()
-        {
+        let visible = self.page == Page::Settings && self.settings_tab == SettingsTab::Diagnostics;
+        if !visible || !self.settings_actions.log_refresh_requested || !self.can_read_log_size() {
             return Task::none();
         }
         self.settings_actions.log_refresh_requested = false;
-        self.execute(bitnet_core::Command::LogSize)
+        self.read_log_size()
     }
 
     pub(crate) fn check_desktop_update(&mut self, trigger: CheckTrigger) -> Task<Message> {
@@ -361,6 +380,7 @@ impl App {
             return Task::none();
         }
         self.settings_actions.update_request = None;
+        self.settings_actions.up_to_date = matches!(result, Ok(UpdateOutcome::NoUpdate));
         self.update_policy
             .complete(result.is_ok(), bitnet_core::now_secs());
         match result {
@@ -385,7 +405,17 @@ impl App {
                 self.settings_actions.update_release = None;
                 self.show_notice(false, message);
             }
-            Ok(UpdateOutcome::NoUpdate | UpdateOutcome::Unconfigured) => {
+            Ok(UpdateOutcome::Unconfigured) => {
+                self.settings_actions.update_release = None;
+                if matches!(trigger, CheckTrigger::User) {
+                    self.show_notice(
+                        true,
+                        self.t("未配置更新来源", "No update source configured")
+                            .into(),
+                    );
+                }
+            }
+            Ok(UpdateOutcome::NoUpdate) => {
                 self.settings_actions.update_release = None;
                 if matches!(trigger, CheckTrigger::User) {
                     self.show_notice(
@@ -439,19 +469,7 @@ impl App {
                     targets.remove(index);
                 }
             }
-            Action::SaveIpv6Targets => {
-                if let Some(targets) = self.settings_actions.ipv6_editor.clone() {
-                    match self.draft.settings.set_ipv6_targets(targets) {
-                        Ok(()) => {
-                            self.settings_actions.ipv6_editor = None;
-                            self.clear_notice();
-                            self.mark_settings_dirty();
-                            return self.save_settings();
-                        }
-                        Err(error) => self.error(error),
-                    }
-                }
-            }
+            Action::SaveIpv6Targets => return self.save_editor(true),
             Action::CloseIpv6Editor => self.settings_actions.ipv6_editor = None,
             Action::OpenReleaseDownloads => {
                 if !crate::preview_only() {
@@ -519,6 +537,58 @@ impl App {
                 return self.maintain(action);
             }
             Action::CloseInstaller => self.settings_actions.update_install = None,
+            Action::OpenLogFolder => {
+                if crate::preview_only() {
+                    return Task::none();
+                }
+                return Task::perform(
+                    bitnet_runtime::diagnostics::open_log_folder(self.update_scope()),
+                    |ok| Message::SettingsAction(Action::LogFolderOpened(ok)),
+                );
+            }
+            Action::LogFolderOpened(ok) => {
+                if !ok {
+                    self.show_notice(
+                        true,
+                        self.t("无法打开日志目录", "Could not open the log folder")
+                            .into(),
+                    );
+                }
+            }
+            Action::ExportHistory => {
+                if crate::preview_only()
+                    || self.busy
+                    || self.settings_actions.export_pending
+                    || !self.snapshot_current
+                {
+                    return Task::none();
+                }
+                self.settings_actions.export_pending = true;
+                let scope = self.update_scope();
+                return Task::perform(export_history(scope), move |result| {
+                    Message::SettingsAction(Action::HistoryExportPrepared(scope, result))
+                });
+            }
+            Action::HistoryExportPrepared(scope, result) => {
+                match result {
+                    Ok(encoded) if scope == self.update_scope() && self.snapshot_current => {
+                        return self.save_export(encoded, true);
+                    }
+                    Ok(_) => {
+                        self.show_notice(
+                            true,
+                            self.t(
+                                "后台连接已变化，请重新导出",
+                                "Engine changed. Export again.",
+                            )
+                            .into(),
+                        );
+                    }
+                    Err(error) => self.show_notice(true, error.message),
+                }
+                self.settings_actions.export_pending = false;
+            }
+            Action::HistoryExportSaved(result) => self.export_finished(result, true),
             Action::Export(destination) => {
                 if self.busy || self.settings_actions.export_pending || !self.snapshot_current {
                     return Task::none();
@@ -574,7 +644,7 @@ impl App {
                     ExportTo::Clipboard => iced::clipboard::write(encoded).map(|result| {
                         Message::SettingsAction(Action::ExportCopied(result.is_ok()))
                     }),
-                    ExportTo::File => save_settings_export(encoded, self.english()),
+                    ExportTo::File => self.save_export(encoded, false),
                 };
             }
             Action::ExportCopied(copied) => {
@@ -589,92 +659,232 @@ impl App {
                     .into(),
                 );
             }
-            Action::ExportSaved(saved) => {
-                self.settings_actions.export_pending = false;
-                match saved {
-                    Ok(true) => self.show_notice(
-                        false,
-                        self.t("设置已导出到文件", "Settings exported to file")
-                            .into(),
-                    ),
-                    Ok(false) => {}
-                    Err(()) => self.show_notice(
-                        true,
-                        self.t(
-                            "无法打开保存窗口或写入文件",
-                            "Could not open the save dialog or write the file",
-                        )
-                        .into(),
-                    ),
-                }
-            }
+            Action::ExportSaved(saved) => self.export_finished(saved, false),
         }
         Task::none()
     }
+
+    fn export_finished(&mut self, result: Result<bool, ExportError>, history: bool) {
+        self.settings_actions.export_pending = false;
+        #[cfg(windows)]
+        {
+            self.settings_actions.saving_file = false;
+        }
+        let message = match result {
+            Ok(false) => return,
+            Ok(true) if history => self
+                .t("全部事件日志已导出", "All retained events exported")
+                .into(),
+            Ok(true) => self
+                .t("设置已导出到文件", "Settings exported to file")
+                .into(),
+            Err(ExportError::Write) if history => self
+                .t("无法写入日志文件", "Could not write the event log")
+                .into(),
+            Err(ExportError::Write) => self
+                .t("无法写入设置文件", "Could not write the settings file")
+                .into(),
+            Err(ExportError::Dialog) => self
+                .t("无法打开保存窗口", "Could not open the save dialog")
+                .into(),
+            #[cfg(windows)]
+            Err(ExportError::Windows(stage, code)) => {
+                let title = self.t("保存窗口出错", "Save dialog failed");
+                format!("{title} ({stage}, 0x{code:08X})")
+            }
+        };
+        self.show_notice(result.is_err(), message);
+    }
+
+    fn save_export(&mut self, encoded: String, history: bool) -> Task<Message> {
+        let english = self.english();
+        #[cfg(windows)]
+        {
+            let Some(id) = self
+                .window
+                .filter(|_| self.window_ready && self.desktop_exit == crate::DesktopExit::Visible)
+            else {
+                self.settings_actions.export_pending = false;
+                return Task::none();
+            };
+            self.settings_actions.saving_file = true;
+            iced::window::run(id, move |window| (save_dialog::owner(window), encoded)).then(
+                move |(owner, encoded)| {
+                    write_export(encoded, history, move || {
+                        save_dialog::choose(owner.ok_or(ExportError::Dialog)?, english, history)
+                    })
+                },
+            )
+        }
+        #[cfg(not(windows))]
+        write_export(encoded, history, move || {
+            save_dialog(english, history).map_err(|_| ExportError::Dialog)
+        })
+    }
+
+    // Keep the owner alive until the modal dialog and any atomic write have finished.
+    // Tray quit can arrive while the shell is still creating the dialog.
+    #[cfg(windows)]
+    pub(super) fn cancel_export_before_close(&self) -> Option<Task<Message>> {
+        if !self.settings_actions.saving_file {
+            return None;
+        }
+        let id = self.window?;
+        Some(
+            iced::window::run(id, |window| save_dialog::dismiss(window))
+                .discard()
+                .chain(Task::perform(
+                    async { tokio::time::sleep(std::time::Duration::from_millis(100)).await },
+                    |_| Message::CloseAfterExport,
+                )),
+        )
+    }
 }
 
-fn save_settings_export(encoded: String, english: bool) -> Task<Message> {
+fn export_date(at: u64, local: bool) -> Option<String> {
+    let utc = time::OffsetDateTime::from_unix_timestamp(i64::try_from(at).ok()?).ok()?;
+    let dt = if local {
+        utc.to_offset(time::UtcOffset::local_offset_at(utc).ok()?)
+    } else {
+        utc
+    };
+    let offset = dt.offset().whole_seconds();
+    let zone = if offset == 0 {
+        "Z".to_owned()
+    } else {
+        let seconds = offset.unsigned_abs();
+        format!(
+            "{}{:02}:{:02}",
+            if offset < 0 { '-' } else { '+' },
+            seconds / 3600,
+            (seconds / 60) % 60
+        )
+    };
+    Some(format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}{zone}",
+        dt.year(),
+        dt.month() as u8,
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    ))
+}
+
+#[cfg(test)]
+#[test]
+fn exported_log_date_keeps_the_original_epoch() {
+    assert_eq!(
+        export_date(0, false).as_deref(),
+        Some("1970-01-01T00:00:00Z")
+    );
+    assert_eq!(
+        export_date(1_798_000_000, false).as_deref(),
+        Some("2026-12-23T04:26:40Z")
+    );
+    assert!(export_date(u64::MAX, false).is_none());
+}
+
+async fn export_history(scope: Scope) -> Result<String, AppError> {
+    let client = Client::exact(scope);
+    let mut before = i64::MAX;
+    let mut limit = 30;
+    let mut events = Vec::new();
+    loop {
+        let result = client
+            .command(bitnet_core::Command::HistoryBefore {
+                limit,
+                before_id: before,
+            })
+            .await;
+        let rows = match result {
+            Ok(ReplyData::History(rows)) => rows,
+            Err(_) if limit > 1 => {
+                // A page may exceed the IPC frame limit. Retry from the same cursor.
+                limit = (limit / 2).max(1);
+                continue;
+            }
+            Err(error) => return Err(error),
+            _ => {
+                return Err(AppError::new(
+                    ErrorCode::Incompatible,
+                    "Unexpected history response",
+                ))
+            }
+        };
+        if rows.is_empty() {
+            break;
+        }
+        if rows.iter().any(|row| row.id >= before)
+            || rows.windows(2).any(|pair| pair[0].id <= pair[1].id)
+        {
+            return Err(AppError::new(
+                ErrorCode::Incompatible,
+                "Invalid history page",
+            ));
+        }
+        before = rows.last().unwrap().id;
+        events.extend(rows);
+    }
+    let exported_at = bitnet_core::now_secs();
+    let events = events
+        .into_iter()
+        .map(|event| {
+            let mut value = serde_json::json!(event);
+            value["at_utc"] = serde_json::json!(export_date(event.at, false));
+            value["at_local"] = serde_json::json!(export_date(event.at, true));
+            value
+        })
+        .collect::<Vec<_>>();
+    serde_json::to_string_pretty(&serde_json::json!({
+        "schema_version": 2, "scope": scope, "exported_at": exported_at,
+        "exported_at_utc": export_date(exported_at, false),
+        "exported_at_local": export_date(exported_at, true), "events": events,
+    }))
+    .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode event history"))
+}
+
+fn write_export(
+    encoded: String,
+    history: bool,
+    choose: impl FnOnce() -> Result<Option<PathBuf>, ExportError> + Send + 'static,
+) -> Task<Message> {
     let (send, receive) = iced::futures::channel::oneshot::channel();
     let _ = std::thread::Builder::new().spawn(move || {
-        let result = (|| {
-            let Some(path) = save_dialog(english)? else {
-                return Ok(false);
-            };
-            if !path.is_absolute() {
-                return Err(());
-            }
-            bitnet_runtime::persistence::atomic_write(&path, encoded.as_bytes()).map_err(|_| ())?;
-            Ok(true)
-        })();
+        let result = choose().and_then(|choice| save_file(choice, &encoded));
         let _ = send.send(result);
     });
-    Task::perform(async move { receive.await.unwrap_or(Err(())) }, |result| {
-        Message::SettingsAction(Action::ExportSaved(result))
-    })
+    Task::perform(
+        async move { receive.await.unwrap_or(Err(ExportError::Dialog)) },
+        move |result| {
+            Message::SettingsAction(if history {
+                Action::HistoryExportSaved(result)
+            } else {
+                Action::ExportSaved(result)
+            })
+        },
+    )
 }
 
-#[cfg(windows)]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
-    use std::os::windows::process::CommandExt as _;
-    let system = std::env::var_os("SystemRoot").ok_or(())?;
-    let program = PathBuf::from(system).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
-    let mut command = Command::new(program);
-    command.creation_flags(0x0800_0000);
-    command.env("BITNET_SAVE_LANGUAGE", if english { "en" } else { "zh" });
-    command.args([
-        "-NoProfile",
-        "-STA",
-        "-Command",
-        r#"
-$ErrorActionPreference = 'Stop'
-[Console]::OutputEncoding = New-Object Text.UTF8Encoding($false)
-try {
-    Add-Type -AssemblyName System.Windows.Forms
-    $dialog = New-Object Windows.Forms.SaveFileDialog
-    $dialog.Title = if ($env:BITNET_SAVE_LANGUAGE -eq 'en') { 'Export settings' } else {
-        -join [char[]]@(0x5BFC, 0x51FA, 0x8BBE, 0x7F6E)
+fn save_file(choice: Option<PathBuf>, encoded: &str) -> Result<bool, ExportError> {
+    let Some(path) = choice else {
+        return Ok(false);
+    };
+    if !path.is_absolute() {
+        return Err(ExportError::Write);
     }
-    $dialog.FileName = 'bitnet-settings.json'
-    $dialog.Filter = 'JSON (*.json)|*.json'
-    $dialog.DefaultExt = 'json'
-    $dialog.RestoreDirectory = $true
-    $dialog.OverwritePrompt = $true
-    if ($dialog.ShowDialog() -ne [Windows.Forms.DialogResult]::OK) { exit 1 }
-    [Console]::Write($dialog.FileName)
-} catch {
-    exit 2
-} finally { if ($dialog) { $dialog.Dispose() } }
-"#,
-    ]);
-    dialog_output(command)
+    bitnet_runtime::persistence::atomic_write(&path, encoded.as_bytes())
+        .map_err(|_| ExportError::Write)?;
+    Ok(true)
 }
 
 #[cfg(target_os = "linux")]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
-    let title = if english {
-        "Export settings"
-    } else {
-        "导出设置"
+fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
+    let (title, name) = match (english, history) {
+        (true, true) => ("Export event history", "bitnet-events.json"),
+        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, false) => ("Export settings", "bitnet-settings.json"),
+        (false, false) => ("导出设置", "bitnet-settings.json"),
     };
     let kde = std::env::var("XDG_CURRENT_DESKTOP")
         .unwrap_or_default()
@@ -695,7 +905,7 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
             "--title",
             title,
             "--getsavefilename",
-            "bitnet-settings.json",
+            name,
             "*.json|JSON (*.json)",
         ]);
     } else {
@@ -706,7 +916,7 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
             "--title",
             title,
             "--filename",
-            "bitnet-settings.json",
+            name,
             "--file-filter",
             "JSON | *.json",
         ]);
@@ -715,17 +925,19 @@ fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
 }
 
 #[cfg(target_os = "macos")]
-fn save_dialog(english: bool) -> Result<Option<PathBuf>, ()> {
-    let prompt = if english {
-        "Export settings"
-    } else {
-        "导出设置"
+fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
+    let (prompt, name) = match (english, history) {
+        (true, true) => ("Export event history", "bitnet-events.json"),
+        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, false) => ("Export settings", "bitnet-settings.json"),
+        (false, false) => ("导出设置", "bitnet-settings.json"),
     };
     let mut command = Command::new("/usr/bin/osascript");
-    command.args(["-e", "on run argv", "-e", "try", "-e", "return POSIX path of (choose file name with prompt (item 1 of argv) default name \"bitnet-settings.json\")", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try", "-e", "end run", prompt]);
+    command.args(["-e", "on run argv", "-e", "try", "-e", "return POSIX path of (choose file name with prompt (item 1 of argv) default name (item 2 of argv))", "-e", "on error number -128", "-e", "return \"\"", "-e", "end try", "-e", "end run", prompt, name]);
     dialog_output(command)
 }
 
+#[cfg(not(windows))]
 fn dialog_output(mut command: Command) -> Result<Option<PathBuf>, ()> {
     let output = command
         .stdin(Stdio::null())
@@ -742,4 +954,38 @@ fn dialog_output(mut command: Command) -> Result<Option<PathBuf>, ()> {
     let value = String::from_utf8(output.stdout).map_err(|_| ())?;
     let path = value.trim_end_matches(['\r', '\n']);
     Ok((!path.is_empty()).then(|| PathBuf::from(path)))
+}
+
+#[cfg(test)]
+#[test]
+fn save_file_handles_cancel_and_relative_paths_without_writing() {
+    assert_eq!(save_file(None, ""), Ok(false));
+    assert_eq!(
+        save_file(Some("bitnet-settings.json".into()), ""),
+        Err(ExportError::Write)
+    );
+}
+
+#[cfg(all(windows, test))]
+#[test]
+fn tray_quit_keeps_dialog_owner_until_cancellation() {
+    use crate::DesktopExit;
+
+    let mut app = crate::tests::fixture();
+    let window = iced::window::Id::unique();
+    app.window = Some(window);
+    app.window_ready = true;
+    app.settings_actions.export_pending = true;
+    let _ = app.save_export("{}".into(), true);
+    assert!(app.request_exit().0);
+    let _ = app.close_window_for_exit();
+    assert_eq!(app.window, Some(window));
+    assert_eq!(app.desktop_exit, DesktopExit::Capturing);
+    let _ = app.update(Message::SettingsAction(Action::HistoryExportSaved(Ok(
+        false,
+    ))));
+    let _ = app.update(Message::CloseAfterExport);
+    assert!(app.window.is_none());
+    assert_eq!(app.desktop_exit, DesktopExit::Exiting);
+    assert!(!app.settings_actions.export_pending);
 }

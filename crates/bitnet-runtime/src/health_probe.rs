@@ -1,8 +1,9 @@
 use bitnet_core::{
     is_cernet_ipv6, is_public_ipv6, now_secs, parse_ipv6_target, DnsProbeObservation,
     DnsProbeResult, Health, HealthExpect, HealthProbeExpectation, HealthProbeObservation,
-    HealthStatus, HealthTarget, Ipv6EchoKind, Ipv6ProbeKind, Ipv6ProbeObservation, Ipv6Status,
-    NetworkInterface, ProbeOutcome, Settings, DNS_FREE_IPV6_TARGET,
+    HealthStatus, HealthTarget, Ipv6EchoKind, Ipv6ProbeFailure, Ipv6ProbeKind,
+    Ipv6ProbeObservation, Ipv6Status, NetworkInterface, ProbeFailureKind as Failure, ProbeOutcome,
+    ProbeStage, Settings, DNS_FREE_IPV6_TARGET,
 };
 use futures_util::future::join_all;
 use hyper_util::client::legacy::connect::HttpInfo;
@@ -20,6 +21,18 @@ pub(crate) async fn run(
     interface: Option<&NetworkInterface>,
     interfaces: &[NetworkInterface],
 ) -> HealthStatus {
+    let (mut health, ipv6_probes) =
+        tokio::join!(run_web(settings, interface), ipv6_observations(settings));
+    health.ipv6_checked_at = Some(now_secs());
+    health.ipv6_probes = ipv6_probes;
+    update_ipv6_status(&mut health, interface, interfaces, &settings.language);
+    health
+}
+
+pub(crate) async fn run_web(
+    settings: &Settings,
+    interface: Option<&NetworkInterface>,
+) -> HealthStatus {
     let targets = settings.configured_health_targets();
     let timeout = Duration::from_secs(settings.request_timeout_secs);
     let client = reqwest::Client::builder()
@@ -34,8 +47,7 @@ pub(crate) async fn run(
             .enumerate()
             .map(|(index, target)| http_probe(client.as_ref(), index + 1, target, interface)),
     );
-    let (health_probes, dns_probe, ipv6_probes) =
-        tokio::join!(health_probes, dns_probe(), ipv6_observations(settings));
+    let (health_probes, dns_probe) = tokio::join!(health_probes, dns_probe());
     let detail = |zh: &str, en: &str| localized(&settings.language, zh, en);
     let (internet, internet_detail) = if health_probes
         .iter()
@@ -76,20 +88,129 @@ pub(crate) async fn run(
             detail("DNS 查询失败", "DNS lookup failed"),
         ),
     };
-    let mut health = HealthStatus {
+    HealthStatus {
         internet,
         dns,
         checked_at: Some(now_secs()),
-        ipv6_checked_at: Some(now_secs()),
         health_probes,
         dns_probe: Some(dns_probe),
-        ipv6_probes,
         internet_detail,
         dns_detail,
         ..HealthStatus::default()
+    }
+}
+
+pub(crate) fn web_results(settings: &Settings, health: &HealthStatus, en: bool) -> Vec<String> {
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let mut lines = Vec::new();
+    for probe in &health.health_probes {
+        let name = match probe
+            .target
+            .checked_sub(1)
+            .and_then(|i| settings.health_targets.get(i))
+            .map(String::as_str)
+        {
+            Some(bitnet_core::DEFAULT_HEALTH_TEXT_URL) => "Microsoft".into(),
+            Some(bitnet_core::DEFAULT_HEALTH_STATUS_URL) => "Google".into(),
+            _ => format!("{} {}", t("站点", "Site"), probe.target),
+        };
+        if let (ProbeOutcome::UnexpectedStatus, Some(actual)) = (probe.outcome, probe.status) {
+            let expected = match probe.expect {
+                HealthProbeExpectation::Status(code) => code.to_string(),
+                _ => "2xx".into(),
+            };
+            let ms = probe.elapsed_ms;
+            lines.push(if en {
+                format!("{name} returned HTTP {actual} instead of {expected} ({ms} ms)")
+            } else {
+                format!("{name} 返回 HTTP {actual}（预期 {expected}，{ms} ms）")
+            });
+            continue;
+        }
+        let outcome = match probe.outcome {
+            ProbeOutcome::Match => t("正常", "OK"),
+            ProbeOutcome::Timeout => t("超时", "timed out"),
+            ProbeOutcome::RequestFailed if probe.status.is_some() => {
+                t("响应读取失败", "response read failed")
+            }
+            ProbeOutcome::RequestFailed => t("请求失败", "request failed"),
+            ProbeOutcome::UnexpectedStatus => t("状态码不符", "unexpected status"),
+            ProbeOutcome::UnexpectedBody => t("正文不符", "unexpected body"),
+            ProbeOutcome::BodyLimit => t("正文过大", "body too large"),
+            ProbeOutcome::InvalidTarget => t("地址无效", "invalid target"),
+        };
+        let status = probe
+            .status
+            .map(|code| format!("HTTP {code} "))
+            .unwrap_or_default();
+        lines.push(format!(
+            "{name} {status}{outcome} ({} ms)",
+            probe.elapsed_ms
+        ));
+    }
+    lines
+}
+
+pub(crate) fn dns_result(probe: &DnsProbeObservation, en: bool) -> String {
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let result = match probe.result {
+        DnsProbeResult::Ok => t("正常", "OK"),
+        DnsProbeResult::Timeout => t("超时", "timeout"),
+        DnsProbeResult::Empty => t("未返回地址", "no addresses"),
+        DnsProbeResult::LookupFailed => t("解析失败", "lookup failed"),
     };
-    update_ipv6_status(&mut health, interface, interfaces, &settings.language);
-    health
+    format!("DNS {result} ({} ms)", probe.elapsed_ms)
+}
+
+// Persist only the observations from this check. A custom URL, expected
+// response body, DNS answers and local/remote IPs can contain private data.
+pub(crate) fn degraded_event(
+    settings: &Settings,
+    health: &HealthStatus,
+) -> (String, serde_json::Value) {
+    let en = settings.language == "en";
+    let t = |zh: &'static str, english: &'static str| if en { english } else { zh };
+    let mut lines = web_results(settings, health, en);
+    let probes = &health.health_probes;
+    if probes.is_empty() {
+        lines.push(t("缺少站点检测结果", "Site results missing").into());
+    }
+    let dns = health.dns_probe.as_ref().map(|probe| {
+        lines.push(dns_result(probe,en));
+        serde_json::json!({"result":probe.result, "elapsed_ms":probe.elapsed_ms, "address_count":probe.addresses})
+    });
+    let ipv6 = match health.ipv6_status {
+        Ipv6Status::Normal | Ipv6Status::GlobalNotPreferred => t("可用", "available"),
+        Ipv6Status::Disabled => t("已停用", "disabled"),
+        Ipv6Status::LinkLocalOnly => t("仅本地链路", "link-local only"),
+        Ipv6Status::GlobalUnreachable => t("未连通", "unreachable"),
+        Ipv6Status::Unknown => t("待确认", "unconfirmed"),
+    };
+    lines.push(format!("IPv6 {ipv6}"));
+    if let Some(probe) = health.ipv6_probes.iter().find(|p| p.failure.is_some()) {
+        let result = crate::diagnostics::probe_result(probe, en);
+        lines.push(format!("IPv6 #{} · {result}", probe.target));
+    }
+    let common = probes
+        .first()
+        .map(|p| p.outcome)
+        .filter(|first| probes.iter().all(|p| p.outcome == *first));
+    let message = format!(
+        "{}{}{}",
+        t("校园网已登录。", "Signed in. "),
+        lines.join(t("。", ". ")),
+        t("。", ".")
+    );
+    (
+        message,
+        serde_json::json!({
+            "checked_at": health.checked_at, "common_outcome": common,
+            "probes": probes, "dns": dns, "ipv6_status": health.ipv6_status,
+            "ipv6_checked_at": health.ipv6_checked_at,
+            "ipv6_probes": health.redacted().ipv6_probes,
+            "internet": health.internet, "dns_health": health.dns, "ipv6_health": health.ipv6,
+        }),
+    )
 }
 
 pub(crate) async fn run_ipv6(
@@ -456,6 +577,8 @@ async fn ipv6_observations(settings: &Settings) -> Vec<Ipv6ProbeObservation> {
 #[derive(Default)]
 struct ProviderResponse {
     status: Option<u16>,
+    bytes_read: u64,
+    expected_bytes: Option<u64>,
     reported: Option<IpAddr>,
     echo: Option<Ipv6EchoKind>,
     local_address: Option<IpAddr>,
@@ -463,15 +586,114 @@ struct ProviderResponse {
     literal_https_reachable: bool,
 }
 
+impl ProviderResponse {
+    fn failure(&self, category: Failure) -> (Ipv6ProbeFailure, ProbeOutcome) {
+        let stage = match category {
+            Failure::LookupFailed => ProbeStage::Dns,
+            Failure::NoDestination => ProbeStage::Destination,
+            Failure::UnexpectedStatus => ProbeStage::Status,
+            Failure::UnexpectedBody | Failure::Challenge | Failure::PacketTooSmall => {
+                ProbeStage::Validate
+            }
+            _ if self.status.is_some() => ProbeStage::ReadBody,
+            _ => ProbeStage::Request,
+        };
+        let outcome = match category {
+            Failure::Timeout => ProbeOutcome::Timeout,
+            Failure::UnexpectedStatus => ProbeOutcome::UnexpectedStatus,
+            Failure::UnexpectedBody | Failure::Challenge | Failure::PacketTooSmall => {
+                ProbeOutcome::UnexpectedBody
+            }
+            Failure::BodyLimit => ProbeOutcome::BodyLimit,
+            _ => ProbeOutcome::RequestFailed,
+        };
+        let read_body = matches!(stage, ProbeStage::ReadBody | ProbeStage::Validate);
+        (
+            Ipv6ProbeFailure {
+                stage,
+                category,
+                bytes_read: read_body.then_some(self.bytes_read),
+                expected_bytes: self.expected_bytes,
+            },
+            outcome,
+        )
+    }
+
+    fn finish(self, observation: &mut Ipv6ProbeObservation, result: Result<(), Failure>) {
+        let outcome = match result {
+            Ok(()) => ProbeOutcome::Match,
+            Err(category) => {
+                let (mut failure, outcome) = self.failure(category);
+                if observation.attempted == 0 && category == Failure::Timeout {
+                    failure.stage = ProbeStage::Dns;
+                    observation.dns_result = Some(DnsProbeResult::Timeout);
+                }
+                observation.failure = Some(failure);
+                outcome
+            }
+        };
+        observation.status = self.status;
+        observation.timed_out = outcome == ProbeOutcome::Timeout;
+        if observation.attempted > 0 || observation.timed_out {
+            observation.outcome = Some(outcome);
+        }
+        observation.echo = if observation.timed_out {
+            Some(Ipv6EchoKind::Timeout)
+        } else {
+            self.echo
+        };
+        observation.local_address = self.local_address;
+        observation.peer_address = self.peer_address;
+        observation.local_is_v6 = self.local_address.map(|ip| ip.is_ipv6());
+        observation.reported_ipv4 = matches!(self.reported, Some(IpAddr::V4(_)));
+        observation.literal_https_reachable = self.literal_https_reachable;
+        observation.succeeded = usize::from(outcome == ProbeOutcome::Match);
+        observation.reported_address = match self.reported {
+            Some(IpAddr::V6(address)) if is_public_ipv6(address) => Some(address),
+            _ => None,
+        };
+    }
+
+    fn transport_failure(&self, error: &reqwest::Error) -> Failure {
+        use std::{error::Error, io::ErrorKind};
+        if error.is_timeout() {
+            return Failure::Timeout;
+        }
+        let mut cause = error.source();
+        while let Some(err) = cause {
+            if let Some(io) = err.downcast_ref::<std::io::Error>() {
+                match io.kind() {
+                    ErrorKind::ConnectionRefused => return Failure::ConnectionRefused,
+                    ErrorKind::ConnectionReset | ErrorKind::ConnectionAborted => {
+                        return Failure::ConnectionReset
+                    }
+                    ErrorKind::UnexpectedEof if self.status.is_some() => {
+                        return Failure::IncompleteBody
+                    }
+                    _ => {}
+                }
+            }
+            cause = err.source();
+        }
+        if self.expected_bytes.is_some_and(|n| self.bytes_read < n) {
+            Failure::IncompleteBody
+        } else if self.status.is_some() {
+            Failure::ReadFailed
+        } else if error.is_connect() {
+            Failure::Connect
+        } else {
+            Failure::Request
+        }
+    }
+}
+
 async fn provider_request(
     client: reqwest::ClientBuilder,
     url: url::Url,
     probe: Ipv6ProbeKind,
-) -> Result<ProviderResponse, (ProviderResponse, ProbeOutcome)> {
-    let mut result = ProviderResponse::default();
-    let client = client
-        .build()
-        .map_err(|_| (ProviderResponse::default(), ProbeOutcome::RequestFailed))?;
+    result: &mut ProviderResponse,
+) -> Result<(), Failure> {
+    let client = client.build().map_err(|_| Failure::ClientSetup)?;
     let callback = url
         .query_pairs()
         .find(|(key, _)| key == "callback")
@@ -484,37 +706,38 @@ async fn provider_request(
     let mut response = request
         .send()
         .await
-        .map_err(|error| (ProviderResponse::default(), request_outcome(error)))?;
+        .map_err(|error| result.transport_failure(&error))?;
     result.status = Some(response.status().as_u16());
     if let Some(info) = response.extensions().get::<HttpInfo>() {
         result.local_address = Some(info.local_addr().ip().to_canonical());
         result.peer_address = Some(info.remote_addr().ip().to_canonical());
     }
     if !response.status().is_success() {
-        return Err((result, ProbeOutcome::UnexpectedStatus));
+        return Err(Failure::UnexpectedStatus);
     }
+    result.expected_bytes = response.content_length();
     let dns_response = response
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
         .is_some_and(|header| header == "application/dns-message");
     let mut body = Vec::new();
-    loop {
-        let chunk = match response.chunk().await {
-            Ok(chunk) => chunk,
-            Err(e) => return Err((result, request_outcome(e))),
-        };
-        let Some(chunk) = chunk else { break };
-        if body.len() + chunk.len() > BODY_LIMIT {
-            return Err((result, ProbeOutcome::BodyLimit));
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| result.transport_failure(&e))?
+    {
+        result.bytes_read += chunk.len() as u64;
+        if result.bytes_read > BODY_LIMIT as u64 {
+            return Err(Failure::BodyLimit);
         }
         body.extend_from_slice(&chunk);
     }
     if direct_https {
         if dns_response && has_dns_reply_header(&body) {
             result.literal_https_reachable = true;
-            return Ok(result);
+            return Ok(());
         }
-        return Err((result, ProbeOutcome::UnexpectedBody));
+        return Err(Failure::UnexpectedBody);
     }
     let reply = classify_echo(&body, callback.as_deref());
     result.echo = Some(reply.kind());
@@ -523,9 +746,9 @@ async fn provider_request(
         // A reachable measurement point is evidence on its own, but a challenge
         // page is not: it proves only that a gate answered.
         if reply.kind() == Ipv6EchoKind::Challenge {
-            return Err((result, ProbeOutcome::UnexpectedBody));
+            return Err(Failure::Challenge);
         }
-        return Ok(result);
+        return Ok(());
     }
     let accepted = match probe {
         Ipv6ProbeKind::DualStack => {
@@ -535,12 +758,16 @@ async fn provider_request(
         _ => matches!(reply, EchoReply::Public(_)),
     };
     if !accepted {
-        return Err((result, ProbeOutcome::UnexpectedBody));
+        return Err(if reply.kind() == Ipv6EchoKind::Challenge {
+            Failure::Challenge
+        } else {
+            Failure::UnexpectedBody
+        });
     }
     if probe == Ipv6ProbeKind::LargePacket && body.len() < 1280 {
-        return Err((result, ProbeOutcome::UnexpectedBody));
+        return Err(Failure::PacketTooSmall);
     }
-    Ok(result)
+    Ok(())
 }
 
 fn has_dns_reply_header(body: &[u8]) -> bool {
@@ -695,24 +922,11 @@ async fn ipv6_probe(target: &Ipv6Target, timeout: Duration) -> Ipv6ProbeObservat
         target: target.index,
         kind: target.kind,
         probe_id: target.probe_id.clone(),
-        dns_result: None,
-        addresses: None,
-        resolved_addresses: Vec::new(),
-        local_address: None,
-        peer_address: None,
-        non_public_target: false,
-        reported_ipv4: false,
-        literal_https_reachable: false,
-        status: None,
-        outcome: None,
-        echo: None,
-        reported_address: None,
-        attempted: 0,
-        succeeded: 0,
-        local_is_v6: None,
-        timed_out: false,
-        elapsed_ms: 0,
+        ..Default::default()
     };
+    // Keep partial progress outside the future. The overall deadline can
+    // expire after headers and several body chunks have already arrived.
+    let mut response = ProviderResponse::default();
     let work = async {
         let host = target.url.host().expect("validated URL");
         let from_dns = matches!(host, url::Host::Domain(_));
@@ -731,7 +945,7 @@ async fn ipv6_probe(target: &Ipv6Target, timeout: Duration) -> Ipv6ProbeObservat
                 }
                 Err(_) => {
                     observation.dns_result = Some(DnsProbeResult::LookupFailed);
-                    return;
+                    return Err(Failure::LookupFailed);
                 }
             },
         };
@@ -742,7 +956,7 @@ async fn ipv6_probe(target: &Ipv6Target, timeout: Duration) -> Ipv6ProbeObservat
         let addresses = probe_destinations(&answers, from_dns);
         if addresses.is_empty() {
             observation.non_public_target = !answers.is_empty();
-            return;
+            return Err(Failure::NoDestination);
         }
         let mut builder = client(timeout);
         if let url::Host::Domain(name) = host {
@@ -750,36 +964,12 @@ async fn ipv6_probe(target: &Ipv6Target, timeout: Duration) -> Ipv6ProbeObservat
             builder = builder.resolve_to_addrs(name, &addresses);
         }
         observation.attempted = 1;
-        let (response, outcome) =
-            match provider_request(builder, target.url.clone(), target.kind).await {
-                Ok(response) => (response, ProbeOutcome::Match),
-                Err(error) => error,
-            };
-        observation.status = response.status;
-        observation.outcome = Some(outcome);
-        observation.echo = response.echo;
-        observation.local_address = response.local_address;
-        observation.peer_address = response.peer_address;
-        observation.local_is_v6 = response.local_address.map(|ip| ip.is_ipv6());
-        observation.reported_ipv4 = matches!(response.reported, Some(IpAddr::V4(_)));
-        observation.literal_https_reachable = response.literal_https_reachable;
-        observation.timed_out = outcome == ProbeOutcome::Timeout;
-        observation.succeeded = usize::from(outcome == ProbeOutcome::Match);
-        observation.reported_address = match response.reported {
-            Some(IpAddr::V6(address)) if is_public_ipv6(address) => Some(address),
-            _ => None,
-        };
+        provider_request(builder, target.url.clone(), target.kind, &mut response).await
     };
-    if time::timeout(timeout, work).await.is_err() {
-        observation.timed_out = true;
-        observation.outcome = Some(ProbeOutcome::Timeout);
-        observation.echo = Some(Ipv6EchoKind::Timeout);
-        if observation.dns_result.is_none()
-            && matches!(target.url.host(), Some(url::Host::Domain(_)))
-        {
-            observation.dns_result = Some(DnsProbeResult::Timeout);
-        }
-    }
+    let result = time::timeout(timeout, work)
+        .await
+        .unwrap_or(Err(Failure::Timeout));
+    response.finish(&mut observation, result);
     observation.elapsed_ms = elapsed_ms(started);
     observation
 }
@@ -857,6 +1047,172 @@ mod tests {
         assert_eq!(observation.status, Some(200));
         assert_eq!(observation.body_match, None);
         assert_eq!(observation.outcome, ProbeOutcome::RequestFailed);
+        let health = HealthStatus {
+            health_probes: vec![observation],
+            ..HealthStatus::default()
+        };
+        for (en, expected) in [
+            (false, "HTTP 200 响应读取失败"),
+            (true, "HTTP 200 response read failed"),
+        ] {
+            assert!(web_results(&Settings::default(), &health, en)[0].contains(expected));
+        }
+    }
+
+    async fn partial_provider_reply(raw: String, keep_open: bool) -> Ipv6ProbeObservation {
+        let listener = net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (release, done) = tokio::sync::oneshot::channel::<()>();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 1024];
+            assert!(stream.read(&mut request).await.unwrap() > 0);
+            stream.write_all(raw.as_bytes()).await.unwrap();
+            if keep_open {
+                let _ = done.await;
+            }
+        });
+        let url = url::Url::parse(&format!("http://{address}/secret-url?private=fixture")).unwrap();
+        let mut response = ProviderResponse::default();
+        let mut observation = Ipv6ProbeObservation {
+            target: 1,
+            attempted: 1,
+            kind: Ipv6ProbeKind::Education,
+            ..Default::default()
+        };
+        let result = time::timeout(
+            Duration::from_secs(1),
+            provider_request(
+                client(Duration::from_secs(3)),
+                url,
+                observation.kind,
+                &mut response,
+            ),
+        )
+        .await
+        .unwrap_or(Err(Failure::Timeout));
+        response.finish(&mut observation, result);
+        drop(release);
+        server.await.unwrap();
+        observation
+    }
+
+    #[tokio::test]
+    async fn interrupted_body_preserves_headers_progress_and_safe_event_evidence() {
+        use crate::diagnostics::{ipv6_probe_label, ipv6_read_progress};
+        for (keep_open, category, outcome) in [
+            (false, Failure::IncompleteBody, ProbeOutcome::RequestFailed),
+            (true, Failure::Timeout, ProbeOutcome::Timeout),
+        ] {
+            let probe = partial_provider_reply(
+                "HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nshhh".into(),
+                keep_open,
+            )
+            .await;
+            assert_eq!(probe.outcome, Some(outcome));
+            assert_eq!(probe.status, Some(200));
+            assert_eq!(probe.succeeded, 0);
+            assert_eq!(probe.local_is_v6, Some(false));
+            assert_eq!(
+                probe.failure,
+                Some(Ipv6ProbeFailure {
+                    stage: ProbeStage::ReadBody,
+                    category,
+                    bytes_read: Some(4),
+                    expected_bytes: Some(9),
+                })
+            );
+            let mut snapshot = bitnet_core::Snapshot::new(bitnet_core::Scope::User);
+            snapshot.health.ipv6_probes.push(probe.clone());
+            for en in [false, true] {
+                snapshot.settings.language = if en { "en" } else { "zh-CN" }.into();
+                let (message, details) = degraded_event(&snapshot.settings, &snapshot.health);
+                let saved = &details["ipv6_probes"][0];
+                assert_eq!(saved["failure"]["stage"], "read_body");
+                assert_eq!(saved["failure"]["bytes_read"], 4);
+                assert_eq!(saved["failure"]["expected_bytes"], 9);
+                for sensitive in ["secret-url", "private=", "127.0.0.1", "shhh"] {
+                    assert!(!details.to_string().contains(sensitive));
+                    assert!(!message.contains(sensitive));
+                }
+                let report = crate::diagnostics::collect_with_ipv6(
+                    Some(snapshot.clone()),
+                    en,
+                    true,
+                    None,
+                    None,
+                )
+                .await;
+                let progress = ipv6_read_progress(&probe, en).unwrap();
+                assert!(progress.contains("4/9 B"));
+                for fact in ["HTTP 200", ipv6_probe_label(&probe, en), &progress] {
+                    assert!(message.contains(fact), "{fact}");
+                    assert!(report.text.contains(fact), "{fact}");
+                    assert!(report
+                        .ipv6
+                        .evidence
+                        .iter()
+                        .any(|(_, value)| value.contains(fact)));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_failures_distinguish_status_body_limit_and_challenge() {
+        for (code, body, stage, category) in [
+            (
+                "403 Forbidden",
+                "denied".to_owned(),
+                ProbeStage::Status,
+                Failure::UnexpectedStatus,
+            ),
+            (
+                "200 OK",
+                "a".repeat(BODY_LIMIT + 1),
+                ProbeStage::ReadBody,
+                Failure::BodyLimit,
+            ),
+            (
+                "200 OK",
+                "<html>captcha</html>".to_owned(),
+                ProbeStage::Validate,
+                Failure::Challenge,
+            ),
+        ] {
+            let probe = partial_provider_reply(
+                format!(
+                    "HTTP/1.1 {code}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                ),
+                false,
+            )
+            .await;
+            let failure = probe.failure.unwrap();
+            assert_eq!((failure.stage, failure.category), (stage, category));
+            assert_eq!(probe.succeeded, 0);
+            if stage == ProbeStage::Status {
+                assert_eq!(failure.bytes_read, None);
+            } else {
+                assert_eq!(failure.bytes_read, Some(body.len() as u64));
+            }
+        }
+    }
+
+    #[test]
+    fn older_observations_keep_status_without_inventing_read_lengths() {
+        let old = serde_json::json!({"status":200,"outcome":"request_failed","target":1,
+            "attempted":1,"succeeded":0,"timed_out":false,"elapsed_ms":26});
+        let probe: Ipv6ProbeObservation = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            crate::diagnostics::ipv6_probe_label(&probe, false),
+            "响应读取失败"
+        );
+        assert!(crate::diagnostics::ipv6_read_progress(&probe, false).is_none());
+        assert!(serde_json::to_value(&probe)
+            .unwrap()
+            .get("failure")
+            .is_none());
     }
 
     async fn provider_fixture(
@@ -878,12 +1234,13 @@ mod tests {
             stream.write_all(raw.as_bytes()).await.unwrap();
         });
         let url = url::Url::parse(&format!("http://{address}{path}")).unwrap();
-        let response = provider_request(client(Duration::from_secs(3)), url, kind).await;
+        let mut response = ProviderResponse::default();
+        let result =
+            provider_request(client(Duration::from_secs(3)), url, kind, &mut response).await;
         server.await.unwrap();
-        match response {
-            Ok(response) => (response, ProbeOutcome::Match),
-            Err(error) => error,
-        }
+        let outcome =
+            result.map_or_else(|error| response.failure(error).1, |()| ProbeOutcome::Match);
+        (response, outcome)
     }
 
     #[tokio::test]

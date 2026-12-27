@@ -624,8 +624,10 @@ pub(super) fn subscribe(sender: watch::Sender<u64>) -> Result<ChangeGuard, AppEr
 impl Drop for ChangeGuard {
     fn drop(&mut self) {
         unsafe {
-            CancelMibChangeNotify2(self.handle);
-            drop(Box::from_raw(self.sender));
+            // Windows owns the callback context until cancellation succeeds.
+            if CancelMibChangeNotify2(self.handle) == 0 {
+                drop(Box::from_raw(self.sender));
+            }
         }
     }
 }

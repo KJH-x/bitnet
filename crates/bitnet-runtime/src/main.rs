@@ -33,16 +33,32 @@ fn main() {
             .enable_all()
             .build()
             .map_err(|_| AppError::new(ErrorCode::Internal, "无法创建引擎运行时"))?;
-        runtime.block_on(bitnet_runtime::engine::run(
+        let result = runtime.block_on(bitnet_runtime::engine::run(
             if system { Scope::System } else { Scope::User },
             simulation,
-        ))
+        ));
+        #[cfg(windows)]
+        bitnet_runtime::engine::service_phase("runtime_drop_begin");
+        // Engine state, history and pending writes have already been closed.
+        // Bound the wait for remaining background work such as OS resolution.
+        if cfg!(windows) && system && bitnet_platform::service::is_stopping() {
+            runtime.shutdown_timeout(std::time::Duration::from_millis(500));
+        } else {
+            drop(runtime);
+        }
+        #[cfg(windows)]
+        bitnet_runtime::engine::service_phase("runtime_drop_end");
+        result
     };
     let result = if system {
         bitnet_platform::service::run(run)
     } else {
         run()
     };
+    #[cfg(windows)]
+    if system {
+        bitnet_runtime::engine::service_phase("dispatcher_returned");
+    }
     if let Err(error) = result {
         if let Ok(paths) = bitnet_platform::paths(if system { Scope::System } else { Scope::User })
         {

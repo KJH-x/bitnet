@@ -1,12 +1,13 @@
-use super::{action_style, card, page_window, pair};
+use super::{action_style, card, page_window, zebra};
+use super::{Page, WIDE};
 use crate::design;
-use crate::settings_actions::{Action, ExportTo};
+use crate::settings_actions::Action;
 use crate::{
-    format_log_size, tray, App, Appearance, Confirmation, HealthCondition, HealthTarget, Language,
+    format_log_size, App, Appearance, Confirmation, HealthCondition, HealthTarget, Language,
     Message, NumericSetting, SettingFlag, SettingsTab,
 };
 use bitnet_core::{Command, APP_VERSION};
-use bitnet_launcher::WebAction;
+
 use bitnet_runtime::update_policy::{self, DesktopUpdatePath};
 use iced::{
     advanced::text as paragraph,
@@ -17,59 +18,28 @@ use iced::{
 use std::sync::OnceLock;
 
 impl SettingsTab {
-    const ALL: [Self; 6] = [
-        Self::General,
-        Self::Checks,
-        Self::Trust,
-        Self::Diagnostics,
-        Self::Updates,
-        Self::Transfer,
-    ];
-
-    fn label(self, app: &App) -> &'static str {
+    pub(super) fn label(self, app: &App) -> &'static str {
         match self {
-            Self::General => app.t("常规", "General"),
-            Self::Checks => app.t("连接检测", "Connection checks"),
+            Self::General => app.t("常规设置", "Preferences"),
+            Self::Checks => app.t("配置检测", "Configure checks"),
             Self::Trust => app.t("网络信任", "Trusted networks"),
-            Self::Diagnostics => app.t("日志", "Logs"),
-            Self::Updates => app.t("更新", "Updates"),
-            Self::Transfer => app.t("导入与导出", "Import & export"),
+            Self::Diagnostics => app.t("日志设置", "Log settings"),
+            Self::Updates => app.t("检查更新", "Check for updates"),
+            Self::Transfer => app.t("导入设置", "Import settings"),
         }
     }
 }
 
 impl App {
     pub(super) fn settings_workspace(&self, size: Size) -> Element<'_, Message> {
-        let mut tabs = row![].spacing(6);
-        let compact = size.height < 420.0;
-        let d = design::get();
-        for tab in SettingsTab::ALL {
-            if tab.requires_advanced() && !self.show_advanced {
-                continue;
-            }
-            let selected = self.settings_tab == tab;
-            tabs = tabs.push(
-                button(text(tab.label(self)).size(d.typography.body))
-                    .padding([d.space.xs, d.space.sm])
-                    .on_press_maybe((!selected).then_some(Message::SettingsTabChanged(tab)))
-                    .style(design::nav_button(selected)),
-            );
-        }
-        let section = match self.settings_tab {
+        match self.settings_tab {
             SettingsTab::General => self.general_settings(),
             SettingsTab::Checks => self.check_settings(size.width),
             SettingsTab::Trust => self.trust_settings(size),
-            SettingsTab::Diagnostics => self.diagnostics_settings(),
+            SettingsTab::Diagnostics => self.diagnostics_settings(size.width),
             SettingsTab::Updates => self.update_settings(),
             SettingsTab::Transfer => self.transfer_settings(),
-        };
-        column![
-            tabs.wrap(),
-            container(section).height(Length::Fill).width(Length::Fill),
-        ]
-        .height(Length::Fill)
-        .spacing(if compact { 6 } else { 9 })
-        .into()
+        }
     }
 
     fn trust_settings(&self, size: Size) -> Element<'_, Message> {
@@ -141,7 +111,7 @@ impl App {
                                 fingerprint: (*fingerprint).clone(),
                             }
                         )))
-                        .style(design::flat_button),
+                        .style(design::bare_button),
                 ]
                 .align_y(alignment::Vertical::Center)
                 .spacing(d.space.md),
@@ -208,93 +178,137 @@ impl App {
                 .on_press_maybe(
                     (self.snapshot_current && !self.busy).then_some(Message::Run(Command::Resume)),
                 )
-                .style(design::flat_button),
+                .style(design::bare_button),
             );
         }
 
-        let mut sections: Vec<Element<'_, Message>> = vec![interface.into(), behaviour.into()];
-
-        if self.show_advanced {
-            let mut startup = column![
-                text(self.t("桌面客户端启动行为", "Desktop startup")).font(design::family_medium()),
+        let service = self.observed_service();
+        let installed = service.is_some_and(|status| status.installed && status.detail.is_none());
+        let enabled = service.is_some_and(|status| status.enabled);
+        let service_running = installed && service.is_some_and(|status| status.running);
+        let mut startup =
+            column![
                 checkbox(self.draft.settings.gui_autostart)
                     .label(autorun)
                     .on_toggle_maybe(can_edit.then_some(|value| {
                         Message::FlagChanged(SettingFlag::GuiAutostart, value)
                     })),
                 checkbox(self.draft.settings.start_hidden)
-                    .label(self.t("启动时隐藏窗口", "Hide the window on startup",))
+                    .label(self.t(
+                        "启动时隐藏窗口（仅启动托盘）",
+                        "Hide the window on startup (tray only)"
+                    ))
                     .on_toggle_maybe((can_edit && !hidden_unavailable).then_some(|value| {
                         Message::FlagChanged(SettingFlag::StartHidden, value)
                     })),
             ]
             .spacing(d.space.xs);
-            if hidden_unavailable {
-                startup = startup.push(setting_hint(self.t(
-                    "先开启登录时启动 BitNet，才能选择隐藏窗口。",
-                    "Enable sign-in startup to choose whether the window stays hidden.",
-                )));
-            }
-            if !self.tray.as_ref().is_some_and(tray::Tray::is_available) {
-                startup = startup.push(setting_hint(self.t(
-                    "系统托盘不可用，自动启动时也会显示窗口。",
-                    "Automatic startup opens the window while the system tray is unavailable.",
-                )));
-            }
-            sections.push(startup.into());
-            let service = self.observed_service();
-            let installed =
-                service.is_some_and(|status| status.installed && status.detail.is_none());
-            let enabled = service.is_some_and(|status| status.enabled);
-            let mut background = column![
-                text(self.t("后台启动行为", "Service startup")).font(design::family_medium()),
-                checkbox(enabled)
-                    .label(self.t("开机时启动", "Start at boot"))
-                    .on_toggle_maybe(
-                        (installed && !self.busy && !self.connecting && !super::preview_only())
-                            .then_some(Message::SetServiceAutostart)
-                    ),
-            ]
-            .spacing(d.space.xs);
-            if !installed {
-                background = background.push(setting_hint(self.t(
-                    "请先安装系统后台服务。",
-                    "Install the system service first.",
-                )));
-            }
-            sections.push(background.into());
+        if !self.draft.settings.gui_autostart {
+            let hint = if !self.snapshot_current {
+                self.t("正在获取后台状态…", "Checking the background engine…")
+            } else if !self.draft.settings.automatic {
+                self.t(
+                    "如需自动登录，请先开启自动认证。",
+                    "Enable automatic sign-in first.",
+                )
+            } else if resume {
+                self.t(
+                    "自动认证已暂停，请先恢复。",
+                    "Resume automatic sign-in first.",
+                )
+            } else if self
+                .snapshot
+                .as_ref()
+                .is_some_and(|snapshot| snapshot.credential_store_available == Some(false))
+            {
+                self.t(
+                    "无法读取已保存账号，请检查后台服务。",
+                    "Saved accounts unavailable. Check the background service.",
+                )
+            } else if self.snapshot.as_ref().is_some_and(|snapshot| {
+                !snapshot
+                    .accounts
+                    .iter()
+                    .any(|a| a.has_password && !snapshot.settings.blocked_accounts.contains(&a.id))
+            }) {
+                self.t(
+                    "请先验证并保存用于自动登录的校园账号。",
+                    "Verify and save a campus account for automatic sign-in.",
+                )
+            } else if service_running && !enabled {
+                self.t(
+                    "系统后台正在运行，重新开机后需手动启动。",
+                    "The service is running. Start it manually after a restart.",
+                )
+            } else if service_running
+                && self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.scope != bitnet_core::Scope::System)
+            {
+                self.t(
+                    "系统服务正在运行，请连接系统后台查看其自动认证设置。",
+                    "Connect to the running system service to see its sign-in settings.",
+                )
+            } else if service_running && !self.snapshot.as_ref().is_some_and(|s| s.network_trusted)
+            {
+                self.t(
+                    "请先信任当前网络，系统服务才会自动登录。",
+                    "Trust this network to allow automatic sign-in by the system service.",
+                )
+            } else if service_running {
+                self.t(
+                    "无需勾选，系统服务会自动为您登录",
+                    "The system service handles automatic sign-in.",
+                )
+            } else if self.draft.settings.user_autostart {
+                self.t(
+                    "个人后台会在登录系统时启动。",
+                    "The personal engine starts at sign-in.",
+                )
+            } else {
+                self.t(
+                    "若不勾选则无法自动登录",
+                    "Enable this to sign in automatically.",
+                )
+            };
+            startup = startup.push(setting_hint(hint));
         }
 
-        sections.push(
-            column![
-                text(self.t("通知", "Notifications")).font(design::family_medium()),
-                checkbox(self.draft.settings.notify_errors)
-                    .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
-                    .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value)),
-            ]
-            .spacing(d.space.xs)
-            .into(),
-        );
-
-        sections.push(
-            column![
-                text(self.t("高级", "Advanced")).font(design::family_medium()),
-                checkbox(self.show_advanced)
-                    .label(self.t("显示高级设置", "Show advanced settings"))
-                    .on_toggle(Message::ShowAdvancedChanged),
-            ]
-            .spacing(d.space.xs)
-            .into(),
-        );
-
-        let mut body = column![].spacing(d.space.sm);
-        for (index, section) in sections.into_iter().enumerate() {
-            if index > 0 {
-                body = body.push(Self::rule(false));
-            }
-            body = body.push(section);
+        let mut background = column![checkbox(enabled)
+            .label(self.t("开机时启动", "Start at boot"))
+            .on_toggle_maybe(
+                (installed && !self.busy && !self.connecting && !super::preview_only())
+                    .then_some(Message::SetServiceAutostart)
+            ),]
+        .spacing(d.space.xs);
+        if !installed {
+            background = background.push(setting_hint(self.t(
+                "请先安装系统后台服务。",
+                "Install the system service first.",
+            )));
         }
-        card(body).padding(10).into()
+        let notifications = checkbox(self.draft.settings.notify_errors)
+            .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
+            .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value));
+        let left = column![
+            self.group(self.t("界面", "Appearance"), interface.into()),
+            self.group(self.t("校园网登录", "Campus sign-in"), behaviour.into()),
+            self.group(self.t("通知", "Notifications"), notifications.into())
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+        let right = column![
+            self.group(self.t("桌面客户端", "Desktop startup"), startup.into()),
+            self.group(self.t("系统后台", "System service"), background.into())
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+        if self.compact_dashboard() {
+            column![left, right].spacing(6).into()
+        } else {
+            row![left, right].spacing(6).into()
+        }
     }
 
     fn check_settings(&self, width: f32) -> Element<'_, Message> {
@@ -309,33 +323,36 @@ impl App {
             snapshot.settings.gateway.base_url.as_str()
         });
 
-        let mut body = column![
-            setting_number(
-                NumericSetting::StatusInterval,
-                &self.draft.status_interval,
-                self.t(
-                    "认证状态间隔（5–3600 秒）",
-                    "Authentication interval (5–3600 s)"
-                ),
-            ),
-            setting_row(
-                target_label,
-                check_setting_button(self.t("修改…", "Edit…"), Some(Message::OpenHealthEditor),),
-            ),
-        ]
+        let target_row =
+            |label: String, action: Element<'static, Message>| -> Element<'static, Message> {
+                if width < 480. {
+                    row![
+                        text(label).size(12).width(Length::Fill),
+                        container(action).width(60)
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .into()
+                } else {
+                    setting_row(label, action)
+                }
+            };
+        let mut body = column![target_row(
+            target_label,
+            check_setting_button(self.t("修改", "Edit"), Some(Message::OpenHealthEditor),),
+        ),]
         .spacing(d.card.gap);
 
         body = body.push(self.health_preview(targets, width));
 
         let ipv6_target_count = self.draft.settings.ipv6_targets.len();
-        body = body.push(setting_row(
+        body = body.push(target_row(
             if self.english() {
                 format!("Public IPv6 check URLs ({ipv6_target_count})")
             } else {
                 format!("公网 IPv6 检测地址（{ipv6_target_count} 个）")
             },
             check_setting_button(
-                self.t("修改…", "Edit…"),
+                self.t("修改", "Edit"),
                 Some(Message::SettingsAction(Action::OpenIpv6Editor)),
             ),
         ));
@@ -349,34 +366,89 @@ impl App {
                     .into(),
             ),
         ));
-        body = body
-            .push(Self::rule(false))
-            .push(check_setting_button(
-                self.t("恢复默认参数", "Restore defaults"),
-                (self.snapshot_current && !self.busy).then_some(Message::RestoreCheckDefaults),
-            ))
-            .push(setting_number(
-                NumericSetting::HealthInterval,
-                &self.draft.health_interval,
-                self.t(
-                    "健康探测间隔（30–86400 秒）",
-                    "Health interval (30–86400 s)",
+        let compact_fields = width < 620.;
+        let field = |which: NumericSetting, value, name: &'static str| {
+            let label = if compact_fields {
+                name.split(['（', '(']).next().unwrap_or(name).trim()
+            } else {
+                name
+            };
+            if compact_fields {
+                row![
+                    text(label).size(12).width(Length::Fill),
+                    super::input("", value)
+                        .id(which.widget_id())
+                        .on_input(move |v| Message::NumberChanged(which, v))
+                        .on_submit(Message::SubmitNumber)
+                        .align_x(alignment::Horizontal::Center)
+                        .padding(5)
+                        .width(78),
+                    text(self.t("秒", "s"))
+                        .size(12)
+                        .style(design::text_style(design::muted))
+                ]
+                .align_y(alignment::Vertical::Center)
+                .spacing(5)
+                .width(Length::Fill)
+            } else {
+                row![
+                    container(text(label).size(12)).width(Length::Fill),
+                    container(
+                        row![
+                            super::input("", value)
+                                .id(which.widget_id())
+                                .on_input(move |v| Message::NumberChanged(which, v))
+                                .on_submit(Message::SubmitNumber)
+                                .align_x(alignment::Horizontal::Center)
+                                .padding(5)
+                                .width(78),
+                            text(self.t("秒", "s"))
+                                .size(12)
+                                .style(design::text_style(design::muted))
+                        ]
+                        .align_y(alignment::Vertical::Center)
+                        .spacing(5)
+                    )
+                    .width(Length::Fill)
+                    .align_x(alignment::Horizontal::Left)
+                ]
+                .align_y(alignment::Vertical::Center)
+                .width(Length::Fill)
+            }
+        };
+        body = body.push(Self::rule(false));
+        for [a, b] in [
+            [
+                field(
+                    NumericSetting::StatusInterval,
+                    &self.draft.status_interval,
+                    self.t("认证状态间隔（5–3600）", "Auth interval (5–3600)"),
                 ),
-            ))
-            .push(setting_number(
-                NumericSetting::RetryMaximum,
-                &self.draft.retry_maximum,
-                self.t(
-                    "最长重试等待（5–3600 秒）",
-                    "Maximum retry delay (5–3600 s)",
+                field(
+                    NumericSetting::HealthInterval,
+                    &self.draft.health_interval,
+                    self.t("健康探测间隔（30–86400）", "Health interval (30–86400)"),
                 ),
-            ))
-            .push(setting_number(
-                NumericSetting::RequestTimeout,
-                &self.draft.request_timeout,
-                self.t("单请求超时（1–60 秒）", "Request timeout (1–60 s)"),
-            ));
-
+            ],
+            [
+                field(
+                    NumericSetting::RetryMaximum,
+                    &self.draft.retry_maximum,
+                    self.t("最长重试等待（5–3600）", "Retry delay (5–3600)"),
+                ),
+                field(
+                    NumericSetting::RequestTimeout,
+                    &self.draft.request_timeout,
+                    self.t("单请求超时（1–60）", "Request timeout (1–60)"),
+                ),
+            ],
+        ] {
+            body = if width < 620. {
+                body.push(a).push(b)
+            } else {
+                body.push(row![a, b])
+            };
+        }
         card(body).padding(10).into()
     }
 
@@ -411,13 +483,47 @@ impl App {
             } else {
                 target.value.replace(['\r', '\n'], " ")
             };
+            let url_font = super::content_font(&target.url);
+            let value_font = super::content_font(&value);
+            if width < 480. {
+                preview = preview.push(
+                    column![
+                        preview_cell(
+                            target.url,
+                            Length::Fill,
+                            alignment::Horizontal::Left,
+                            url_font,
+                            true
+                        ),
+                        row![
+                            preview_cell(
+                                target.condition.label(english).to_owned(),
+                                Length::Fixed(method_width),
+                                alignment::Horizontal::Left,
+                                design::family(),
+                                false
+                            ),
+                            preview_cell(
+                                value,
+                                Length::Fill,
+                                alignment::Horizontal::Right,
+                                value_font,
+                                true
+                            )
+                        ]
+                        .spacing(4)
+                    ]
+                    .spacing(2),
+                );
+                continue;
+            }
             preview = preview.push(
                 row![
                     preview_cell(
                         target.url,
                         Length::Fill,
                         alignment::Horizontal::Left,
-                        Font::MONOSPACE,
+                        url_font,
                         true
                     ),
                     preview_cell(
@@ -431,7 +537,7 @@ impl App {
                         value,
                         Length::Fixed(value_width),
                         alignment::Horizontal::Center,
-                        Font::MONOSPACE,
+                        value_font,
                         true,
                     ),
                 ]
@@ -467,7 +573,7 @@ impl App {
         .into()
     }
 
-    fn diagnostics_settings(&self) -> Element<'_, Message> {
+    fn diagnostics_settings(&self, width: f32) -> Element<'_, Message> {
         let d = design::get();
         let english = self.english();
         let log_size = self.current_log_size();
@@ -475,84 +581,155 @@ impl App {
             .filter(|(_, bytes)| self.can_read_log_size() && *bytes > 0)
             .map(|(scope, bytes)| Message::Ask(Confirmation::ClearLogs { scope, bytes }));
         let clear_label = log_size.map_or_else(
-            || self.t("清除诊断日志…", "Clear diagnostic logs…").to_owned(),
+            || self.t("清除诊断日志", "Clear diagnostic logs").to_owned(),
             |(_, bytes)| {
                 format!(
                     "{} ({})",
-                    self.t("清除诊断日志…", "Clear diagnostic logs…"),
+                    self.t("清除诊断日志", "Clear diagnostic logs"),
                     format_log_size(bytes)
                 )
             },
         );
-        card(
+        let clear_button = button(text(clear_label).size(d.typography.meta))
+            .padding([5, 6])
+            .on_press_maybe(clear)
+            .style(design::danger_outline);
+        let export = button(text(self.t("导出全部事件", "Export all events")).size(12))
+            .padding([5, 6])
+            .on_press_maybe(
+                (self.snapshot_current && !self.busy && !self.settings_actions.export_pending)
+                    .then_some(Message::SettingsAction(Action::ExportHistory)),
+            )
+            .style(design::bare_button);
+        let folder = button(text(self.t("打开日志目录", "Open log folder")).size(12))
+            .padding([5, 6])
+            .on_press(Message::SettingsAction(Action::OpenLogFolder))
+            .style(design::bare_button);
+        let logs = button(text(self.t("软件日志", "Software log")).size(12))
+            .padding([5, 6])
+            .on_press(Message::Navigate(Page::Logs))
+            .style(design::bare_button);
+        let actions: Element<'_, Message> = if width < 510. {
             column![
-                row![
-                    button(
-                        text(self.t("打开日志 Web 界面", "Open log view")).size(d.typography.meta)
-                    )
-                    .on_press_maybe(
-                        (!self.log_viewer_busy).then_some(Message::WebLogs(WebAction::Open))
-                    )
-                    .padding([d.space.xs, d.space.md])
-                    .style(design::flat_button),
-                    button(
-                        text(self.t("停止 Web 服务", "Stop web service")).size(d.typography.meta)
-                    )
-                    .on_press_maybe(
-                        (!self.log_viewer_busy).then_some(Message::WebLogs(WebAction::Stop))
-                    )
-                    .padding([d.space.xs, d.space.md])
-                    .style(design::flat_button),
-                    Space::new().width(Length::Fill),
-                    button(text(clear_label).size(d.typography.meta))
-                        .on_press_maybe(clear)
-                        .padding([d.space.xs, d.space.md])
-                        .style(design::danger_outline),
-                ]
-                .spacing(d.space.sm)
-                .align_y(alignment::Vertical::Center),
-                setting_row(
-                    self.t("日志级别", "Log level").to_string(),
-                    setting_control(
-                        pick_list(
-                            Some(self.draft.settings.log_level.as_str()),
-                            ["error", "warning", "info", "debug"],
-                            move |level| match (*level, english) {
-                                ("error", false) => "错误",
-                                ("warning", false) => "警告",
-                                ("info", false) => "信息",
-                                ("debug", false) => "调试",
-                                ("error", true) => "Error",
-                                ("warning", true) => "Warning",
-                                ("info", true) => "Information",
-                                ("debug", true) => "Debug",
-                                (label, _) => label,
-                            }
-                            .to_owned(),
-                        )
-                        .on_select(|level| Message::LogLevelChanged(level.to_owned()))
-                        .style(design::picker)
-                        .width(Length::Fill)
-                        .into(),
-                    ),
-                ),
-                setting_number(
-                    NumericSetting::LogRetention,
-                    &self.draft.log_retention,
-                    self.t("日志保留（1–30 天）", "Log retention (1–30 days)"),
-                ),
-                setting_number(
-                    NumericSetting::HistoryRetention,
-                    &self.draft.history_retention,
-                    self.t("历史保留（1–365 天）", "History retention (1–365 days)"),
-                ),
+                row![clear_button, Space::new().width(Length::Fill), logs].spacing(6),
+                container(row![export, folder].spacing(6)).align_right(Length::Fill),
             ]
-            .spacing(7),
-        )
-        .padding(10)
+            .spacing(6)
+            .into()
+        } else {
+            row![
+                clear_button,
+                Space::new().width(Length::Fill),
+                export,
+                folder,
+                logs
+            ]
+            .align_y(alignment::Vertical::Center)
+            .spacing(6)
+            .into()
+        };
+        column![
+            card(
+                column![
+                    text(self.t("记录与保留期限", "Logging and retention"))
+                        .size(15)
+                        .font(design::family_medium()),
+                    row![
+                        container(
+                            text(self.t("日志级别", "Log level").to_string())
+                                .size(d.typography.body)
+                        )
+                        .width(Length::Fill),
+                        container(
+                            pick_list(
+                                Some(self.draft.settings.log_level.as_str()),
+                                ["error", "warning", "info", "debug"],
+                                move |level| level_name(level, english).to_owned(),
+                            )
+                            .on_select(|level| Message::LogLevelChanged(level.to_owned()))
+                            .style(design::picker)
+                            .width(Length::Fixed(78.))
+                        )
+                        .width(Length::Fill)
+                        .align_x(alignment::Horizontal::Left),
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .width(Length::Fill),
+                    row![
+                        container(
+                            text(
+                                self.t("日志保留（1–30）", "Log retention (1–30)")
+                                    .to_string()
+                            )
+                            .size(d.typography.body)
+                        )
+                        .width(Length::Fill),
+                        container(
+                            row![
+                                super::input("", &self.draft.log_retention)
+                                    .id(NumericSetting::LogRetention.widget_id())
+                                    .on_input(move |v| Message::NumberChanged(
+                                        NumericSetting::LogRetention,
+                                        v
+                                    ))
+                                    .on_submit(Message::SubmitNumber)
+                                    .align_x(alignment::Horizontal::Center)
+                                    .padding(5)
+                                    .width(78),
+                                text(if english { "days" } else { "天" })
+                                    .size(13)
+                                    .style(design::text_style(design::muted)),
+                            ]
+                            .spacing(6)
+                            .align_y(alignment::Vertical::Center)
+                        )
+                        .width(Length::Fill)
+                        .align_x(alignment::Horizontal::Left),
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .width(Length::Fill),
+                    row![
+                        container(
+                            text(
+                                self.t("历史保留（1–365）", "History retention (1–365)")
+                                    .to_string()
+                            )
+                            .size(d.typography.body)
+                        )
+                        .width(Length::Fill),
+                        container(
+                            row![
+                                super::input("", &self.draft.history_retention)
+                                    .id(NumericSetting::HistoryRetention.widget_id())
+                                    .on_input(move |v| Message::NumberChanged(
+                                        NumericSetting::HistoryRetention,
+                                        v
+                                    ))
+                                    .on_submit(Message::SubmitNumber)
+                                    .align_x(alignment::Horizontal::Center)
+                                    .padding(5)
+                                    .width(78),
+                                text(if english { "days" } else { "天" })
+                                    .size(13)
+                                    .style(design::text_style(design::muted)),
+                            ]
+                            .spacing(6)
+                            .align_y(alignment::Vertical::Center)
+                        )
+                        .width(Length::Fill)
+                        .align_x(alignment::Horizontal::Left),
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .width(Length::Fill),
+                ]
+                .spacing(7)
+            )
+            .padding(10),
+            actions,
+        ]
+        .spacing(10)
         .into()
     }
-
     fn update_settings(&self) -> Element<'_, Message> {
         let engine = self.snapshot.as_ref();
         let available = self.settings_actions.update_release.as_deref();
@@ -562,18 +739,24 @@ impl App {
             self.observed_service()
                 .is_none_or(|service| service.installed),
         );
-        let mut details =
-            column![pair(self.t("桌面客户端", "Desktop client"), APP_VERSION)].spacing(7);
-        if self.show_advanced {
+        let mut stripe = zebra();
+        macro_rules! stripe {
+            ($k:expr,$v:expr $(,)?) => {
+                stripe($k, ($v).to_string(), false)
+            };
+        }
+        let mut details = column![stripe!(self.t("桌面客户端", "Desktop client"), APP_VERSION)];
+        {
             details = details
-                .push(pair(
+                .push(stripe!(
                     self.t("当前后台引擎", "Connected engine"),
                     engine.map_or("—", |s| s.app_version.as_str()),
                 ))
-                .push(pair(
+                .push(stripe!(
                     self.t("接口版本", "API version"),
                     engine.map_or_else(|| "—".into(), |s| s.api_version.to_string()),
                 ))
+                .push(Space::new().height(8))
                 .push(
                     checkbox(self.draft.settings.check_updates)
                         .label(self.t("允许检查新版本", "Allow update checks"))
@@ -608,25 +791,59 @@ impl App {
                 "通过当前的 Nix 配置或 flake 更新。",
                 "Update through your current Nix configuration or flake.",
             )),
-            DesktopUpdatePath::ReleaseDownloads => Some(self.t(
-                "从发行页下载对应平台的安装包或便携版。",
-                "Download the installer or portable build for your platform.",
-            )),
+            DesktopUpdatePath::ReleaseDownloads => None,
         };
         if let Some(guidance) = guidance {
             details = details.push(text(guidance).size(12));
         }
         if let Some(version) = available {
-            details = details.push(pair(self.t("可用版本", "Available version"), version));
+            details = details.push(stripe!(self.t("可用版本", "Available version"), version));
         }
+        details.into()
+    }
+
+    pub(super) fn settings_footer(&self) -> Option<Element<'_, Message>> {
+        let ready = self.snapshot_current && !self.busy;
+        match self.settings_tab {
+            SettingsTab::Checks => {
+                return Some(
+                    row![
+                        text(self.t("修改即时生效", "Changes take effect immediately"))
+                            .size(12)
+                            .style(design::text_style(design::muted)),
+                        Space::new().width(Length::Fill),
+                        button(self.t("恢复默认参数", "Restore defaults"))
+                            .style(action_style)
+                            .on_press_maybe(ready.then_some(Message::RestoreCheckDefaults))
+                    ]
+                    .align_y(alignment::Vertical::Center)
+                    .into(),
+                )
+            }
+            SettingsTab::Transfer => {
+                return Some(
+                    button(self.t("检查并确认", "Check and confirm"))
+                        .on_press_maybe(
+                            (ready && !self.import_content.text().trim().is_empty())
+                                .then_some(Message::ImportSettings),
+                        )
+                        .style(action_style)
+                        .into(),
+                )
+            }
+            SettingsTab::Updates => {}
+            _ => return None,
+        }
+        let available = self.settings_actions.update_release.as_deref();
+        let update_path = update_policy::desktop_update_path();
         let (label, action) = match available {
             Some(_) if update_path == DesktopUpdatePath::SignedInstaller => (
                 self.t("安装更新", "Install update"),
                 Message::SettingsAction(Action::OpenInstaller),
             ),
             Some(_) => (
-                self.t("查看发行包", "View release downloads"),
-                Message::SettingsAction(Action::OpenReleaseDownloads),
+                self.t("复制下载地址", "Copy download link"),
+                Message::CopyIp(update_policy::RELEASE_DOWNLOADS.to_owned()),
             ),
             None => (
                 self.t("检查更新", "Check for updates"),
@@ -634,69 +851,38 @@ impl App {
             ),
         };
         let checking = self.settings_actions.checking_update();
-        column![
-            card(details).padding(10),
-            container(
-                button(if checking {
-                    self.t("正在检查…", "Checking…")
-                } else {
-                    label
-                })
-                .on_press_maybe(
-                    (!self.busy && !self.connecting && !super::preview_only() && !checking)
-                        .then_some(action),
-                )
-                .style(action_style),
+        Some(
+            button(if checking {
+                self.t("正在检查…", "Checking…")
+            } else {
+                label
+            })
+            .on_press_maybe(
+                (!self.busy && !self.connecting && !super::preview_only() && !checking)
+                    .then_some(action),
             )
-            .width(Length::Fill)
-            .align_x(alignment::Horizontal::Right),
-        ]
-        .spacing(8)
-        .into()
+            .style(action_style)
+            .into(),
+        )
     }
 
     fn transfer_settings(&self) -> Element<'_, Message> {
-        let export_enabled =
-            !self.busy && self.snapshot_current && !self.settings_actions.export_pending;
-        card(
-            column![
-                text(self.t(
-                    "导出不含密码。导入将覆盖当前设置。",
-                    "Exports contain no passwords. Imports replace the current settings.",
-                ))
-                .size(12),
-                row![
-                    button(self.t("复制导出", "Copy export"))
-                        .on_press_maybe(export_enabled.then_some(Message::SettingsAction(
-                            Action::Export(ExportTo::Clipboard),
-                        )))
-                        .style(action_style),
-                    button(self.t("导出到文件…", "Export to file…"))
-                        .on_press_maybe(
-                            export_enabled.then_some(Message::SettingsAction(Action::Export(
-                                ExportTo::File
-                            ),))
-                        )
-                        .style(action_style),
-                ]
-                .spacing(8)
-                .wrap(),
-                text_editor(&self.import_content)
-                    .placeholder(self.t("在此粘贴设置 JSON", "Paste settings JSON"))
-                    .height(Length::Fill)
-                    .on_action(Message::ImportAction),
-                button(self.t("导入并保存设置", "Import and save settings"))
-                    .on_press_maybe(
-                        (!self.busy && self.snapshot_current).then_some(Message::ImportSettings)
-                    )
-                    .style(action_style),
-            ]
+        text_editor(&self.import_content)
+            .padding([10, 12])
+            .size(13)
+            .style(|theme, status| {
+                let mut style = text_editor::default(theme, status);
+                (style.background, style.border) =
+                    design::edit_box(theme, matches!(status, text_editor::Status::Focused { .. }));
+                style
+            })
+            .placeholder(self.t(
+                "在此粘贴设置 JSON。确认后将覆盖当前设置。",
+                "Paste settings JSON here. Confirming replaces your current settings.",
+            ))
             .height(Length::Fill)
-            .spacing(7),
-        )
-        .height(Length::Fill)
-        .padding(10)
-        .into()
+            .on_action(Message::ImportAction)
+            .into()
     }
 
     pub(super) fn settings_extra_dialog(&self) -> Option<Element<'_, Message>> {
@@ -717,34 +903,29 @@ impl App {
                                 Action::Ipv6TargetChanged(index, value)
                             ))
                             .width(Length::Fill),
-                        button(self.t("移除", "Remove"))
-                            .on_press(Message::SettingsAction(Action::RemoveIpv6Target(index)))
-                            .style(design::flat_button),
+                        super::remove_target(
+                            self.t("删除地址", "Remove URL"),
+                            Message::SettingsAction(Action::RemoveIpv6Target(index))
+                        ),
                     ]
                     .spacing(d.space.sm)
                     .align_y(alignment::Vertical::Center),
                 );
             }
             content = content.push(
-                row![
-                    button(self.t("添加地址", "Add address"))
-                        .on_press_maybe(
-                            (targets.len() < bitnet_core::MAX_IPV6_TARGETS)
-                                .then_some(Message::SettingsAction(Action::AddIpv6Target))
-                        )
-                        .style(design::flat_button),
-                    Space::new().width(Length::Fill),
-                    button(self.t("保存", "Save"))
-                        .on_press(Message::SettingsAction(Action::SaveIpv6Targets))
-                        .style(design::solid),
-                ]
+                row![button(self.t("添加地址", "Add address"))
+                    .on_press_maybe(
+                        (targets.len() < bitnet_core::MAX_IPV6_TARGETS)
+                            .then_some(Message::SettingsAction(Action::AddIpv6Target))
+                    )
+                    .style(design::bare_button),]
                 .spacing(d.space.sm),
             );
             return Some(self.dialog(
-                self.t("公网 IPv6 检测地址", "Public IPv6 check URLs"),
+                self.t("修改公网 IPv6 检测地址", "Edit public IPv6 check URLs"),
                 content.into(),
                 Message::SettingsAction(Action::CloseIpv6Editor),
-                660,
+                WIDE,
                 None,
             ));
         }
@@ -808,13 +989,12 @@ impl App {
             self.t("安装更新", "Install update"),
             content.into(),
             Message::SettingsAction(Action::CloseInstaller),
-            560,
+            WIDE,
             None,
         ))
     }
 }
 
-const SETTING_LABEL_WIDTH: f32 = 220.0;
 const SETTING_CONTROL_WIDTH: f32 = 148.0;
 const HEALTH_PREVIEW_CAPACITY: usize = 2;
 
@@ -896,7 +1076,7 @@ fn check_setting_button(label: &str, action: Option<Message>) -> Element<'_, Mes
             .on_press_maybe(action)
             .padding(5)
             .width(Length::Fill)
-            .style(design::flat_button)
+            .style(design::bare_button)
             .into(),
     )
 }
@@ -906,10 +1086,8 @@ fn check_setting_button(label: &str, action: Option<Message>) -> Element<'_, Mes
 fn setting_row<'a>(label: String, control: Element<'a, Message>) -> Element<'a, Message> {
     let d = design::get();
     row![
-        text(label)
-            .size(d.typography.body)
-            .width(Length::Fixed(SETTING_LABEL_WIDTH)),
-        container(control).width(Length::Fill),
+        text(label).size(d.typography.body).width(Length::Fill),
+        container(control).align_right(Length::Fill),
     ]
     .spacing(d.space.md)
     .align_y(alignment::Vertical::Center)
@@ -923,22 +1101,16 @@ fn setting_hint(label: &str) -> Element<'_, Message> {
         .into()
 }
 
-fn setting_number<'a>(
-    field: NumericSetting,
-    value: &'a str,
-    label: &'static str,
-) -> Element<'a, Message> {
-    setting_row(
-        label.to_string(),
-        setting_control(
-            super::input("", value)
-                .id(field.widget_id())
-                .on_input(move |value| Message::NumberChanged(field, value))
-                .on_submit(Message::SubmitNumber)
-                .align_x(alignment::Horizontal::Center)
-                .padding(5)
-                .width(Length::Fill)
-                .into(),
-        ),
-    )
+pub(crate) fn level_name(level: &str, english: bool) -> &str {
+    match (level, english) {
+        ("error", false) => "错误",
+        ("warning", false) => "警告",
+        ("info", false) => "信息",
+        ("debug", false) => "调试",
+        ("error", true) => "Error",
+        ("warning", true) => "Warning",
+        ("info", true) => "Information",
+        ("debug", true) => "Debug",
+        (label, _) => label,
+    }
 }

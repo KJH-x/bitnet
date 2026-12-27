@@ -85,6 +85,7 @@ enum Work {
 }
 
 enum Update {
+    Stale,
     Snapshot(Box<Snapshot>),
     Quit,
 }
@@ -159,6 +160,11 @@ impl Resident {
         while let Ok(update) = self.updates.try_recv() {
             match update {
                 Update::Quit => return false,
+                Update::Stale => {
+                    if let Some(tray) = &mut self.tray {
+                        tray.stale();
+                    }
+                }
                 Update::Snapshot(snapshot) => {
                     let english = snapshot.settings.language == "en";
                     if let Some(tray) = &mut self.tray {
@@ -280,12 +286,15 @@ impl Worker {
         }
     }
 
-    fn client() -> Client {
+    async fn client(&self) -> Client {
         let scope = if preview_only() {
             Scope::User
+        } else if let Some(preferred) = crate::preferred_scope() {
+            preferred
         } else {
-            crate::preferred_scope()
-                .unwrap_or_else(|| Client::frontend_scope(&Client::service_status()))
+            let current = self.snapshot.as_ref().map(|s| s.scope);
+            let service = Client::observe_service(current).await;
+            Client::observed_scope(current, &service)
         };
         Client::frontend(scope)
     }
@@ -311,7 +320,7 @@ impl Worker {
     }
 
     async fn refresh(&mut self) {
-        let client = Self::client();
+        let client = self.client().await;
         let connecting = self
             .snapshot
             .as_ref()
@@ -319,12 +328,12 @@ impl Worker {
         let result = if connecting {
             client.connect_frontend(false).await
         } else {
-            client.status().await
+            client.poll_status().await
         };
         if let Ok(snapshot) = result {
             self.publish(snapshot);
         } else if self.snapshot.take().is_some() {
-            self.publish(Snapshot::new(client.scope));
+            let _ = self.updates.try_send(Update::Stale);
             self.snapshot = None;
         }
     }
@@ -415,7 +424,7 @@ impl Worker {
             Work::Action(Action::Toggle) => Intent::Toggle,
             Work::Action(Action::Exit) => Intent::Quit,
             Work::Action(action) => {
-                let client = Self::client();
+                let client = self.client().await;
                 let command = match action {
                     Action::Check => Command::Check,
                     Action::Pause => Command::Pause,

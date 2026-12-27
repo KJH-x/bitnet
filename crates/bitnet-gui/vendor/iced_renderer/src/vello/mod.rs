@@ -37,6 +37,8 @@ const ACCURACY: f64 = 0.1;
 const SHADOW_EXTENT: f32 = 2.5;
 
 pub struct Renderer {
+    window_radius: f32,
+    projections: std::cell::RefCell<Vec<(Rectangle, f32)>>,
     settings: renderer::Settings,
     layers: layer::Stack,
     text: text::Pipeline,
@@ -51,6 +53,8 @@ impl Renderer {
     pub fn new(settings: renderer::Settings) -> Self {
         Self {
             settings,
+            window_radius: 0.,
+            projections: Default::default(),
             layers: layer::Stack::new(),
             text: text::Pipeline::new(),
             #[cfg(feature = "image")]
@@ -58,6 +62,53 @@ impl Renderer {
             #[cfg(feature = "svg")]
             vector: vector::Pipeline::new(),
             scale: None,
+        }
+    }
+
+    /// Logical radius of the whole window, including overlays and projected cards.
+    pub fn set_window_radius(&mut self, radius: f32) {
+        self.window_radius = radius.clamp(0., 64.);
+    }
+
+    /// Orthographic Y rotation of an isolated, opaque region for this frame.
+    pub fn project_region(&self, bounds: Rectangle, factor: f32) {
+        self.projections
+            .borrow_mut()
+            .push((bounds, factor.clamp(0., 1.)));
+    }
+
+    fn project(&self, pixels: &mut [u32], viewport: &Viewport, background: Color) {
+        let w = viewport.physical_width() as usize;
+        let h = viewport.physical_height() as usize;
+        let scale = viewport.scale_factor();
+        let bg = u32::from_le_bytes([
+            (background.b * 255.).round() as u8,
+            (background.g * 255.).round() as u8,
+            (background.r * 255.).round() as u8,
+            255,
+        ]);
+        let mut scan = Vec::new();
+        for &(rect, factor) in self.projections.borrow().iter() {
+            let x = ((rect.x * scale).round() as usize).min(w);
+            let right = (((rect.x + rect.width) * scale).round() as usize).min(w);
+            let y = ((rect.y * scale).round() as usize).min(h);
+            let bottom = (((rect.y + rect.height) * scale).round() as usize).min(h);
+            if right <= x || bottom <= y {
+                continue;
+            }
+            let width = right - x;
+            let visible = ((width as f32 * factor).round() as usize).clamp(1, width);
+            let start = (width - visible) / 2;
+            let indices: Vec<_> = (0..visible)
+                .map(|i| (2 * i + 1) * width / (2 * visible))
+                .collect();
+            for line in pixels[y * w..bottom * w].chunks_mut(w) {
+                let row = &mut line[x..right];
+                scan.clear();
+                scan.extend(indices.iter().map(|&i| row[i]));
+                row.fill(bg);
+                row[start..start + visible].copy_from_slice(&scan);
+            }
         }
     }
 
@@ -139,9 +190,17 @@ impl Renderer {
                             quad.border.width,
                         )));
 
+                        // The stroke follows the centreline of the inset rectangle.
+                        let half = quad.border.width / 2.0;
+                        let outer = quad.border.radius;
                         let border_rect = into_rounded_rect(
-                            quad.bounds.shrink(quad.border.width / 2.0),
-                            quad.border.radius,
+                            quad.bounds.shrink(half),
+                            border::Radius {
+                                top_left: (outer.top_left - half).max(0.0),
+                                top_right: (outer.top_right - half).max(0.0),
+                                bottom_right: (outer.bottom_right - half).max(0.0),
+                                bottom_left: (outer.bottom_left - half).max(0.0),
+                            },
                         );
 
                         renderer.stroke_path(&border_rect);
@@ -551,6 +610,8 @@ impl core::Renderer for Renderer {
     }
 
     fn reset(&mut self, new_bounds: Rectangle) {
+        self.window_radius = 0.;
+        self.projections.get_mut().clear();
         self.layers.reset(new_bounds);
     }
 
@@ -759,6 +820,8 @@ impl FrameSize {
 }
 
 pub struct Surface {
+    supports_alpha: bool,
+    physical_radius: f32,
     window: softbuffer::Surface<Box<dyn compositor::Display>, Box<dyn compositor::Window>>,
     size: Option<FrameSize>,
     renderer: vello_cpu::RenderContext,
@@ -805,10 +868,19 @@ impl graphics::Compositor for Compositor {
         width: u32,
         height: u32,
     ) -> Self::Surface {
+        use core::window::raw_window_handle::RawWindowHandle;
+        // Softbuffer 0.4 presents XRGB on Wayland and skips the alpha byte
+        // in CoreGraphics. Do not multiply RGB on those opaque surfaces.
+        let supports_alpha = matches!(
+            window.window_handle().map(|handle| handle.as_raw()),
+            Ok(RawWindowHandle::Win32(_) | RawWindowHandle::Xlib(_) | RawWindowHandle::Xcb(_))
+        );
         let window = softbuffer::Surface::new(&self.context, Box::new(window.clone()) as _)
             .expect("Create softbuffer surface for window");
 
         let mut surface = Surface {
+            supports_alpha,
+            physical_radius: 0.,
             window,
             size: None,
             renderer: vello_cpu::RenderContext::new(1, 1),
@@ -862,6 +934,15 @@ impl graphics::Compositor for Compositor {
             return Err(compositor::SurfaceError::Outdated);
         }
 
+        let radius = if surface.supports_alpha {
+            renderer.window_radius * viewport.scale_factor()
+        } else {
+            0.
+        };
+        if radius != surface.physical_radius {
+            surface.physical_radius = radius;
+            surface.frames.clear();
+        }
         let mut buffer = surface
             .window
             .buffer_mut()
@@ -871,8 +952,8 @@ impl graphics::Compositor for Compositor {
             .pixmap(bytemuck::cast_slice_mut(&mut buffer))
             .ok_or(compositor::SurfaceError::Outdated)?;
 
-        if background_color.a < 1.0 {
-            // Transparent window: incremental rendering can't preserve
+        if background_color.a < 1.0 || !renderer.projections.borrow().is_empty() {
+            // Transparent or projected window: incremental rendering can't preserve
             // history, so render the whole scene and present it in full.
             surface.frames.clear();
 
@@ -886,6 +967,14 @@ impl graphics::Compositor for Compositor {
                 &[],
             );
 
+            renderer.project(&mut buffer, viewport, background_color);
+            round_window(
+                bytemuck::cast_slice_mut(&mut buffer),
+                size,
+                radius,
+                &[],
+                Alpha::Premultiplied,
+            );
             on_pre_present();
             return buffer.present().map_err(|_| compositor::SurfaceError::Lost);
         }
@@ -953,6 +1042,13 @@ impl graphics::Compositor for Compositor {
                 pixmap,
                 &buffer_damage,
             );
+            round_window(
+                bytemuck::cast_slice_mut(&mut buffer),
+                size,
+                radius,
+                &buffer_damage,
+                Alpha::Premultiplied,
+            );
         }
 
         on_pre_present();
@@ -1012,6 +1108,108 @@ impl renderer::Headless for Renderer {
             background_color,
         )
     }
+}
+
+#[derive(Clone, Copy)]
+enum Alpha {
+    Straight,
+    Premultiplied,
+}
+
+/// Apply one symmetric coverage mask after the last layer. Only repaint pixels
+/// touched this frame, so an idle corner never accumulates alpha loss.
+fn round_window(
+    buffer: &mut [u8],
+    size: FrameSize,
+    radius: f32,
+    damage: &[softbuffer::Rect],
+    alpha: Alpha,
+) {
+    let w = usize::from(size.width.get());
+    let h = usize::from(size.height.get());
+    let radius = radius.min((w.min(h) / 2) as f32);
+    let extent = radius.ceil() as usize;
+    if extent == 0 {
+        return;
+    }
+    let dirty = |x: usize, y: usize| {
+        damage.is_empty()
+            || damage.iter().any(|d| {
+                (x as u32).wrapping_sub(d.x) < d.width.get()
+                    && (y as u32).wrapping_sub(d.y) < d.height.get()
+            })
+    };
+    for y in 0..extent {
+        for x in 0..extent {
+            let dx = radius - x as f32;
+            let dy = radius - y as f32;
+            // Compare the outer and inner pixel corners first. Only the arc
+            // itself needs subpixel integration.
+            if dx * dx + dy * dy <= radius * radius {
+                break;
+            }
+            let inner = (dx - 1.).max(0.).powi(2) + (dy - 1.).max(0.).powi(2);
+            let coverage = if inner >= radius * radius {
+                0
+            } else {
+                let mut sum = 0.;
+                for sample in 0..8 {
+                    let offset = (dx - (sample as f32 + 0.5) / 8.).max(0.);
+                    let height = (radius * radius - offset * offset).max(0.).sqrt();
+                    sum += (height - dy + 1.).clamp(0., 1.);
+                }
+                (sum * (255. / 8.)).round() as u16
+            };
+            for (px, py) in [
+                (x, y),
+                (w - 1 - x, y),
+                (x, h - 1 - y),
+                (w - 1 - x, h - 1 - y),
+            ] {
+                if !dirty(px, py) {
+                    continue;
+                }
+                let start = (py * w + px) * 4;
+                let first = match alpha {
+                    Alpha::Straight => 3,
+                    Alpha::Premultiplied => 0,
+                };
+                for channel in &mut buffer[start + first..start + 4] {
+                    *channel = ((u16::from(*channel) * coverage + 127) / 255) as u8;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn window_coverage_is_premultiplied_once_even_with_overlapping_damage() {
+    let size = FrameSize::new(Size::new(65, 41)).unwrap();
+    let mut pixels = [255, 128, 64, 255].repeat(size.bytes / 4);
+    let mut reference = pixels.clone();
+    round_window(&mut reference, size, 12.5, &[], Alpha::Premultiplied);
+    assert_eq!(&reference[..4], &[0; 4]);
+    let mut intermediate = false;
+    for pixel in reference.as_chunks::<4>().0 {
+        assert_eq!(pixel[0], pixel[3]);
+        assert!(pixel[1] <= pixel[3] && pixel[2] <= pixel[3]);
+        intermediate |= (1..255).contains(&pixel[3]);
+    }
+    assert!(intermediate);
+    let rect = softbuffer::Rect {
+        x: 0,
+        y: 0,
+        width: 13.try_into().unwrap(),
+        height: 13.try_into().unwrap(),
+    };
+    for y in 0..13 {
+        let rest = (65 * y + 13) * 4..(65 * y + 65) * 4;
+        pixels[rest.clone()].copy_from_slice(&reference[rest]);
+    }
+    pixels[13 * 65 * 4..].copy_from_slice(&reference[13 * 65 * 4..]);
+    round_window(&mut pixels, size, 12.5, &[rect, rect], Alpha::Premultiplied);
+    assert_eq!(pixels, reference);
 }
 
 /// Draws the scene into `buffer`. Damage rectangles are in physical pixels.
@@ -1124,6 +1322,20 @@ fn screenshot(renderer: &mut Renderer, viewport: &Viewport, background_color: Co
         &[],
     );
 
+    if !renderer.projections.borrow().is_empty() {
+        renderer.project(
+            bytemuck::cast_slice_mut(&mut screenshot),
+            viewport,
+            background_color,
+        );
+    }
+    round_window(
+        &mut screenshot,
+        size,
+        renderer.window_radius * viewport.scale_factor(),
+        &[],
+        Alpha::Straight,
+    );
     for pixel in screenshot.chunks_exact_mut(4) {
         pixel.swap(0, 2);
     }
@@ -1180,8 +1392,8 @@ mod frame_size {
 #[cfg(test)]
 mod damage_clip {
     use super::*;
-    use iced_graphics::core::renderer::Quad;
     use iced_graphics::core::Renderer as _;
+    use iced_graphics::core::renderer::Quad;
 
     fn scene() -> Renderer {
         let mut renderer = Renderer::new(renderer::Settings::default());
@@ -1523,14 +1735,14 @@ mod damage_clip {
 #[cfg(test)]
 mod text_ink {
     use super::*;
+    use crate::core::Pixels;
     use crate::core::alignment;
     use crate::core::renderer::Quad;
     use crate::core::renderer::Renderer as _;
+    use crate::core::text::Renderer as _;
     use crate::core::text::editor::Editor as _;
     use crate::core::text::parser::PlainText;
-    use crate::core::text::Renderer as _;
     use crate::core::text::{Alignment, Ellipsis, LineHeight, Paragraph as _, Shaping, Wrapping};
-    use crate::core::Pixels;
     use crate::graphics::text::Editor as TextEditor;
 
     const WIDTH: u16 = 200;

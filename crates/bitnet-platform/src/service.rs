@@ -1,14 +1,30 @@
 //! Queries and runs service hosts. This module never installs, starts, or removes a service.
 use bitnet_core::{AppError, ServiceStatus};
-use std::sync::atomic::{AtomicBool, Ordering};
-static STOPPING: AtomicBool = AtomicBool::new(false);
+use std::sync::LazyLock;
+use tokio::sync::watch;
+
+// The SCM can request a stop before the engine has started polling. Keep the
+// value even when no one is listening, including between two select! calls.
+static STOPPING: LazyLock<watch::Sender<bool>> = LazyLock::new(|| watch::channel(false).0);
+
 pub fn is_stopping() -> bool {
-    STOPPING.load(Ordering::Acquire)
+    *STOPPING.borrow()
+}
+
+pub async fn stopped() {
+    wait_for_stop(STOPPING.subscribe()).await;
+}
+
+async fn wait_for_stop(mut signal: watch::Receiver<bool>) {
+    let _ = signal.wait_for(|stopping| *stopping).await;
 }
 
 #[cfg(windows)]
 #[path = "service_windows.rs"]
 mod native;
+
+#[cfg(windows)]
+pub use native::service_timing;
 
 pub fn status() -> ServiceStatus {
     #[cfg(windows)]
@@ -33,7 +49,7 @@ pub fn is_admin() -> bool {
 pub fn run(
     callback: impl FnOnce() -> Result<(), AppError> + Send + 'static,
 ) -> Result<(), AppError> {
-    STOPPING.store(false, Ordering::Release);
+    STOPPING.send_replace(false);
     #[cfg(windows)]
     {
         native::run(callback)
@@ -345,6 +361,24 @@ fn bounded_output(program: &str, args: &[&str]) -> Result<(Option<i32>, String),
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn stop_wakes_all_waiters_and_remains_latched_between_checks() {
+        use std::time::Duration;
+        let (stop, initial) = watch::channel(false);
+        let first = tokio::spawn(wait_for_stop(initial));
+        let second = tokio::spawn(wait_for_stop(stop.subscribe()));
+        tokio::task::yield_now().await;
+        assert!(!first.is_finished() && !second.is_finished());
+        stop.send_replace(true);
+        tokio::time::timeout(Duration::from_secs(1), async {
+            first.await.unwrap();
+            second.await.unwrap();
+            wait_for_stop(stop.subscribe()).await;
+        })
+        .await
+        .unwrap();
+    }
 
     #[test]
     fn systemd_status_uses_separate_load_active_and_persistent_enable_states() {

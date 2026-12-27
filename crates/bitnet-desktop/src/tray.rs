@@ -44,11 +44,38 @@ const ICON_SIZE: i32 = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Status {
+    Stale,
     Authenticated,
     Paused,
     Attention,
     Disconnected,
     Checking,
+}
+
+impl Status {
+    fn rgba(self) -> &'static [u8; (ICON_SIZE * ICON_SIZE * 4) as usize] {
+        match self {
+            Self::Stale => include_bytes!("../icons/engine-stale.rgba"),
+            Self::Authenticated => include_bytes!("../icons/all-good.rgba"),
+            Self::Paused => include_bytes!("../icons/off.rgba"),
+            Self::Attention => include_bytes!("../icons/degraded.rgba"),
+            Self::Disconnected => include_bytes!("../icons/not-connected.rgba"),
+            Self::Checking => include_bytes!("../icons/trying.rgba"),
+        }
+    }
+}
+
+/// The same 32 × 32 RGBA status badge used by the native tray.
+pub fn badge_icon(snapshot: &bitnet_core::Snapshot, english: bool) -> &'static [u8] {
+    Appearance::from_snapshot(snapshot, english).status.rgba()
+}
+
+pub fn stale_badge_icon() -> &'static [u8] {
+    Status::Stale.rgba()
+}
+
+pub fn checking_badge_icon() -> &'static [u8] {
+    Status::Checking.rgba()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -98,34 +125,12 @@ impl Appearance {
     }
 
     fn pixels(self) -> Vec<u8> {
-        let color = match self.status {
-            Status::Authenticated => [31, 145, 93, 255],
-            Status::Paused => [207, 151, 28, 255],
-            Status::Attention => [199, 70, 70, 255],
-            Status::Disconnected => [110, 120, 132, 255],
-            Status::Checking => [39, 106, 219, 255],
-        };
-        let mut pixels = vec![0_u8; (ICON_SIZE * ICON_SIZE * 4) as usize];
-        for y in 0..ICON_SIZE {
-            for x in 0..ICON_SIZE {
-                if (x - 16).pow(2) + (y - 16).pow(2) >= 225 {
-                    continue;
-                }
-                let i = ((y * ICON_SIZE + x) * 4) as usize;
-                let letter = (8..=12).contains(&x) && (8..=24).contains(&y)
-                    || (12..=22).contains(&x)
-                        && ((8..=11).contains(&y)
-                            || (14..=17).contains(&y)
-                            || (21..=24).contains(&y))
-                    || (20..=23).contains(&x) && ((10..=15).contains(&y) || (17..=21).contains(&y));
-                pixels[i..i + 4].copy_from_slice(if letter { &[255; 4] } else { &color });
-            }
-        }
-        pixels
+        self.status.rgba().to_vec()
     }
-
     fn tooltip(self) -> String {
         let label = match (self.status, self.english) {
+            (Status::Stale, false) => "后台连接中断",
+            (Status::Stale, true) => "Engine unavailable",
             (Status::Authenticated, false) => "已认证",
             (Status::Authenticated, true) => "Authenticated",
             (Status::Paused, false) => "自动认证已暂停",
@@ -228,6 +233,12 @@ impl Tray {
 
     pub fn update(&mut self, snapshot: &bitnet_core::Snapshot, english: bool) {
         self.apply_appearance(Appearance::from_snapshot(snapshot, english));
+    }
+    pub fn stale(&mut self) {
+        self.apply_appearance(Appearance {
+            status: Status::Stale,
+            ..self.appearance
+        });
     }
 
     pub fn set_language(&mut self, english: bool) {
@@ -467,6 +478,14 @@ mod linux {
 
         pub fn update(&mut self, snapshot: &bitnet_core::Snapshot, english: bool) {
             let appearance = Appearance::from_snapshot(snapshot, english);
+            self.send(appearance);
+        }
+        pub fn stale(&mut self) {
+            let mut a = *self.appearance.borrow();
+            a.status = super::Status::Stale;
+            self.send(a);
+        }
+        fn send(&self, appearance: Appearance) {
             self.appearance.send_if_modified(|current| {
                 if *current == appearance {
                     return false;
@@ -603,6 +622,7 @@ impl Tray {
         false
     }
 
+    pub fn stale(&mut self) {}
     pub fn update(&mut self, _: &bitnet_core::Snapshot, _: bool) {}
 
     pub fn set_language(&mut self, _: bool) {}

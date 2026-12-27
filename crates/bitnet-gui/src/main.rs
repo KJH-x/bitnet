@@ -1,6 +1,11 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
+mod activity;
+mod dashboard;
 mod design;
+fn animation_snapshot() -> Option<Duration> {
+    None
+}
 mod gui_preferences;
 mod ipv6_repair;
 mod settings_actions;
@@ -11,11 +16,12 @@ mod window_placement;
 
 use bitnet_core::{
     AccountInfo, AppError, AuthState, Command, EngineState, Environment, ErrorCode, NetworkRule,
-    ReplyData, Scope, Secret, Settings, Snapshot, Statistics, APP_VERSION,
+    ReplyData, Scope, Secret, Settings, Snapshot, Statistics,
 };
 use bitnet_core::{HealthExpect, HealthTarget as ConfigHealthTarget, MAX_HEALTH_TARGETS};
 use bitnet_desktop::{notifications, Incoming, Intent, Role};
 use bitnet_launcher::{LaunchError, WebAction};
+use bitnet_platform::browser_detection;
 use bitnet_runtime::client::Client;
 use bitnet_runtime::diagnostics;
 use bitnet_runtime::maintenance::{self, InterfaceTarget, MaintenanceAction, MaintenanceResult};
@@ -25,6 +31,7 @@ use ipv6_repair::{Ipv6Repair, Ipv6RepairRequest, RepairResult};
 use settings_actions::{Action as SettingsAction, CheckTrigger, SettingsActions};
 use std::{
     fmt,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use zeroize::Zeroize;
@@ -154,12 +161,16 @@ fn preview_only() -> bool {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum Page {
+    Logs,
+    Report,
+    Dashboard,
     Status,
     Accounts,
     Networks,
     Settings,
     Service,
     Health,
+    Usage,
     Statistics,
     Diagnostics,
 }
@@ -178,53 +189,44 @@ enum HealthDetail {
     Dns,
     Ipv6,
 }
+
+#[derive(Default)]
+enum BrowserDetectionScan {
+    #[default]
+    Ready,
+    Reading,
+    Complete(Arc<browser_detection::Report>),
+    Failed,
+    Preview,
+}
 impl Page {
-    /// Sub-tab label inside the connection area; never equal to the area name.
-    fn tab_label(self, english: bool) -> &'static str {
-        match (self, english) {
-            (Self::Status, false) => "状态",
-            (Self::Status, true) => "Status",
-            _ => self.label(english),
-        }
-    }
-
-    const ALL: [Self; 5] = [
-        Self::Status,
-        Self::Accounts,
-        Self::Networks,
-        Self::Service,
-        Self::Settings,
-    ];
-
-    fn requires_advanced(self) -> bool {
-        self == Self::Statistics
-    }
-
     fn label(self, english: bool) -> &'static str {
         match (self, english) {
-            (Self::Status, false) => "连接",
-            (Self::Status, true) => "Connection",
-            (Self::Accounts, false) => "账号",
-            (Self::Accounts, true) => "Accounts",
+            (Self::Logs, false) => "软件日志",
+            (Self::Logs, true) => "Software log",
+            (Self::Report, false) => "完整报告",
+            (Self::Report, true) => "Full report",
+            (Self::Dashboard, false) => "看板",
+            (Self::Dashboard, true) => "Dashboard",
+            (Self::Status, false) => "详情",
+            (Self::Status, true) => "Details",
+            (Self::Accounts, false) => "管理账号",
+            (Self::Accounts, true) => "Manage accounts",
             (Self::Networks, false) => "网络",
             (Self::Networks, true) => "Network",
             (Self::Settings, false) => "软件设置",
             (Self::Settings, true) => "Settings",
             (Self::Service, false) => "后台服务",
-            (Self::Service, true) => "Background Service",
+            (Self::Service, true) => "Service",
             (Self::Health, false) => "详情",
             (Self::Health, true) => "Details",
-            (Self::Statistics, false) => "统计",
-            (Self::Statistics, true) => "Stats",
-            (Self::Diagnostics, false) => "诊断",
-            (Self::Diagnostics, true) => "Diagnostics",
+            (Self::Usage, false) => "用量详情",
+            (Self::Usage, true) => "Usage details",
+            (Self::Statistics, false) => "统计详情",
+            (Self::Statistics, true) => "Statistics details",
+            (Self::Diagnostics, false) => "诊断与修复",
+            (Self::Diagnostics, true) => "Diagnose and repair",
         }
-    }
-}
-
-impl NetworkSection {
-    fn requires_advanced(self) -> bool {
-        self != Self::Adapters
     }
 }
 
@@ -242,12 +244,6 @@ enum SettingsTab {
     Diagnostics,
     Updates,
     Transfer,
-}
-
-impl SettingsTab {
-    fn requires_advanced(self) -> bool {
-        !matches!(self, Self::General | Self::Updates)
-    }
 }
 
 impl fmt::Display for Language {
@@ -417,25 +413,6 @@ impl Confirmation {
         matches!(self, Self::DeleteAccount { unlock_at: Some(unlock_at), .. }
             if Instant::now() < *unlock_at)
     }
-
-    fn is_advanced(&self) -> bool {
-        match self {
-            Self::Ipv6Repair(request) => request.requires_advanced(),
-            Self::Maintenance(action) => {
-                action.ipv6_target().is_some()
-                    || matches!(
-                        action,
-                        MaintenanceAction::ServiceInstall
-                            | MaintenanceAction::ServiceStop
-                            | MaintenanceAction::ServiceRemove { .. }
-                            | MaintenanceAction::SetAutostart { .. }
-                            | MaintenanceAction::ResetIpv6Stack
-                    )
-            }
-            Self::DeleteRule(_) | Self::DeleteProfile(_) | Self::ClearLogs { .. } => true,
-            _ => false,
-        }
-    }
 }
 
 #[derive(Clone)]
@@ -562,6 +539,23 @@ fn confirmation_target(snapshot: &Snapshot) -> Option<(String, String)> {
 
 #[derive(Clone)]
 enum Message {
+    WindowSize(window::Id, iced::Size),
+    TogglePanel,
+    Anchor(window::Id, Option<iced::Point>, iced::Size),
+    Drag,
+    Resize(window::Direction),
+    PressIp(String),
+    ReleaseIp,
+    CopyIp(String),
+    AddressCopied(bool),
+    CopyVersions,
+    VersionsCopied(bool),
+    Usage,
+    Turn(u8),
+    TurnMid(Instant),
+    EditNetwork(NetworkSection),
+    EditSetting(SettingsTab),
+    PanelRead(u64, Scope, dashboard::PanelRead),
     Tick,
     TrayObserved(bool),
     DesktopActivation(Incoming),
@@ -579,12 +573,14 @@ enum Message {
     AccountDeleteReady,
     Navigate(Page),
     ModeChanged(Mode),
-    ServiceObserved(bitnet_core::ServiceStatus),
+    ServiceObserved(Scope, bitnet_core::ServiceStatus),
     StartupMigration(Result<(), AppError>),
     SetServiceAutostart(bool),
     SwitchPersonal,
-    ShowAdvancedChanged(bool),
     HealthDetail(Option<HealthDetail>),
+    BrowserDetectionOpen(bool),
+    ReadBrowserDetection,
+    BrowserDetectionRead(Result<Arc<browser_detection::Report>, ()>),
     LanguageChanged(Language),
     AppearanceChanged(Appearance),
     LogLevelChanged(String),
@@ -592,7 +588,6 @@ enum Message {
     AutomaticChanged(bool),
     BeginAutomatic,
     NumberChanged(NumericSetting, String),
-    SettingsTabChanged(SettingsTab),
     RestoreCheckDefaults,
     OpenHealthEditor,
     HealthPreviewPage(usize),
@@ -605,7 +600,6 @@ enum Message {
     CancelHealthEditor,
     ToggleAlternateAdapters,
     NetworkBack,
-    NetworkTab(NetworkSection),
     NetworkPage(usize),
     BeginRule,
     CommitNumber(u64),
@@ -661,13 +655,29 @@ enum Message {
     GuidedRepairCompleted(Result<MaintenanceResult, AppError>),
     GuidedRecheckReady(u64, std::sync::Arc<diagnostics::Report>, RepairResult),
     Ipv6StackResetObserved(Result<Option<maintenance::Ipv6StackResetStatus>, AppError>),
+    MoreLogs,
+    DashboardTick,
+    StatisticsTick,
+    IgnoreEnter,
+    CheckEditor(Instant),
+    FilterEvents(bool),
+    HistoryRead(u64, u64, Scope, i64, dashboard::PanelRead),
+    NewLogs(u64, u64, Scope, Option<Vec<bitnet_core::HistoryEvent>>),
+    ExpandLog(i64),
+    SelectLog(i64, dashboard::LogField, text_editor::Action),
+    CopyLogJson(i64),
+    LogCopied(bool),
+    #[allow(dead_code)] // External viewer retained for optional desktop integrations.
     OpenDiagnostics,
     DiagnosticsOpened(Result<(), AppError>),
     DiagnosticsCopied(bool),
+    #[allow(dead_code)]
     WebLogs(WebAction),
     WebLogsFinished(WebAction, Result<(), LaunchError>),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
+    #[cfg(windows)]
+    CloseAfterExport,
     HideWindow,
     TogglePassword,
     ToggleIps,
@@ -696,6 +706,7 @@ enum DesktopExit {
 struct SettingsWrite {
     before: Settings,
     replaces_draft: bool,
+    importing: bool,
 }
 
 struct SettingsDraft {
@@ -784,6 +795,9 @@ struct HealthTarget {
     value: String,
 }
 
+fn multiline(value: &str) -> bool {
+    value.contains(['\r', '\n', '\u{0085}', '\u{2028}', '\u{2029}'])
+}
 impl From<ConfigHealthTarget> for HealthTarget {
     fn from(target: ConfigHealthTarget) -> Self {
         let (condition, value) = match target.expect {
@@ -838,6 +852,8 @@ struct RuleDraft {
 }
 
 struct App {
+    dashboard: dashboard::State,
+    ipv6_observer: bitnet_runtime::client::Ipv6Observer,
     client: Client,
     mode: Mode,
     snapshot: Option<Snapshot>,
@@ -862,13 +878,14 @@ struct App {
     confirmation: Option<Confirmation>,
     network_return: Page,
     settings_tab: SettingsTab,
-    show_advanced: bool,
     health_preview_offset: usize,
     health_editor: Option<Vec<HealthTarget>>,
     enabling_automatic: bool,
     alternate_adapters: bool,
     network_section: NetworkSection,
     health_detail: Option<HealthDetail>,
+    browser_detection_open: bool,
+    browser_detection_scan: BrowserDetectionScan,
     native_service: Option<bitnet_core::ServiceStatus>,
     network_offset: usize,
     notice: Option<(bool, String)>,
@@ -899,6 +916,7 @@ struct App {
     /// Wall clock until which an entered password is shown in clear text.
     password_revealed_until: Option<Instant>,
     /// Whether IP addresses are shown in clear text. Never persisted.
+    held_ip: Option<(String, std::time::Instant)>,
     ips_revealed: bool,
     network_prompt: Option<NetworkPrompt>,
     skipped_network: Option<String>,
@@ -919,11 +937,8 @@ impl App {
         };
         let client = Client::frontend(mode.into());
         let tray = tray_ready.then_some(tray::Tray);
-        let show_advanced = gui_preferences::show_advanced();
-        let page = gui_preferences::read_geometry()
-            .and_then(|geometry| geometry.page)
-            .filter(|page| show_advanced || !page.requires_advanced())
-            .unwrap_or(Page::Status);
+        let geometry = gui_preferences::read_geometry();
+        let page = Page::Dashboard;
         let mut app = Self {
             client,
             mode,
@@ -939,6 +954,8 @@ impl App {
             quick_login: None,
             rule: RuleDraft::default(),
             profile_name: String::new(),
+            dashboard: dashboard::State::default(),
+            ipv6_observer: Default::default(),
             statistics: None,
             log_viewer_busy: false,
             log_size: None,
@@ -947,15 +964,16 @@ impl App {
             ipv6_repair: Ipv6Repair::default(),
             import_content: text_editor::Content::new(),
             confirmation: None,
-            network_return: Page::Status,
+            network_return: Page::Dashboard,
             settings_tab: SettingsTab::General,
-            show_advanced,
             health_preview_offset: 0,
             health_editor: None,
             enabling_automatic: false,
-            alternate_adapters: false,
+            alternate_adapters: gui_preferences::alternate_adapters(),
             network_section: NetworkSection::Adapters,
             health_detail: None,
+            browser_detection_open: false,
+            browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             network_offset: 0,
             notice: None,
@@ -984,12 +1002,15 @@ impl App {
             update_policy: UpdatePolicy::new(),
             settings_actions: SettingsActions::default(),
             password_revealed_until: None,
+            held_ip: None,
             ips_revealed: false,
             network_prompt: None,
             skipped_network: None,
             trust_offset: 0,
         };
-        let mut tasks = vec![Self::connect(app.client.clone()), Self::observe_service()];
+        app.dashboard.show_all = gui_preferences::show_all_events();
+        app.dashboard.compact = geometry.is_some_and(gui_preferences::Geometry::compact);
+        let mut tasks = vec![Self::connect(app.client.clone()), app.observe_service()];
         if !preview_only() && !tray_ready {
             tasks.push(Task::perform(
                 Client::retire_legacy_personal_autostart(),
@@ -1086,6 +1107,9 @@ impl App {
     }
     fn prepare_login(&mut self, confirmed_network: Option<String>) -> Task<Message> {
         let temporary = confirmed_network.is_none();
+        if multiline(&self.login_draft().password) || multiline(&self.login_draft().username) {
+            return Task::none();
+        }
         if self.busy
             || !self.snapshot_current
             || self.confirmation.is_some()
@@ -1226,12 +1250,7 @@ impl App {
         } else {
             "BitNet"
         };
-        let advanced = if self.show_advanced {
-            self.t(" 高级模式", " Advanced mode")
-        } else {
-            ""
-        };
-        format!("{app}{advanced} · {}", self.page.label(self.english()))
+        format!("{app} · {}", self.page.label(self.english()))
     }
     fn theme(&self, _: window::Id) -> Option<Theme> {
         match self.appearance {
@@ -1242,12 +1261,35 @@ impl App {
     }
     fn subscription(&self) -> Subscription<Message> {
         Subscription::batch([
+            if self.desktop_exit == DesktopExit::Visible
+                && self.page == Page::Statistics
+                && self.snapshot_current
+            {
+                iced::time::every(Duration::from_secs(60)).map(|_| Message::StatisticsTick)
+            } else {
+                Subscription::none()
+            },
+            if self.desktop_exit == DesktopExit::Visible
+                && (self.page == Page::Logs
+                    || (self.page == Page::Dashboard && !self.compact_dashboard()))
+            {
+                iced::time::every(Duration::from_secs(1)).map(|_| Message::DashboardTick)
+            } else {
+                Subscription::none()
+            },
+            window::resize_events().map(|(id, size)| Message::WindowSize(id, size)),
             iced::time::every(Duration::from_secs(2)).map(|_| Message::Tick),
             if self.password_revealed_until.is_some() {
                 iced::time::every(Duration::from_millis(250)).map(|_| Message::RevealTick)
             } else {
                 Subscription::none()
             },
+            iced::event::listen_with(|e, _, _| match e {
+                iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
+                    iced::mouse::Button::Left,
+                )) => Some(Message::ReleaseIp),
+                _ => None,
+            }),
             window::close_requests().map(Message::WindowCloseRequested),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
@@ -1286,14 +1328,24 @@ impl App {
         if let Some(id) = self.window {
             return Self::focus_window(id);
         }
+        let size = dashboard::minimum(self.compact_dashboard());
         let mut settings = window::Settings {
-            size: iced::Size::new(1120.0, 780.0),
-            min_size: Some(iced::Size::new(840.0, 600.0)),
+            icon: window::icon::from_rgba(
+                include_bytes!("../../bitnet-desktop/icons/all-good.rgba").to_vec(),
+                32,
+                32,
+            )
+            .ok(),
+            size,
+            min_size: Some(size),
+            decorations: false,
+            // Vello supplies per-pixel coverage for the outer corners.
+            transparent: true,
             exit_on_close_request: false,
-            ..window::Settings::default()
+            ..Default::default()
         };
-        if let Some(geometry) = gui_preferences::read_geometry() {
-            geometry.apply(&mut settings);
+        if let Some(g) = gui_preferences::read_geometry() {
+            g.apply(&mut settings);
         }
         let (id, task) = window::open(settings);
         self.window = Some(id);
@@ -1319,13 +1371,13 @@ impl App {
         }
         self.desktop_exit = DesktopExit::Capturing;
         self.password_revealed_until = None;
-        let page = self.page;
+        let compact = self.dashboard.compact;
         let task = if let Some(id) = self.window.filter(|_| self.window_ready) {
             window::position(id).then(move |position| {
                 window::size(id).then(move |size| {
                     window::is_maximized(id).map(move |maximized| {
                         Message::SaveWindowGeometry(gui_preferences::Geometry::new(
-                            position, size, maximized, page,
+                            position, size, maximized, compact,
                         ))
                     })
                 })
@@ -1337,6 +1389,10 @@ impl App {
     }
 
     fn close_window_for_exit(&mut self) -> Task<Message> {
+        #[cfg(windows)]
+        if let Some(wait) = self.cancel_export_before_close() {
+            return wait;
+        }
         self.desktop_exit = DesktopExit::Waiting;
         self.window_ready = false;
         let close = self.window.take().map_or_else(Task::none, window::close);
@@ -1399,7 +1455,78 @@ impl App {
             Message::TrayObserved,
         )
     }
+    fn page_close_action(&self) -> Message {
+        match self.page {
+            Page::Networks if self.network_section == NetworkSection::RuleEditor => {
+                Message::RuleCancel
+            }
+            Page::Networks => Message::NetworkBack,
+            Page::Settings if self.settings_tab == SettingsTab::Trust => {
+                Message::Navigate(Page::Networks)
+            }
+            Page::Report => Message::Navigate(Page::Diagnostics),
+            _ => Message::Navigate(Page::Dashboard),
+        }
+    }
+
+    fn active_usage(&self) -> Result<&bitnet_core::GatewaySession, &'static str> {
+        let Some(snapshot) = self.snapshot.as_ref().filter(|_| self.snapshot_current) else {
+            return Err(self.t("尚未连接后台", "Engine disconnected"));
+        };
+        let session = &snapshot.session;
+        if session.auth != AuthState::Authenticated {
+            return Err(self.t("当前未激活此账号", "This account is not active"));
+        }
+        if session.bytes_used.is_none()
+            && session.online_seconds.is_none()
+            && !session.balance.is_some_and(f64::is_finite)
+        {
+            return Err(self.t(
+                "已登录，网关暂未返回用量数据",
+                "Signed in. The gateway has not reported usage yet.",
+            ));
+        }
+        Ok(session)
+    }
+
+    fn visible_network_prompt(&self) -> Option<&NetworkPrompt> {
+        self.network_prompt.as_ref().filter(|_| {
+            self.snapshot_current
+                && !self.enabling_automatic
+                && self.health_editor.is_none()
+                && !self.account_editing
+                && self.settings_actions.ipv6_editor.is_none()
+                && self.settings_actions.update_install.is_none()
+                && self.health_detail.is_none()
+                && !self.browser_detection_open
+                && self.quick_login.is_none()
+        })
+    }
+
     fn apply_snapshot(&mut self, snapshot: Snapshot) {
+        if self.snapshot.as_ref().is_some_and(|previous| {
+            previous.scope != snapshot.scope || previous.app_version != snapshot.app_version
+        }) {
+            self.statistics = None;
+            self.dashboard.reset_queries();
+            self.diagnostics = None;
+            self.diagnostics_running = false;
+            self.ipv6_repair.invalidate();
+            if matches!(self.confirmation, Some(Confirmation::Ipv6Repair(_))) {
+                self.confirmation = None;
+            }
+            if self.page == Page::Report {
+                self.page = Page::Diagnostics;
+            }
+        }
+        if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|old| old.scope != snapshot.scope)
+        {
+            self.reset_scope_inputs();
+            self.log_size = None;
+        }
         let target = confirmation_target(&snapshot);
         if let Some((fingerprint, _)) = &target {
             if self
@@ -1460,26 +1587,64 @@ impl App {
             })
     }
     fn mode_switch_has_pending_changes(&self) -> bool {
-        self.draft.dirty || !self.account.password.is_empty()
+        self.draft.dirty
+            || !self.account.username.is_empty()
+            || !self.account.password.is_empty()
+            || self
+                .quick_login
+                .as_ref()
+                .is_some_and(|draft| !draft.username.is_empty() || !draft.password.is_empty())
+            || self.health_editor.is_some()
+            || self.settings_actions.ipv6_editor.is_some()
+            || !self.import_content.text().trim().is_empty()
+            || !self.profile_name.trim().is_empty()
+            || self.network_section == NetworkSection::RuleEditor
+    }
+    fn reset_scope_inputs(&mut self) {
+        if self.mode_switch_has_pending_changes() {
+            self.show_notice(
+                true,
+                self.t(
+                    "后台已切换，请在新后台重新输入尚未提交的内容",
+                    "The background engine changed. Enter pending input again.",
+                )
+                .into(),
+            );
+        }
+        self.health_editor = None;
+        self.health_preview_offset = 0;
+        self.profile_name.clear();
+        self.rule = RuleDraft::default();
+        self.import_content = text_editor::Content::new();
+        self.quick_login = None;
+        self.confirmation = None;
+        self.account_editing = false;
+        self.password_revealed_until = None;
+        self.network_prompt = None;
+        self.skipped_network = None;
+        self.trust_offset = 0;
+        self.account_offset = 0;
+        self.account = AccountDraft::default();
+        self.enabling_automatic = false;
+        self.network_section = NetworkSection::Adapters;
+        self.health_detail = None;
+        self.network_offset = 0;
+        self.settings_actions.reset_scope();
+        self.draft = SettingsDraft::new(Settings::default());
+        self.number_edit = None;
+        self.settings_due = false;
+        self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
     fn observed_service(&self) -> Option<&bitnet_core::ServiceStatus> {
         self.native_service
             .as_ref()
             .or_else(|| self.snapshot.as_ref().map(|s| &s.service))
     }
-    fn observe_service() -> Task<Message> {
-        Task::perform(
-            async {
-                tokio::task::spawn_blocking(Client::service_status)
-                    .await
-                    .unwrap_or_else(|_| bitnet_core::ServiceStatus {
-                        installed: true,
-                        detail: Some("Service query was interrupted".into()),
-                        ..Default::default()
-                    })
-            },
-            Message::ServiceObserved,
-        )
+    fn observe_service(&self) -> Task<Message> {
+        let origin = self.mode.into();
+        Task::perform(Client::observe_service(Some(origin)), move |service| {
+            Message::ServiceObserved(origin, service)
+        })
     }
     fn supports_ipv6_observation(&self) -> bool {
         self.snapshot_current
@@ -1491,18 +1656,15 @@ impl App {
             })
     }
 
-    fn refresh_view_ipv6(&self) -> Task<Message> {
+    fn refresh_view_ipv6(&self, check_external: bool) -> Task<Message> {
         if !self.supports_ipv6_observation() {
             return Task::none();
         }
-        let client = self.client.clone();
-        Task::future(async move {
-            client
-                .command(Command::ObserveIpv6 {
-                    check_external: true,
-                })
-                .await
-        })
+        Task::future(
+            self.ipv6_observer
+                .clone()
+                .observe(self.client.clone(), check_external),
+        )
         .discard()
     }
 
@@ -1531,25 +1693,15 @@ impl App {
         self.polling = true;
         let epoch = self.request_epoch;
         let visible = self.window_ready && self.desktop_exit == DesktopExit::Visible;
-        let observe_ipv6 = self.page == Page::Status && visible && self.supports_ipv6_observation();
-        Task::perform(
-            {
-                let client = self.client.clone();
-                async move {
-                    if observe_ipv6 {
-                        client
-                            .command(Command::ObserveIpv6 {
-                                check_external: false,
-                            })
-                            .await?
-                            .snapshot()
-                    } else {
-                        client.status().await
-                    }
-                }
-            },
-            move |result| Message::Refreshed(epoch, result),
-        )
+        let client = self.client.clone();
+        let status = Task::perform(async move { client.poll_status().await }, move |result| {
+            Message::Refreshed(epoch, result)
+        });
+        if visible && matches!(self.page, Page::Status | Page::Dashboard) {
+            Task::batch([status, self.refresh_view_ipv6(false)])
+        } else {
+            status
+        }
     }
     fn execute(&mut self, command: Command) -> Task<Message> {
         if self.busy {
@@ -1572,6 +1724,7 @@ impl App {
                 |snapshot| snapshot.settings.clone(),
             ),
             replaces_draft,
+            importing: false,
         });
         self.pending_check = matches!(command, Command::Check);
         self.credential_request = match &command {
@@ -1637,33 +1790,6 @@ impl App {
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
 
-    fn apply_advanced_visibility(&mut self, show: bool) {
-        self.show_advanced = show;
-        if show {
-            return;
-        }
-        if self.page.requires_advanced() {
-            self.page = Page::Status;
-        }
-        if self.network_return.requires_advanced() {
-            self.network_return = Page::Status;
-        }
-        if self.settings_tab.requires_advanced() {
-            self.settings_tab = SettingsTab::General;
-        }
-        self.network_section = NetworkSection::Adapters;
-        self.network_offset = 0;
-        self.alternate_adapters = false;
-        self.health_editor = None;
-        self.settings_actions.ipv6_editor = None;
-        if self
-            .confirmation
-            .as_ref()
-            .is_some_and(Confirmation::is_advanced)
-        {
-            self.confirmation = None;
-        }
-    }
     fn maintain(&mut self, action: MaintenanceAction) -> Task<Message> {
         if self.busy || self.connecting {
             return Task::none();
@@ -1770,6 +1896,73 @@ impl App {
             == Some(id)
     }
 
+    fn validated_targets(&self) -> Result<Settings, AppError> {
+        let mut next = self.draft.settings.clone();
+        if let Some(entries) = &self.health_editor {
+            let mut targets = Vec::with_capacity(entries.len());
+            for entry in entries {
+                let expect = match entry.condition {
+                    HealthCondition::AnySuccess => HealthExpect::AnySuccess,
+                    HealthCondition::Status => HealthExpect::Status(
+                        entry
+                            .value
+                            .trim()
+                            .parse()
+                            .ok()
+                            .filter(|v| (100..=599).contains(v))
+                            .ok_or_else(|| {
+                                AppError::new(
+                                    ErrorCode::InvalidInput,
+                                    "请输入 100 到 599 之间的 HTTP 状态码。",
+                                )
+                            })?,
+                    ),
+                    HealthCondition::BodyEquals => HealthExpect::BodyEquals(entry.value.clone()),
+                    HealthCondition::BodyContains => {
+                        HealthExpect::BodyContains(entry.value.clone())
+                    }
+                };
+                targets.push(ConfigHealthTarget {
+                    url: entry.url.trim().to_owned(),
+                    expect,
+                });
+            }
+            next.set_health_targets(targets)?;
+        } else if let Some(targets) = &self.settings_actions.ipv6_editor {
+            next.set_ipv6_targets(targets.clone())?;
+        }
+        Ok(next)
+    }
+    fn check_editor(&mut self) {
+        self.settings_actions.editor_result =
+            Some(self.validated_targets().map(|_| ()).map_err(|e| e.message));
+    }
+    fn save_editor(&mut self, ipv6: bool) -> Task<Message> {
+        if self.busy
+            || (if ipv6 {
+                self.settings_actions.ipv6_editor.is_none()
+            } else {
+                self.health_editor.is_none()
+            })
+        {
+            return Task::none();
+        }
+        match self.validated_targets() {
+            Ok(next) => {
+                self.draft.settings = next;
+                self.health_editor = None;
+                self.settings_actions.ipv6_editor = None;
+                self.settings_actions.editor_edit = None;
+                self.clear_notice();
+                self.mark_settings_dirty();
+                self.save_settings()
+            }
+            Err(err) => {
+                self.error(err);
+                Task::none()
+            }
+        }
+    }
     fn update(&mut self, message: Message) -> Task<Message> {
         let failed = matches!(
             &message,
@@ -1777,7 +1970,47 @@ impl App {
                 | Message::MaintenanceCompleted(Err(_), _)
                 | Message::GuidedRepairCompleted(Err(_))
         );
+        let edit = matches!(
+            &message,
+            Message::HealthEntryChanged(..)
+                | Message::HealthEntryExpectChanged(..)
+                | Message::HealthEntryValueChanged(..)
+                | Message::HealthEntryAdded
+                | Message::HealthEntryRemoved(_)
+                | Message::SettingsAction(
+                    SettingsAction::Ipv6TargetChanged(..)
+                        | SettingsAction::RemoveIpv6Target(_)
+                        | SettingsAction::AddIpv6Target
+                )
+        );
+        let opening = matches!(
+            &message,
+            Message::OpenHealthEditor | Message::SettingsAction(SettingsAction::OpenIpv6Editor)
+        );
+        let importing = self.page == Page::Settings && self.settings_tab == SettingsTab::Transfer;
         let task = self.update_inner(message);
+        if importing && (self.page != Page::Settings || self.settings_tab != SettingsTab::Transfer)
+        {
+            self.import_content = text_editor::Content::new();
+        }
+        if self.health_editor.is_none() && self.settings_actions.ipv6_editor.is_none() {
+            self.settings_actions.editor_edit = None;
+            self.settings_actions.editor_result = None;
+        } else if opening {
+            self.settings_actions.editor_edit = None;
+            self.check_editor();
+        } else if edit {
+            let now = Instant::now();
+            self.settings_actions.editor_result = None;
+            self.settings_actions.editor_edit = Some(now);
+            return Task::batch([
+                task,
+                Task::perform(
+                    async { tokio::time::sleep(Duration::from_millis(500)).await },
+                    move |_| Message::CheckEditor(now),
+                ),
+            ]);
+        }
         if failed
             && matches!(
                 self.desktop_exit,
@@ -1791,6 +2024,139 @@ impl App {
 
     fn update_inner(&mut self, message: Message) -> Task<Message> {
         match message {
+            Message::WindowSize(id, size) => {
+                self.remember_size(id, size);
+                Task::none()
+            }
+            Message::TogglePanel => self.toggle_density(),
+            Message::Anchor(id, p, size) => self.anchor(id, p, size),
+            Message::Resize(dir) => self
+                .window
+                .map_or_else(Task::none, |id| window::drag_resize(id, dir)),
+            Message::Drag => self.window.map_or_else(Task::none, window::drag),
+            Message::PressIp(value) => {
+                self.held_ip = Some((value, std::time::Instant::now()));
+                Task::none()
+            }
+            Message::ReleaseIp => {
+                if let Some((value, t)) = self.held_ip.take() {
+                    if t.elapsed().as_millis() < 250 {
+                        return self.update_inner(Message::CopyIp(value));
+                    }
+                }
+                Task::none()
+            }
+            Message::CopyIp(value) => {
+                iced::clipboard::write(value).map(|result| Message::AddressCopied(result.is_ok()))
+            }
+            Message::AddressCopied(ok) => {
+                self.show_notice(
+                    !ok,
+                    if ok {
+                        self.t("已复制地址", "Address copied")
+                    } else {
+                        self.t("复制失败", "Copy failed")
+                    }
+                    .into(),
+                );
+                Task::none()
+            }
+            Message::CopyVersions => {
+                let engine = self
+                    .snapshot
+                    .as_ref()
+                    .map_or("—", |s| s.app_version.as_str());
+                let text = format!(
+                    "{} {} · {} {}",
+                    self.t("客户端", "App"),
+                    bitnet_core::APP_VERSION,
+                    self.t("后台", "Engine"),
+                    engine
+                );
+                iced::clipboard::write(text).map(|result| Message::VersionsCopied(result.is_ok()))
+            }
+            Message::VersionsCopied(ok) => {
+                self.show_notice(
+                    !ok,
+                    if ok {
+                        self.t("已复制版本号", "Versions copied")
+                    } else {
+                        self.t("复制失败", "Copy failed")
+                    }
+                    .into(),
+                );
+                Task::none()
+            }
+            Message::Usage => match self.active_usage() {
+                Ok(_) => {
+                    self.clear_notice();
+                    self.update_inner(Message::Navigate(Page::Usage))
+                }
+                Err(message) => {
+                    self.show_notice(false, message.into());
+                    Task::none()
+                }
+            },
+            Message::Turn(mask) => {
+                let t = Instant::now();
+                self.dashboard.transition = Some(t);
+                self.dashboard.turning = if mask == 0 {
+                    if self.dashboard.back & 1 == 0 {
+                        63 ^ self.dashboard.back
+                    } else {
+                        self.dashboard.back
+                    }
+                } else {
+                    mask
+                };
+                self.dashboard.swapped = false;
+                Task::perform(
+                    async { tokio::time::sleep(Duration::from_millis(110)).await },
+                    move |_| Message::TurnMid(t),
+                )
+            }
+            Message::TurnMid(t) => {
+                if self.dashboard.transition == Some(t) && !self.dashboard.swapped {
+                    self.dashboard.back ^= self.dashboard.turning;
+                    self.dashboard.swapped = true;
+                    if self.dashboard.back & self.dashboard.turning & 2 != 0 {
+                        return self.read_dashboard();
+                    }
+                }
+                Task::none()
+            }
+            Message::EditNetwork(section) => {
+                self.health_detail = None;
+                let task = self.update_inner(Message::Navigate(Page::Networks));
+                self.network_section = section;
+                task
+            }
+            Message::EditSetting(tab) => {
+                if self.page == Page::Settings {
+                    if self.settings_tab == tab {
+                        return Task::none();
+                    }
+                    self.settings_tab = tab;
+                    return self.settings_tab_entered();
+                }
+                self.settings_tab = tab;
+                self.update_inner(Message::Navigate(Page::Settings))
+            }
+            Message::PanelRead(epoch, scope, result) => {
+                let initial = matches!(
+                    result,
+                    dashboard::PanelRead::LogPage {
+                        before: None,
+                        rows: Some(_)
+                    }
+                );
+                self.panel_read(epoch, scope, result);
+                if initial {
+                    self.follow_logs()
+                } else {
+                    Task::none()
+                }
+            }
             Message::DesktopActivation(request) => {
                 let intent = request.intent;
                 let (accepted, task) = match intent {
@@ -1879,9 +2245,11 @@ impl App {
                 let service = if self.busy || self.polling || self.connecting {
                     Task::none()
                 } else {
-                    Self::observe_service()
+                    self.observe_service()
                 };
-                let status = if !self.snapshot_current && !self.busy && !self.connecting {
+                let status = if self.busy {
+                    Task::none()
+                } else if !self.snapshot_current && !self.connecting {
                     self.request_epoch = self.request_epoch.wrapping_add(1);
                     self.connecting = true;
                     Self::connect(self.client.clone())
@@ -1932,13 +2300,7 @@ impl App {
             Message::UpdateChecked(request, result, trigger) => {
                 self.desktop_update_checked(request, result, trigger)
             }
-            Message::SettingsAction(action) => {
-                if self.show_advanced || !action.requires_advanced() {
-                    self.settings_action(action)
-                } else {
-                    Task::none()
-                }
-            }
+            Message::SettingsAction(action) => self.settings_action(action),
             Message::Connected(result) => {
                 self.connecting = false;
                 match result {
@@ -1948,8 +2310,10 @@ impl App {
                         self.connection_error = Some(error);
                     }
                 }
-                let ipv6 = if self.window.is_some() && self.page == Page::Status {
-                    self.refresh_view_ipv6()
+                let ipv6 = if self.window.is_some()
+                    && matches!(self.page, Page::Status | Page::Dashboard)
+                {
+                    self.refresh_view_ipv6(true)
                 } else {
                     Task::none()
                 };
@@ -1975,7 +2339,11 @@ impl App {
                         self.connection_error = Some(error);
                     }
                 }
-                Task::none()
+                if self.statistics.is_none() && !self.dashboard.stats_read.failed {
+                    self.read_dashboard()
+                } else {
+                    Task::none()
+                }
             }
             Message::Completed(result) => {
                 self.busy = false;
@@ -1985,6 +2353,11 @@ impl App {
                 let replaces_draft = settings_write
                     .as_ref()
                     .is_some_and(|write| write.replaces_draft);
+                if settings_write.as_ref().is_some_and(|write| write.importing)
+                    && matches!(&result, Ok(ReplyData::Snapshot(_) | ReplyData::Ok { .. }))
+                {
+                    self.import_content = text_editor::Content::new();
+                }
                 let expected_account_settings = self.pending_account_settings.take();
                 match result {
                     Ok(ReplyData::Snapshot(snapshot)) => {
@@ -2067,10 +2440,11 @@ impl App {
                         self.apply_snapshot(*snapshot);
                         self.show_notice(attention, message);
                     }
-                    Ok(ReplyData::History(_)) => {}
-                    Ok(ReplyData::LogSize { scope, bytes }) => {
-                        self.log_size = Some((scope, bytes));
-                    }
+                    Ok(
+                        ReplyData::History(_)
+                        | ReplyData::LogSize { .. }
+                        | ReplyData::Statistics(_),
+                    ) => {}
                     Ok(ReplyData::LogsCleared { scope, bytes }) => {
                         self.log_size = Some((scope, 0));
                         self.show_notice(
@@ -2082,7 +2456,6 @@ impl App {
                             ),
                         );
                     }
-                    Ok(ReplyData::Statistics(statistics)) => self.statistics = Some(statistics),
                     Ok(ReplyData::Diagnostics(_)) => {}
                     Ok(ReplyData::Settings(_)) => {}
                     Ok(ReplyData::Ok { message }) => {
@@ -2112,11 +2485,143 @@ impl App {
                     self.refresh()
                 }
             }
-            Message::Navigate(page) if page.requires_advanced() && !self.show_advanced => {
+            Message::ExpandLog(id) => {
+                self.toggle_log(id);
                 Task::none()
             }
+            Message::SelectLog(id, field, action) => {
+                if let Some(detail) = self.dashboard.expanded.get_mut(&id) {
+                    detail.select(field, action);
+                }
+                Task::none()
+            }
+            Message::CopyLogJson(id) => {
+                let Some(json) = self
+                    .dashboard
+                    .expanded
+                    .get(&id)
+                    .and_then(|entry| entry.json.as_ref())
+                else {
+                    return Task::none();
+                };
+                iced::clipboard::write(json.text()).map(|result| Message::LogCopied(result.is_ok()))
+            }
+            Message::LogCopied(ok) => {
+                let message = if ok {
+                    self.t("已复制 JSON", "JSON copied")
+                } else {
+                    self.t("复制失败", "Copy failed")
+                };
+                self.show_notice(!ok, message.into());
+                Task::none()
+            }
+            Message::StatisticsTick
+                if self.page == Page::Statistics && self.desktop_exit == DesktopExit::Visible =>
+            {
+                self.read_statistics()
+            }
+            Message::StatisticsTick => Task::none(),
+            Message::FilterEvents(all) => {
+                if self.dashboard.show_all == all {
+                    return Task::none();
+                }
+                self.dashboard.show_all = all;
+                self.dashboard.reset_history();
+                if !preview_only()
+                    && !cfg!(test)
+                    && gui_preferences::save_event_filter(all).is_err()
+                {
+                    self.show_notice(
+                        true,
+                        self.t("未能保存筛选偏好", "Could not save filter").into(),
+                    );
+                }
+                if self.page == Page::Logs {
+                    self.load_logs(None)
+                } else {
+                    self.read_dashboard()
+                }
+            }
+            Message::HistoryRead(epoch, generation, scope, latest, result) => {
+                if generation != self.dashboard.history_generation {
+                    return Task::none();
+                }
+                if epoch != self.request_epoch
+                    || !self.snapshot_current
+                    || !self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
+                {
+                    // Release only a pending read stamped with this epoch.
+                    self.panel_read(epoch, scope, result);
+                    return Task::none();
+                }
+                match &result {
+                    dashboard::PanelRead::Events(Some(_)) => self.dashboard.event_cursor = latest,
+                    dashboard::PanelRead::LogPage {
+                        before: None,
+                        rows: Some(_),
+                    } => self.dashboard.live_cursor = latest,
+                    _ => {}
+                }
+                self.update_inner(Message::PanelRead(epoch, scope, result))
+            }
+            Message::DashboardTick => {
+                if self.page == Page::Logs {
+                    self.follow_logs()
+                } else {
+                    self.read_dashboard()
+                }
+            }
+            Message::NewLogs(epoch, generation, scope, rows) => {
+                if generation != self.dashboard.history_generation {
+                    return Task::none();
+                }
+                self.dashboard.watching = false;
+                if self.page != Page::Logs
+                    || (self.dashboard.page_read.loading() && self.dashboard.logs.is_empty())
+                    || epoch != self.request_epoch
+                    || !self.snapshot.as_ref().is_some_and(|s| s.scope == scope)
+                {
+                    return Task::none();
+                }
+                let Some(mut rows) = rows else {
+                    return Task::none();
+                };
+                let latest = self.dashboard.live_cursor;
+                self.dashboard.live_cursor = rows
+                    .iter()
+                    .map(|r| r.id)
+                    .max()
+                    .unwrap_or(latest)
+                    .max(latest);
+                rows.retain(|e| {
+                    e.id > latest && (self.dashboard.show_all || dashboard::abnormal(e))
+                });
+                rows.sort_by_key(|e| std::cmp::Reverse(e.id));
+                self.dashboard.logs.splice(0..0, rows);
+                self.follow_logs()
+            }
+            Message::MoreLogs => {
+                if let Some(last) = self.dashboard.logs.last() {
+                    self.load_logs(Some(last.id))
+                } else {
+                    Task::none()
+                }
+            }
             Message::Navigate(page) => match page {
+                Page::Logs => {
+                    if self.busy {
+                        return Task::none();
+                    }
+                    self.page = page;
+                    self.dashboard.reset_log_page();
+                    self.load_logs(None)
+                }
                 Page::Networks => {
+                    if self.page == Page::Settings && self.settings_tab == SettingsTab::Trust {
+                        self.page = Page::Networks;
+                        self.network_section = NetworkSection::Adapters;
+                        return Task::none();
+                    }
                     if self.page != Page::Networks {
                         self.network_return = self.page;
                     }
@@ -2128,16 +2633,16 @@ impl App {
                 Page::Statistics => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    if self.snapshot_current {
-                        self.execute(Command::Statistics)
-                    } else {
-                        Task::none()
-                    }
+                    self.read_statistics()
                 }
                 Page::Diagnostics => {
                     self.enabling_automatic = false;
                     self.page = Page::Diagnostics;
-                    Task::none()
+                    if self.diagnostics.is_none() && self.can_run_diagnostics() {
+                        self.run_diagnostics(None)
+                    } else {
+                        Task::none()
+                    }
                 }
                 Page::Settings => {
                     if self.page == Page::Settings {
@@ -2145,12 +2650,12 @@ impl App {
                     }
                     self.enabling_automatic = false;
                     self.page = page;
-                    Task::batch([self.settings_tab_entered(), Self::observe_service()])
+                    Task::batch([self.settings_tab_entered(), self.observe_service()])
                 }
-                Page::Status => {
+                Page::Status | Page::Dashboard => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    self.refresh_view_ipv6()
+                    self.refresh_view_ipv6(true)
                 }
                 _ => {
                     self.enabling_automatic = false;
@@ -2184,17 +2689,19 @@ impl App {
                     }
                     Err(error) => self.error(error),
                 }
-                Self::observe_service()
+                self.observe_service()
             }
-            Message::ServiceObserved(service) => {
-                let scope = Client::frontend_scope(&service);
-                let reliable = service.detail.is_none() || service.running || !service.installed;
+            Message::ServiceObserved(origin, service) => {
+                if origin != self.mode.into() {
+                    return Task::none();
+                }
+                let scope = Client::observed_scope(Some(origin), &service);
                 self.native_service = Some(service);
-                if !reliable
-                    || preview_only()
+                if preview_only()
                     || self.busy
                     || self.connecting
                     || scope == self.mode.into()
+                    || bitnet_runtime::maintenance::maintenance_in_progress()
                 {
                     return Task::none();
                 }
@@ -2211,11 +2718,9 @@ impl App {
                 Task::none()
             }
             Message::SetServiceAutostart(enabled) => {
-                if self.show_advanced
-                    && self.observed_service().is_some_and(|service| {
-                        service.installed && service.detail.is_none() && service.enabled != enabled
-                    })
-                {
+                if self.observed_service().is_some_and(|service| {
+                    service.installed && service.detail.is_none() && service.enabled != enabled
+                }) {
                     self.maintain(MaintenanceAction::SetAutostart { enabled })
                 } else {
                     Task::none()
@@ -2232,46 +2737,21 @@ impl App {
                         return Task::none();
                     }
                 }
-                if self.mode_switch_has_pending_changes() {
-                    self.show_notice(
-                        true,
-                        self.t(
-                            "后台已切换，请在新后台重新输入尚未提交的内容",
-                            "The background engine changed. Enter pending input again.",
-                        )
-                        .into(),
-                    );
-                }
+                self.reset_scope_inputs();
                 self.mode = mode;
                 self.request_epoch = self.request_epoch.wrapping_add(1);
                 self.client = Client::frontend(mode.into());
+                self.ipv6_observer = Default::default();
                 self.snapshot = None;
                 self.snapshot_current = false;
                 self.connection_error = None;
-                self.quick_login = None;
-                self.confirmation = None;
-                self.account_editing = false;
-                self.password_revealed_until = None;
-                self.network_prompt = None;
-                self.skipped_network = None;
-                self.trust_offset = 0;
-                self.account_offset = 0;
-                self.account = AccountDraft::default();
-                self.enabling_automatic = false;
-                self.network_section = NetworkSection::Adapters;
-                self.health_detail = None;
-                self.network_offset = 0;
                 self.statistics = None;
+                self.dashboard.reset_queries();
                 self.log_size = None;
                 self.diagnostics = None;
                 self.diagnostics_running = false;
                 self.ipv6_repair.invalidate();
-                self.settings_actions.reset_scope();
                 self.update_policy = UpdatePolicy::new();
-                self.draft = SettingsDraft::new(Settings::default());
-                self.number_edit = None;
-                self.settings_due = false;
-                self.settings_epoch = self.settings_epoch.wrapping_add(1);
                 self.connecting = true;
                 Self::connect(self.client.clone())
             }
@@ -2288,39 +2768,46 @@ impl App {
                 } else {
                     self.refresh()
                 };
-                Task::batch([status, Self::observe_service()])
+                Task::batch([status, self.observe_service()])
             }
             Message::HealthDetail(detail) => {
                 self.health_detail = detail;
                 if detail == Some(HealthDetail::Ipv6) {
-                    self.refresh_view_ipv6()
+                    self.refresh_view_ipv6(true)
                 } else {
                     Task::none()
                 }
             }
-            Message::ShowAdvancedChanged(show) => {
-                if self.show_advanced != show {
-                    match gui_preferences::set_show_advanced(show) {
-                        Ok(()) => {
-                            self.apply_advanced_visibility(show);
-                            self.show_notice(
-                                false,
-                                self.setting_completed(&self.setting_toggle_text(
-                                    show,
-                                    self.t("高级设置", "advanced settings"),
-                                )),
-                            );
-                        }
-                        Err(_) => self.show_notice(
-                            true,
-                            self.t(
-                                "未能保存显示设置，请重试",
-                                "Could not save the display setting. Try again.",
-                            )
-                            .into(),
-                        ),
-                    }
+            Message::BrowserDetectionOpen(open) => {
+                self.browser_detection_open = open;
+                Task::none()
+            }
+            Message::ReadBrowserDetection => {
+                if !self.browser_detection_open
+                    || matches!(self.browser_detection_scan, BrowserDetectionScan::Reading)
+                {
+                    return Task::none();
                 }
+                if preview_only() {
+                    self.browser_detection_scan = BrowserDetectionScan::Preview;
+                    return Task::none();
+                }
+                self.browser_detection_scan = BrowserDetectionScan::Reading;
+                Task::perform(
+                    async {
+                        tokio::task::spawn_blocking(browser_detection::scan)
+                            .await
+                            .map(Arc::new)
+                            .map_err(|_| ())
+                    },
+                    Message::BrowserDetectionRead,
+                )
+            }
+            Message::BrowserDetectionRead(result) => {
+                self.browser_detection_scan = match result {
+                    Ok(report) => BrowserDetectionScan::Complete(report),
+                    Err(()) => BrowserDetectionScan::Failed,
+                };
                 Task::none()
             }
             Message::Run(Command::Resume)
@@ -2332,11 +2819,9 @@ impl App {
                 let task = self.update(Message::AutomaticChanged(true));
                 Task::batch([task, self.open_window()])
             }
+            Message::Run(Command::Statistics) => self.read_statistics(),
             Message::Run(command) => self.execute(command),
             Message::Ask(mut confirmation) => {
-                if confirmation.is_advanced() && !self.show_advanced {
-                    return Task::none();
-                }
                 let mut ready = Task::none();
                 if let Confirmation::DeleteAccount { id, unlock_at } = &mut confirmation {
                     if self.is_current_account(id) {
@@ -2427,6 +2912,7 @@ impl App {
                         return Task::none();
                     }
                     self.log_size = None;
+                    self.dashboard.reset_history();
                     self.execute(Command::ClearLogs {
                         expected_scope: scope,
                     })
@@ -2439,42 +2925,51 @@ impl App {
                     return Task::none();
                 }
                 self.password_revealed_until = None;
-                if self.confirmation.take().is_none()
-                    && self.health_editor.take().is_none()
-                    && self.quick_login.take().is_none()
-                {
-                    self.enabling_automatic = false;
+                if self.confirmation.take().is_some() {
+                    return Task::none();
                 }
+                if self.quick_login.take().is_some() {
+                    return Task::none();
+                }
+                if self.health_editor.take().is_some() {
+                    return Task::none();
+                }
+                self.enabling_automatic = false;
                 Task::none()
             }
             Message::Escape => {
-                if self.confirmation.is_some()
-                    || self.health_editor.is_some()
-                    || self.quick_login.is_some()
-                {
+                if self.confirmation.is_some() {
                     return self.update(Message::Cancel);
+                }
+                if self.browser_detection_open {
+                    return self.update(Message::BrowserDetectionOpen(false));
                 }
                 if self.health_detail.is_some() {
                     return self.update(Message::HealthDetail(None));
                 }
-                if self.settings_actions.close_dialog() {
-                    return Task::none();
+                if self.settings_actions.ipv6_editor.is_some() {
+                    return self.update(Message::SettingsAction(SettingsAction::CloseIpv6Editor));
                 }
-                if self.account_editing {
-                    return self.update(Message::AccountCancel);
+                if self.settings_actions.update_install.is_some() {
+                    return self.update(Message::SettingsAction(SettingsAction::CloseInstaller));
                 }
-                if let Some(prompt) = self
-                    .network_prompt
-                    .as_ref()
-                    .filter(|_| !self.enabling_automatic)
-                {
+                if self.quick_login.is_some() {
+                    return self.update(Message::Cancel);
+                }
+                if let Some(prompt) = self.visible_network_prompt() {
                     return self.update(Message::NetworkDecision {
                         fingerprint: prompt.fingerprint.clone(),
                         allow: None,
                     });
                 }
-                if self.page == Page::Networks {
-                    return self.update(Message::NetworkBack);
+                if self.account_editing {
+                    return self.update(Message::AccountCancel);
+                }
+                if self.health_editor.is_some() {
+                    return self.update(Message::CancelHealthEditor);
+                }
+                if self.page != Page::Dashboard {
+                    return self.update(self.page_close_action());
                 }
                 match self.window {
                     Some(id) if self.tray.as_ref().is_some_and(tray::Tray::is_available) => {
@@ -2518,11 +3013,19 @@ impl App {
                 self.clear_notice();
                 Task::none()
             }
+            Message::IgnoreEnter => Task::none(),
             Message::UsernameChanged(value) => {
+                if multiline(&value) {
+                    return Task::none();
+                }
                 self.login_draft_mut().username = value;
                 Task::none()
             }
-            Message::PasswordChanged(value) => {
+            Message::PasswordChanged(mut value) => {
+                if multiline(&value) {
+                    value.zeroize();
+                    return Task::none();
+                }
                 let draft = self.login_draft_mut();
                 draft.password.zeroize();
                 draft.password = value;
@@ -2584,17 +3087,11 @@ impl App {
                 self.save_settings()
             }
             Message::LogLevelChanged(level) => {
-                if !self.show_advanced {
-                    return Task::none();
-                }
                 self.draft.settings.log_level = level;
                 self.mark_settings_dirty();
                 self.save_settings()
             }
             Message::FlagChanged(flag, value) => {
-                if !self.show_advanced && !matches!(flag, SettingFlag::NotifyErrors) {
-                    return Task::none();
-                }
                 match flag {
                     SettingFlag::StartHidden => self.draft.settings.start_hidden = value,
                     SettingFlag::GuiAutostart => self.draft.settings.gui_autostart = value,
@@ -2606,9 +3103,6 @@ impl App {
                 self.save_settings()
             }
             Message::NumberChanged(field, value) => {
-                if !self.show_advanced {
-                    return Task::none();
-                }
                 match field {
                     NumericSetting::StatusInterval => self.draft.status_interval = value,
                     NumericSetting::HealthInterval => self.draft.health_interval = value,
@@ -2632,6 +3126,7 @@ impl App {
                 }
             }
             Message::SubmitNumber => {
+                self.held_ip = None;
                 if self.number_edit.is_some() {
                     self.save_settings()
                 } else {
@@ -2702,7 +3197,6 @@ impl App {
                             .any(|ip| ip.octets()[0] == 10)
                 });
                 let unique = candidates.next().filter(|_| candidates.next().is_none());
-                self.enabling_automatic = true;
                 if !bitnet_runtime::engine::uses_system_authentication(snapshot)
                     && selected_binding(snapshot).is_some_and(|binding| {
                         snapshot.settings.interface_id.is_some()
@@ -2711,6 +3205,7 @@ impl App {
                 {
                     return self.update(Message::BeginAutomatic);
                 }
+                self.enabling_automatic = true;
                 self.update(Message::Navigate(Page::Networks))
             }
             Message::BeginAutomatic => {
@@ -2744,23 +3239,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SettingsTabChanged(tab) => {
-                if self.page != Page::Settings
-                    || self.settings_tab == tab
-                    || (tab.requires_advanced() && !self.show_advanced)
-                {
-                    return Task::none();
-                }
-                self.settings_tab = tab;
-                self.settings_tab_entered()
-            }
             Message::HealthPreviewPage(offset) => {
                 self.health_preview_offset = offset;
                 Task::none()
             }
             Message::RestoreCheckDefaults => {
-                if self.show_advanced && self.snapshot_current && !self.busy {
+                if self.snapshot_current && !self.busy {
                     let defaults = Settings::default();
+                    self.draft.status_interval = defaults.status_interval_secs.to_string();
                     self.draft.health_interval = defaults.health_interval_secs.to_string();
                     self.draft.retry_maximum = defaults.retry_max_secs.to_string();
                     self.draft.request_timeout = defaults.request_timeout_secs.to_string();
@@ -2770,9 +3256,6 @@ impl App {
                 Task::none()
             }
             Message::OpenHealthEditor => {
-                if !self.show_advanced {
-                    return Task::none();
-                }
                 self.clear_notice();
                 self.health_editor = Some(
                     self.draft
@@ -2834,53 +3317,14 @@ impl App {
                 }
                 Task::none()
             }
-            Message::SaveHealthEditor => {
-                if let Some(entries) = &self.health_editor {
-                    let mut targets = Vec::with_capacity(entries.len());
-                    for entry in entries {
-                        let expect = match entry.condition {
-                            HealthCondition::AnySuccess => HealthExpect::AnySuccess,
-                            HealthCondition::Status => {
-                                let code = entry
-                                    .value
-                                    .trim()
-                                    .parse()
-                                    .ok()
-                                    .filter(|code| (100..=599).contains(code));
-                                let Some(code) = code else {
-                                    let error = self.t(
-                                        "请输入 100 到 599 之间的 HTTP 状态码。",
-                                        "Enter an HTTP status code from 100 to 599.",
-                                    );
-                                    self.show_notice(true, error.into());
-                                    return Task::none();
-                                };
-                                HealthExpect::Status(code)
-                            }
-                            HealthCondition::BodyEquals => {
-                                HealthExpect::BodyEquals(entry.value.clone())
-                            }
-                            HealthCondition::BodyContains => {
-                                HealthExpect::BodyContains(entry.value.clone())
-                            }
-                        };
-                        targets.push(ConfigHealthTarget {
-                            url: entry.url.trim().into(),
-                            expect,
-                        });
-                    }
-                    match self.draft.settings.set_health_targets(targets) {
-                        Ok(()) => {
-                            self.health_editor = None;
-                            self.clear_notice();
-                            self.mark_settings_dirty();
-                            return self.save_settings();
-                        }
-                        Err(error) => self.error(error),
-                    }
+            Message::CheckEditor(stamp) => {
+                if self.settings_actions.editor_edit == Some(stamp) {
+                    self.settings_actions.editor_edit = None;
+                    self.check_editor();
                 }
                 Task::none()
             }
+            Message::SaveHealthEditor => self.save_editor(false),
             Message::CancelHealthEditor => {
                 self.health_editor = None;
                 self.clear_notice();
@@ -2888,19 +3332,22 @@ impl App {
             }
             Message::ToggleAlternateAdapters => {
                 self.alternate_adapters = !self.alternate_adapters;
+                if !preview_only()
+                    && !cfg!(test)
+                    && gui_preferences::save_alternate_adapters(self.alternate_adapters).is_err()
+                {
+                    self.show_notice(
+                        true,
+                        self.t("未能保存网卡显示偏好", "Could not save adapter visibility")
+                            .into(),
+                    );
+                }
                 self.network_offset = 0;
                 Task::none()
             }
             Message::NetworkBack => {
                 self.enabling_automatic = false;
                 self.page = self.network_return;
-                Task::none()
-            }
-            Message::NetworkTab(section) => {
-                if self.show_advanced || !section.requires_advanced() {
-                    self.network_section = section;
-                    self.network_offset = 0;
-                }
                 Task::none()
             }
             Message::NetworkPage(offset) => {
@@ -2978,17 +3425,6 @@ impl App {
                 self.trust_offset = offset;
                 Task::none()
             }
-            Message::ProfileSave
-            | Message::ProfileSelect(_)
-            | Message::BeginRule
-            | Message::RuleEdit(_)
-            | Message::RuleSave
-            | Message::ImportSettings
-            | Message::WebLogs(_)
-                if !self.show_advanced =>
-            {
-                Task::none()
-            }
             Message::ProfileNameChanged(value) => {
                 self.profile_name = value;
                 Task::none()
@@ -3060,7 +3496,6 @@ impl App {
                         ignore: rule.ignore,
                     };
                     self.network_section = NetworkSection::RuleEditor;
-                    self.mark_settings_dirty();
                 }
                 Task::none()
             }
@@ -3084,10 +3519,19 @@ impl App {
                 }
             },
             Message::ImportAction(action) => {
-                self.import_content.perform(action);
+                if !self
+                    .pending_settings
+                    .as_ref()
+                    .is_some_and(|write| write.importing)
+                {
+                    self.import_content.perform(action);
+                }
                 Task::none()
             }
             Message::ImportSettings => {
+                if self.busy || !self.snapshot_current {
+                    return Task::none();
+                }
                 match serde_json::from_str::<Settings>(&self.import_content.text()) {
                     Ok(mut settings) => {
                         if let Some(snapshot) = &self.snapshot {
@@ -3097,7 +3541,11 @@ impl App {
                         }
                         self.draft = SettingsDraft::new(settings);
                         self.mark_settings_dirty();
-                        self.save_settings()
+                        let task = self.save_settings();
+                        if let Some(write) = &mut self.pending_settings {
+                            write.importing = true;
+                        }
+                        task
                     }
                     Err(_) => {
                         self.error(AppError::new(
@@ -3223,7 +3671,8 @@ impl App {
                 if self.tray.is_some() {
                     self.request_exit().1
                 } else {
-                    Task::none()
+                    self.window
+                        .map_or_else(Task::none, |id| window::minimize(id, true))
                 }
             }
             Message::WindowCloseRequested(id) => {
@@ -3238,6 +3687,14 @@ impl App {
                 }
                 let _ = gui_preferences::save_geometry(geometry);
                 self.close_window_for_exit()
+            }
+            #[cfg(windows)]
+            Message::CloseAfterExport => {
+                if self.desktop_exit == DesktopExit::Capturing {
+                    self.close_window_for_exit()
+                } else {
+                    Task::none()
+                }
             }
             Message::ExitReady => iced::exit(),
         }
@@ -3354,8 +3811,21 @@ fn format_log_size(bytes: u64) -> String {
         format!("{:.1} KiB", bytes as f64 / 1024.0)
     }
 }
+const LOG_BATCH: usize = 30;
 fn format_duration(seconds: u64) -> String {
-    format!("{} h {:02} min", seconds / 3600, (seconds / 60) % 60)
+    elapsed_units(seconds, ["d", "h", "m"])
+}
+fn elapsed_units(seconds: u64, units: [&str; 3]) -> String {
+    let parts = [seconds / 86400, seconds / 3600 % 24, seconds / 60 % 60];
+    if seconds < 60 {
+        return format!("0{}", units[2]);
+    }
+    parts
+        .into_iter()
+        .zip(units)
+        .filter(|(n, _)| *n > 0)
+        .map(|(n, u)| format!("{n}{u}"))
+        .collect()
 }
 
 #[cfg(test)]
@@ -3378,6 +3848,8 @@ mod tests {
             quick_login: None,
             rule: RuleDraft::default(),
             profile_name: String::new(),
+            dashboard: dashboard::State::default(),
+            ipv6_observer: Default::default(),
             statistics: None,
             log_viewer_busy: false,
             log_size: None,
@@ -3386,9 +3858,8 @@ mod tests {
             ipv6_repair: Ipv6Repair::default(),
             import_content: text_editor::Content::new(),
             confirmation: None,
-            network_return: Page::Status,
+            network_return: Page::Dashboard,
             settings_tab: SettingsTab::General,
-            show_advanced: false,
             health_preview_offset: 0,
             health_editor: None,
             enabling_automatic: false,
@@ -3396,6 +3867,8 @@ mod tests {
             network_section: NetworkSection::Adapters,
             network_offset: 0,
             health_detail: None,
+            browser_detection_open: false,
+            browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             notice: None,
             notice_until: None,
@@ -3423,6 +3896,7 @@ mod tests {
             update_policy: UpdatePolicy::new_at(0),
             settings_actions: SettingsActions::default(),
             password_revealed_until: None,
+            held_ip: None,
             ips_revealed: false,
             network_prompt: None,
             skipped_network: None,
@@ -3479,13 +3953,72 @@ mod tests {
         assert!(draft.validated(false).is_err());
     }
     #[test]
+    fn statistics_timer_only_reads_visible_statistics_and_deduplicates() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::StatisticsTick);
+        assert!(!app.dashboard.stats_read.loading());
+        app.page = Page::Statistics;
+        app.desktop_exit = DesktopExit::Waiting;
+        let _ = app.update(Message::StatisticsTick);
+        assert!(!app.dashboard.stats_read.loading());
+        app.desktop_exit = DesktopExit::Visible;
+        let _ = app.update(Message::StatisticsTick);
+        assert!(app.dashboard.stats_read.loading());
+        assert_eq!(app.update(Message::StatisticsTick).units(), 0);
+    }
+
+    #[test]
+    fn campus_login_rejects_multiline_paste_without_altering_draft() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::AccountAdd);
+        let _ = app.update(Message::UsernameChanged("1020250001".into()));
+        let _ = app.update(Message::PasswordChanged("fixture".into()));
+        for value in [
+            "a\nb",
+            "a\rb",
+            "a\r\nb",
+            "a\u{0085}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+        ] {
+            let _ = app.update(Message::PasswordChanged(value.into()));
+            let _ = app.update(Message::UsernameChanged(value.into()));
+            assert_eq!(app.login_draft().username, "1020250001");
+            assert_eq!(app.login_draft().password, "fixture");
+        }
+    }
+
+    #[test]
+    fn editor_validation_tracks_only_the_latest_open_draft() {
+        let mut app = fixture();
+        let initial = app.draft.settings.configured_health_targets();
+        let _ = app.update(Message::OpenHealthEditor);
+        assert!(matches!(app.settings_actions.editor_result, Some(Ok(()))));
+        let _ = app.update(Message::HealthEntryChanged(0, "invalid".into()));
+        let stamp = app.settings_actions.editor_edit.unwrap();
+        let _ = app.update(Message::CheckEditor(stamp - Duration::from_millis(1)));
+        assert!(app.settings_actions.editor_result.is_none());
+        let _ = app.update(Message::CheckEditor(stamp));
+        assert!(matches!(app.settings_actions.editor_result, Some(Err(_))));
+        let _ = app.update(Message::HealthEntryChanged(0, initial[0].url.clone()));
+        let pending = app.settings_actions.editor_edit.unwrap();
+        let _ = app.update(Message::CancelHealthEditor);
+        let _ = app.update(Message::CheckEditor(pending));
+        assert!(app.settings_actions.editor_result.is_none());
+        assert_eq!(initial, app.draft.settings.configured_health_targets());
+        let _ = app.update(Message::OpenHealthEditor);
+        assert!(matches!(app.settings_actions.editor_result, Some(Ok(()))));
+    }
+
+    #[test]
     fn health_editor_preserves_legacy_and_custom_response_conditions() {
         let mut app = fixture();
-        app.apply_advanced_visibility(true);
         let legacy = app.draft.settings.configured_health_targets();
         let _ = app.update(Message::OpenHealthEditor);
         let _ = app.update(Message::SaveHealthEditor);
         assert_eq!(app.draft.settings.configured_health_targets(), legacy);
+        // Simulate the background acknowledgement before the next edit.
+        app.busy = false;
 
         let _ = app.update(Message::OpenHealthEditor);
         let _ = app.update(Message::HealthEntryExpectChanged(
@@ -3564,7 +4097,7 @@ mod tests {
         assert_eq!(app.draft.settings.revision, 7);
         assert_eq!(app.snapshot.as_ref().unwrap().settings.revision, 9);
     }
-    fn login_fixture() -> App {
+    pub(super) fn login_fixture() -> App {
         let mut app = fixture();
         let mut snapshot = Snapshot::new(Scope::User);
         let adapter = bitnet_core::NetworkInterface {
@@ -3732,7 +4265,6 @@ mod tests {
     #[test]
     fn queued_settings_report_each_acknowledged_change() {
         let mut app = fixture();
-        app.apply_advanced_visibility(true);
         let _ = app.update(Message::FlagChanged(SettingFlag::GuiAutostart, true));
         let _ = app.update(Message::FlagChanged(SettingFlag::StartHidden, true));
         let mut saved = Snapshot::new(Scope::User);
@@ -3746,7 +4278,7 @@ mod tests {
         assert!(app.busy && app.pending_settings.is_some());
         assert_eq!(
             app.notice.as_ref().unwrap().1,
-            "操作已完成 [启用客户端登录时启动]"
+            "操作已完成 [启用登录时启动]"
         );
 
         saved.settings.start_hidden = true;
@@ -3791,67 +4323,205 @@ mod tests {
         app.page = Page::Settings;
         app.settings_tab = SettingsTab::Updates;
         assert_eq!(
-            app.update(Message::SettingsTabChanged(SettingsTab::Updates))
+            app.update(Message::EditSetting(SettingsTab::Updates))
                 .units(),
             0
         );
         assert_eq!(app.update(Message::Navigate(Page::Settings)).units(), 0);
-        let _ = app.update(Message::SettingsTabChanged(SettingsTab::General));
+        let _ = app.update(Message::EditSetting(SettingsTab::General));
         assert_eq!(app.settings_tab, SettingsTab::General);
-        let _ = app.update(Message::SettingsTabChanged(SettingsTab::Updates));
+        let _ = app.update(Message::EditSetting(SettingsTab::Updates));
         assert_eq!(app.settings_tab, SettingsTab::Updates);
     }
 
     #[test]
-    fn closing_advanced_settings_preserves_drafts_and_falls_back_to_basic_views() {
-        let mut app = fixture();
-        app.apply_advanced_visibility(true);
-        app.page = Page::Statistics;
-        app.network_return = Page::Statistics;
-        app.settings_tab = SettingsTab::Transfer;
-        app.network_section = NetworkSection::Rules;
-        app.alternate_adapters = true;
-        app.confirmation = Some(Confirmation::DeleteRule("sample".into()));
-        app.health_editor = Some(vec![]);
-        app.settings_actions.ipv6_editor = Some(vec![]);
-        app.draft.health_interval = "42".into();
-        app.mark_settings_dirty();
-        app.busy = true;
-
-        app.apply_advanced_visibility(false);
-
-        assert_eq!(app.page, Page::Status);
-        assert_eq!(app.network_return, Page::Status);
-        assert_eq!(app.settings_tab, SettingsTab::General);
-        assert_eq!(app.network_section, NetworkSection::Adapters);
-        assert!(!app.alternate_adapters);
-        assert!(app.confirmation.is_none());
-        assert!(app.health_editor.is_none());
-        assert!(app.settings_actions.ipv6_editor.is_none());
-        assert_eq!(app.draft.health_interval, "42");
-        assert!(app.draft.dirty);
-        assert!(app.busy);
+    fn usage_requires_a_live_login_and_accepts_zero_values() {
+        let mut app = login_fixture();
+        app.page = Page::Dashboard;
+        app.snapshot.as_mut().unwrap().session.bytes_used = Some(1);
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Dashboard);
+        let session = &mut app.snapshot.as_mut().unwrap().session;
+        session.auth = AuthState::Authenticated;
+        session.bytes_used = None;
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Dashboard);
+        app.snapshot.as_mut().unwrap().session.balance = Some(0.);
+        let _ = app.update(Message::Usage);
+        assert_eq!(app.page, Page::Usage);
+        app.snapshot_current = false;
+        assert!(app.active_usage().is_err());
     }
 
     #[test]
-    fn basic_mode_gates_advanced_navigation_but_not_diagnostics() {
-        let mut app = fixture();
-        let _ = app.update(Message::Navigate(Page::Statistics));
-        let _ = app.update(Message::NetworkTab(NetworkSection::Ipv6));
-        let _ = app.update(Message::SettingsTabChanged(SettingsTab::Checks));
-        let _ = app.update(Message::OpenHealthEditor);
-        let _ = app.update(Message::Ask(Confirmation::Maintenance(
-            MaintenanceAction::ServiceStop,
-        )));
+    fn recent_events_grow_with_the_visible_panel() {
+        let mut app = login_fixture();
+        app.dashboard.compact = false;
+        app.dashboard.size = Some(iced::Size::new(860., 480.));
+        assert_eq!(app.recent_event_capacity(), 6);
+        app.dashboard.size = Some(iced::Size::new(860., 720.));
+        assert!(app.recent_event_capacity() > 6);
+    }
 
-        assert_eq!(app.page, Page::Status);
-        assert_eq!(app.network_section, NetworkSection::Adapters);
-        assert_eq!(app.settings_tab, SettingsTab::General);
-        assert!(app.health_editor.is_none());
+    #[test]
+    fn escape_discards_only_the_visible_editor() {
+        let mut app = login_fixture();
+        app.page = Page::Networks;
+        app.network_section = NetworkSection::RuleEditor;
+        app.rule.name = "uncommitted".into();
+        app.confirmation = Some(Confirmation::Logout);
+        let _ = app.update(Message::Escape);
         assert!(app.confirmation.is_none());
+        assert_eq!(app.rule.name, "uncommitted");
+        let _ = app.update(Message::Escape);
+        assert!(app.rule.name.is_empty());
+        assert!(matches!(app.network_section, NetworkSection::Rules));
+        assert_eq!(app.page, Page::Networks);
+        app.page = Page::Settings;
+        app.settings_tab = SettingsTab::Transfer;
+        app.import_content = text_editor::Content::with_text("draft");
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Dashboard);
+        assert!(app.import_content.text().trim().is_empty());
+    }
 
+    #[test]
+    fn leaving_trust_records_restores_the_adapter_list_and_its_caller() {
+        let mut app = login_fixture();
+        app.page = Page::Networks;
+        app.network_return = Page::Status;
+        app.network_offset = 3;
+        let _ = app.update(Message::EditSetting(SettingsTab::Trust));
+        assert_eq!(app.page, Page::Settings);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Networks);
+        assert_eq!(app.network_offset, 3);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Status);
+    }
+
+    #[test]
+    fn drafts_do_not_cross_engine_scopes() {
+        let mut app = login_fixture();
+        app.health_editor = Some(Vec::new());
+        app.profile_name = "profile".into();
+        app.rule.name = "rule".into();
+        app.import_content = text_editor::Content::with_text("draft");
+        app.apply_snapshot(Snapshot::new(Scope::System));
+        assert!(app.profile_name.is_empty());
+        assert!(app.rule.name.is_empty());
+        assert!(app.health_editor.is_none());
+        assert!(app.import_content.text().trim().is_empty());
+        assert!(!app.mode_switch_has_pending_changes());
+    }
+
+    #[test]
+    fn dashboard_rejects_results_from_old_scope_or_request() {
+        use dashboard::PanelRead;
+        let mut app = login_fixture();
+        app.request_epoch = 4;
+        app.page = Page::Dashboard;
+        app.dashboard.compact = false;
+        assert_eq!(app.read_dashboard().units(), 2);
+        assert_eq!(app.read_dashboard().units(), 0);
+        let _ = app.update(Message::PanelRead(
+            3,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        ));
+        assert!(app.statistics.is_none());
+        assert_eq!(app.read_dashboard().units(), 0);
+        let _ = app.update(Message::PanelRead(
+            4,
+            Scope::System,
+            PanelRead::Stats(Some(Statistics::default())),
+        ));
+        assert!(app.statistics.is_none());
+        app.request_epoch = 5;
+        let _ = app.update(Message::PanelRead(4, Scope::User, PanelRead::Events(None)));
+        assert!(!app.dashboard.events_read.failed);
+        assert_eq!(app.read_dashboard().units(), 2);
+        let _ = app.update(Message::PanelRead(
+            5,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        ));
+        assert!(app.statistics.is_some());
+        app.apply_snapshot(Snapshot::new(Scope::System));
+        assert!(app.statistics.is_none());
+        let _ = app.update(Message::PanelRead(5, Scope::User, PanelRead::Events(None)));
+        assert!(!app.dashboard.events_read.failed);
+    }
+
+    #[test]
+    fn dashboard_keeps_last_good_values_and_accepts_confirmed_empty_history() {
+        use dashboard::PanelRead;
+        let mut app = login_fixture();
+        app.page = Page::Dashboard;
+        app.dashboard.compact = false;
+        let epoch = app.request_epoch;
+        let event = bitnet_core::HistoryEvent {
+            id: 12,
+            at: 7,
+            kind: "login_success".into(),
+            message: String::new(),
+            account: None,
+            duration_ms: None,
+            details: None,
+        };
+        assert_eq!(app.read_dashboard().units(), 2);
+        app.panel_read(epoch, Scope::User, PanelRead::Events(Some(vec![event])));
+        // Statistics is still pending and does not hold back the next event read.
+        assert_eq!(app.read_dashboard().units(), 1);
+        app.panel_read(
+            epoch,
+            Scope::User,
+            PanelRead::Stats(Some(Statistics::default())),
+        );
+        app.panel_read(epoch, Scope::User, PanelRead::Events(None));
+        assert_eq!(app.dashboard.events[0].id, 12);
+        assert!(app.dashboard.events_read.failed && !app.dashboard.stats_read.failed);
+        assert!(app.snapshot_current && app.connection_error.is_none());
+        assert_eq!(app.read_dashboard().units(), 2);
+        app.panel_read(epoch, Scope::User, PanelRead::Stats(None));
+        app.panel_read(epoch, Scope::User, PanelRead::Events(Some(vec![])));
+        assert!(app.statistics.is_some() && app.dashboard.stats_read.failed);
+        assert!(app.dashboard.events.is_empty() && !app.dashboard.events_read.failed);
+        assert!(app.snapshot_current && !app.connecting);
+    }
+
+    #[test]
+    fn synchronized_flip_follows_core_and_keeps_dimensions() {
+        let mut app = login_fixture();
+        let size = app.dashboard.size;
+        for (mask, expected) in [(4, 4), (0, 63), (1, 62), (0, 63), (0, 0)] {
+            let _ = app.update(Message::Turn(mask));
+            let t = app.dashboard.transition.unwrap();
+            let _ = app.update(Message::TurnMid(t));
+            let _ = app.update(Message::TurnMid(t));
+            assert_eq!(app.dashboard.back, expected);
+            assert_eq!(app.dashboard.size, size);
+        }
+    }
+    #[test]
+    fn dashboard_navigation_keeps_drafts_and_reaches_management_tools() {
+        let mut app = login_fixture();
+        app.snapshot.as_mut().unwrap().session.auth = AuthState::Authenticated;
+        app.page = Page::Dashboard;
+        app.draft.health_interval = "42".into();
+        let _ = app.update(Message::TogglePanel);
+        assert!(app.compact_dashboard());
+        let _ = app.update(Message::Navigate(Page::Networks));
+        assert!(app.compact_dashboard());
+        let _ = app.update(Message::EditNetwork(NetworkSection::Ipv6));
+        assert_eq!(app.network_section, NetworkSection::Ipv6);
+        let _ = app.update(Message::Navigate(Page::Dashboard));
+        assert!(app.compact_dashboard());
+        assert_eq!(app.draft.health_interval, "42");
         let _ = app.update(Message::Navigate(Page::Diagnostics));
         assert_eq!(app.page, Page::Diagnostics);
+        assert!(app.diagnostics_running);
+        app.diagnostics_running = false;
         app.snapshot = None;
         app.snapshot_current = false;
         assert!(app.can_run_diagnostics());
@@ -3875,6 +4545,30 @@ mod tests {
         ];
         assert_eq!(profile_id_for(&profiles, "校园", 42), "legacy-campus");
         assert_eq!(profile_id_for(&profiles, "办公室", 42), "profile-42-1");
+    }
+
+    #[test]
+    fn browser_detection_keeps_one_worker_and_closes_before_the_underlying_page() {
+        let mut app = fixture();
+        let _ = app.update(Message::BrowserDetectionOpen(true));
+        assert!(matches!(
+            app.browser_detection_scan,
+            BrowserDetectionScan::Ready
+        ));
+
+        app.browser_detection_scan = BrowserDetectionScan::Reading;
+        assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
+        let _ = app.update(Message::Escape);
+        assert_eq!(app.page, Page::Status);
+        assert!(!app.browser_detection_open);
+
+        let _ = app.update(Message::BrowserDetectionOpen(true));
+        assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
+        let _ = app.update(Message::BrowserDetectionRead(Ok(Arc::default())));
+        assert!(matches!(
+            app.browser_detection_scan,
+            BrowserDetectionScan::Complete(_)
+        ));
     }
 
     #[test]
@@ -3975,10 +4669,13 @@ mod tests {
         ));
         assert!(!app.snapshot_current);
         assert!(!app.can_start_service());
-        let _ = app.update(Message::ServiceObserved(bitnet_core::ServiceStatus {
-            installed: true,
-            ..Default::default()
-        }));
+        let _ = app.update(Message::ServiceObserved(
+            app.mode.into(),
+            bitnet_core::ServiceStatus {
+                installed: true,
+                ..Default::default()
+            },
+        ));
         assert!(app.can_start_service());
         assert!(
             !app.connecting,
@@ -4000,14 +4697,61 @@ mod tests {
     }
 
     #[test]
+    fn held_address_is_cleared_on_release_and_focus_loss() {
+        let mut app = fixture();
+        for end in [Message::ReleaseIp, Message::SubmitNumber] {
+            let _ = app.update(Message::PressIp("10.1.2.3".into()));
+            assert!(app.held_ip.is_some());
+            let _ = app.update(end);
+            assert!(app.held_ip.is_none());
+            assert!(!app.ips_revealed);
+        }
+    }
+    #[test]
+    fn stale_service_samples_and_pending_restarts_leave_input_intact() {
+        let mut app = fixture();
+        app.mode = Mode::System;
+        app.account.password = "fixture-password".into();
+        for (origin, detail) in [(Scope::User, None), (Scope::System, Some("pending".into()))] {
+            let _ = app.update(Message::ServiceObserved(
+                origin,
+                bitnet_core::ServiceStatus {
+                    installed: true,
+                    detail,
+                    ..Default::default()
+                },
+            ));
+            assert_eq!(app.mode, Mode::System);
+            assert!(!app.connecting);
+            assert_eq!(app.account.password, "fixture-password");
+        }
+    }
+
+    #[test]
+    fn data_queries_leave_heartbeat_and_commands_independent() {
+        for page in [Page::Logs, Page::Statistics] {
+            let mut app = login_fixture();
+            let epoch = app.request_epoch;
+            assert_eq!(app.update(Message::Navigate(page)).units(), 1);
+            assert_eq!(app.request_epoch, epoch);
+            assert!(!app.busy);
+            let _ = app.update(Message::Tick);
+            assert!(app.polling && !app.connecting);
+        }
+    }
+
+    #[test]
     fn automatic_fallback_discards_credentials_entered_for_the_old_scope() {
         let mut app = fixture();
         app.mode = Mode::System;
         app.account.password = "fixture-password".into();
-        let _ = app.update(Message::ServiceObserved(bitnet_core::ServiceStatus {
-            installed: true,
-            ..Default::default()
-        }));
+        let _ = app.update(Message::ServiceObserved(
+            app.mode.into(),
+            bitnet_core::ServiceStatus {
+                installed: true,
+                ..Default::default()
+            },
+        ));
         assert!(app.account.password.is_empty());
         assert!(app.confirmation.is_none());
         assert_eq!(app.mode, Mode::User);

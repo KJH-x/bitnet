@@ -238,9 +238,9 @@ impl Default for Typography {
             family: "BitNet Han Sans SC".into(),
             family_medium: "BitNet Han Sans SC Medium".into(),
             brand: 19.0,
-            page_title: 21.0,
+            page_title: 18.0,
             section_title: 14.0,
-            body: 14.0,
+            body: 13.0,
             meta: 12.0,
             nav: 14.0,
             line_height: 1.45,
@@ -251,13 +251,13 @@ impl Default for Typography {
 impl Default for Nav {
     fn default() -> Self {
         Self {
-            mode: "sidebar".into(),
+            mode: "topbar".into(),
             width: 168.0,
             item_height: 34.0,
             item_pad_x: 4.0,
             item_pad_y: 7.0,
             brand_size: 19.0,
-            label_size: 14.0,
+            label_size: 13.0,
             selected: "bar".into(),
             brand_gap: 18.0,
             section_gap: 10.0,
@@ -284,8 +284,8 @@ impl Default for Header {
 impl Default for Content {
     fn default() -> Self {
         Self {
-            pad: 20.0,
-            gap: 12.0,
+            pad: 12.0,
+            gap: 8.0,
             max_width: 0.0,
         }
     }
@@ -294,9 +294,9 @@ impl Default for Content {
 impl Default for Card {
     fn default() -> Self {
         Self {
-            pad: 14.0,
+            pad: 10.0,
             border: 1.0,
-            radius: 0.0,
+            radius: 5.0,
             tone: "surface".into(),
             gap: 10.0,
         }
@@ -428,6 +428,18 @@ pub fn elevated(theme: &Theme) -> container::Style {
     }
 }
 
+pub fn panel_header(theme: &Theme) -> container::Style {
+    let mut style = chrome(theme);
+    style.border.radius = iced::border::top(get().card.radius - 1.);
+    style
+}
+
+pub fn panel_footer(theme: &Theme) -> container::Style {
+    let mut style = chrome(theme);
+    style.border.radius = iced::border::bottom(get().card.radius - 1.);
+    style
+}
+
 pub fn chrome(theme: &Theme) -> container::Style {
     container::Style {
         background: Some(Background::Color(color(&set(theme).chrome))),
@@ -504,39 +516,19 @@ pub fn picker(
     style
 }
 
-pub fn flat_button(theme: &Theme, status: button::Status) -> button::Style {
-    let design = get();
-    let mut style = button::Style {
-        text_color: text(theme),
-        background: None,
-        border: Border {
-            color: line(theme),
-            width: 1.0,
-            radius: design.card.radius.into(),
-        },
-        ..button::Style::default()
-    };
-    match status {
-        button::Status::Hovered => {
-            style.background = Some(Background::Color(button_hover(theme)));
-        }
-        button::Status::Pressed => {
-            style.background = Some(Background::Color(line(theme)));
-        }
-        button::Status::Disabled => {
-            style.text_color = muted(theme);
-            style.border.color = line(theme);
-        }
-        button::Status::Active => {}
-    }
-    style
-}
-
 fn button_hover(theme: &Theme) -> Color {
     color(if theme.palette().is_dark {
-        "#232830"
+        "#FFFFFF1F"
     } else {
-        "#EEF1F5"
+        "#0000001F"
+    })
+}
+
+fn button_rest(theme: &Theme) -> Color {
+    color(if theme.palette().is_dark {
+        "#FFFFFF0F"
+    } else {
+        "#0000000F"
     })
 }
 
@@ -544,7 +536,7 @@ pub fn disabled_button(theme: &Theme, _status: button::Status) -> button::Style 
     // Disabled actions keep the flat outline instead of growing a filled pill:
     // the interface distinguishes read-only state (green text), destructive
     // actions (red outline) and primary actions (solid), never "a grey button".
-    flat_button(theme, button::Status::Disabled)
+    bare_button(theme, button::Status::Disabled)
 }
 
 pub fn solid(theme: &Theme, status: button::Status) -> button::Style {
@@ -568,24 +560,6 @@ pub fn solid(theme: &Theme, status: button::Status) -> button::Style {
             style.text_color = muted(theme);
         }
         button::Status::Active => {}
-    }
-    style
-}
-
-pub fn danger_solid(theme: &Theme, status: button::Status) -> button::Style {
-    let design = get();
-    let danger = color(&set(theme).danger);
-    let mut style = button::Style {
-        text_color: Color::WHITE,
-        background: Some(Background::Color(danger)),
-        border: Border {
-            radius: design.card.radius.into(),
-            ..Border::default()
-        },
-        ..button::Style::default()
-    };
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(danger.scale_alpha(0.85)));
     }
     style
 }
@@ -665,6 +639,14 @@ pub fn tint(f: fn(&Theme) -> Color, alpha: f32) -> impl Fn(&Theme) -> container:
     }
 }
 
+pub fn warning(theme: &Theme) -> Color {
+    if theme.palette().is_dark {
+        Color::from_rgb8(237, 191, 79)
+    } else {
+        Color::from_rgb8(134, 90, 0)
+    }
+}
+
 pub fn physical(theme: &Theme) -> Color {
     color(&set(theme).physical)
 }
@@ -672,9 +654,9 @@ pub fn physical(theme: &Theme) -> Color {
 /// Badge with a tinted background and the regular theme foreground text.
 pub fn badge(f: fn(&Theme) -> Color) -> impl Fn(&Theme) -> container::Style {
     move |theme| container::Style {
-        background: Some(Background::Color(f(theme).scale_alpha(0.20))),
+        background: Some(Background::Color(f(theme).scale_alpha(0.14))),
         border: Border {
-            radius: 0.0.into(),
+            radius: 4.0.into(),
             ..Border::default()
         },
         ..container::Style::default()
@@ -707,7 +689,11 @@ pub fn danger_outline(theme: &Theme, status: button::Status) -> button::Style {
         ..button::Style::default()
     };
     if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(tone.scale_alpha(0.12)));
+        style.border.width = if matches!(status, button::Status::Pressed) {
+            2.
+        } else {
+            1.5
+        };
     }
     if matches!(status, button::Status::Disabled) {
         style.text_color = tone.scale_alpha(0.55);
@@ -716,23 +702,21 @@ pub fn danger_outline(theme: &Theme, status: button::Status) -> button::Style {
     style
 }
 
-pub fn danger_text(theme: &Theme, status: button::Status) -> button::Style {
-    let tone = color(&set(theme).danger);
-    let mut style = button::Style {
-        text_color: tone,
-        background: None,
-        border: Border {
-            color: line(theme),
-            width: 1.0,
-            radius: 0.0.into(),
-        },
-        ..button::Style::default()
-    };
-    if matches!(status, button::Status::Hovered | button::Status::Pressed) {
-        style.background = Some(Background::Color(tone.scale_alpha(0.12)));
+pub fn delete_button(theme: &Theme, status: button::Status) -> button::Style {
+    button::Style {
+        text_color: danger(theme),
+        ..bare_button(theme, status)
     }
-    if matches!(status, button::Status::Disabled) {
-        style.text_color = muted(theme);
+}
+
+pub fn panel_tone(theme: &Theme, amount: f32) -> container::Style {
+    let mut style = panel(theme);
+    if let Some(Background::Color(mut c)) = style.background {
+        let shift = |v: f32| (v + amount / 255.).clamp(0., 1.);
+        c.r = shift(c.r);
+        c.g = shift(c.g);
+        c.b = shift(c.b);
+        style.background = Some(Background::Color(c));
     }
     style
 }
@@ -740,11 +724,18 @@ pub fn danger_text(theme: &Theme, status: button::Status) -> button::Style {
 pub fn bare_button(theme: &Theme, status: button::Status) -> button::Style {
     let mut style = button::Style {
         text_color: text(theme),
-        background: None,
-        border: Border::default(),
+        background: Some(Background::Color(button_rest(theme))),
+        border: Border {
+            radius: get().card.radius.into(),
+            ..Default::default()
+        },
         ..button::Style::default()
     };
     match status {
+        button::Status::Disabled => {
+            style.text_color = muted(theme);
+            style.background = None;
+        }
         button::Status::Hovered => style.background = Some(Background::Color(button_hover(theme))),
         button::Status::Pressed => style.background = Some(Background::Color(line(theme))),
         _ => {}
@@ -796,9 +787,46 @@ pub fn family_medium() -> iced::Font {
     let name = get().typography.family_medium.as_str();
     match name {
         "" => family(),
-        "BitNet Han Sans SC Medium" => iced::Font::new("BitNet Han Sans SC Medium"),
+        "BitNet Han Sans SC Medium" => iced::Font {
+            weight: iced::font::Weight::Medium,
+            ..iced::Font::new("BitNet Han Sans SC Medium")
+        },
         "DengXian" => iced::Font::new("DengXian"),
         "Microsoft YaHei UI" => iced::Font::new("Microsoft YaHei UI"),
         _ => family(),
     }
+}
+
+pub fn address(theme: &Theme) -> container::Style {
+    container::Style {
+        background: Some(Background::Color(if theme.palette().is_dark {
+            Color::from_rgb8(20, 22, 26)
+        } else {
+            Color::from_rgb8(236, 239, 244)
+        })),
+        border: Border::default().rounded(4),
+        ..Default::default()
+    }
+}
+pub fn edit_box(theme: &Theme, focused: bool) -> (Background, Border) {
+    let dark = theme.palette().is_dark;
+    let edge = if focused {
+        accent(theme)
+    } else if dark {
+        Color::from_rgb8(53, 59, 70)
+    } else {
+        line(theme)
+    };
+    (
+        Background::Color(if dark {
+            Color::from_rgb8(20, 22, 26)
+        } else {
+            Color::WHITE
+        }),
+        Border {
+            radius: 5.into(),
+            width: 1.,
+            color: edge,
+        },
+    )
 }

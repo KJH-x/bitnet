@@ -1,15 +1,18 @@
 # BitNet 平台与发行对照
 
-本表对应 0.2.8 源码，功能以 Windows x64 为基准。已有本地安装包以 0.2.6 为基线。GitHub 标签 `0.2.8` 的预发布覆盖七个 Full 目标，Linux Lite 与 Legacy 保留开发候选状态。实际构建、原生运行和隔离安装分别记入 [实现与验收状态](STATUS.md)。
+桌面实验分支为 0.3.7，功能以 Windows x64 为基准。历史矩阵采用 0.2.8 源码和 0.2.6 安装基线。GitHub 标签 `0.2.8` 的预发布覆盖七个 Full 目标，Linux Lite 与 Legacy 保留开发候选状态。实际构建、原生运行和隔离安装分别记入 [实现与验收状态](STATUS.md)。
 
 ## 开发工作树进展
 
 | 项目 | 已实施 | 待验证或补齐 |
 | --- | --- | --- |
-| 安装器 | Windows 有独立 Setup：预检（`setup-probe`）、新装模式页与只读组件页、升级/修复确认页、进程确认页、完成页；安装与完成经 `setup-install`/`setup-finish` 执行，跨版本升级规整旧配置并保留回退副本 | 首装、升级、修复、取消授权、跨会话前端恢复与回退仍需一次性 Windows 虚拟机 |
+| 0.3.3 窗体 | Windows x64 由 Vello CPU 在外沿合成透明圆角，已核对模拟窗口像素和 5 档离屏缩放。Wayland 与 macOS 使用矩形轮廓 | X11 透明合成、跨显示器缩放及 macOS 原生窗口待验证 |
+| 0.3.3 后台连接 | 连接状态与查询结果分开处理，Windows 命名管道测试覆盖 IPv6 查询挂起与事件读取重试 | Unix 实机与长时间掉线场景待验证 |
+| 浏览器探测 | Windows、Linux 和 macOS 读取 Chrome、Edge、Chromium 与 Firefox 的本地输入和系统配置。macOS 提供 Safari 应用与进程检查 | 各平台实际浏览器版本、发行渠道、部署策略、当前档案匹配与请求路径待实机验证 |
+| 安装器 | Windows 有独立 Setup：预检（`setup-probe`）、新装模式页与只读组件页、升级/修复确认页、MSI 事务检查、进程确认页、完成页；安装与完成经 `setup-install`/`setup-finish` 执行，`/uninstall` 支持一次授权移除配套服务和客户端，跨版本升级规整旧配置并保留回退副本 | 首装、升级、修复、联合卸载、取消授权、跨会话关闭和发起桌面恢复与回退仍需一次性 Windows 虚拟机 |
 | 网卡与诊断 | Linux 用 rtnetlink 读取 IPv6 DAD、生命周期、临时标记和认证目标真实选路，用 nl80211 和链路类型识别无线与隧道。macOS 接入原生 IPv6 地址查询、CoreWLAN 和每接口 DNS。Unix 可在后台离线时收集只读报告 | 物理校园 Wi-Fi、macOS 的 SSID 位置权限与系统后台读取、无法确定的地址来源。Linux 增加了 systemd-resolved DNS 缓存修复入口，续租、重绑与 macOS 定向修复仍待补 |
 | 托盘 | Windows 托盘进程统一启动 GUI，关闭窗口只隐藏；Linux 检查 SNI host 实际就绪，宿主消失时恢复主窗口，watcher 重启后重新登记。激活监听在退出前提交已受理的回复 | Dock64 原环境、macOS 原生菜单栏与常驻/隐藏生命周期 |
-| 后台服务 | Linux 与 macOS 分开读取安装、运行和开机启用状态。DEB 升级采用 `try-restart`。Unix 已安装系统助手的交互式启动有个人后台交接和失败恢复 | macOS 首次由 Installer 异步完成，结束后需核对实际后台与账户。Linux / macOS 隔离虚拟机仍需验收安装、切换、授权取消和升级保留 |
+| 后台服务 | Windows 停止信号唤醒引擎，退出阶段记录耗时与线程 CPU 时间。Linux 与 macOS 分开读取安装、运行和开机启用状态。DEB 升级采用 `try-restart`。Unix 已安装系统助手的交互式启动有个人后台交接和失败恢复 | macOS 首次由 Installer 异步完成，结束后需核对实际后台与账户。Linux / macOS 隔离虚拟机仍需验收安装、切换、授权取消和升级保留 |
 | 更新 | 根据当前安装形态选择应用内签名安装或发行入口，GUI 与 TUI 只在使用条件满足时显示自动安装选项 | 已签名 DEB 和 PKG 的升级、授权取消、回退仍需原生安装测试 |
 | 构建与发布 | CI 统一 Rust 1.98.1 与 `--locked`，加入各架构模拟引擎和 CLI 运行检查。打包核对 PE、ELF 和 Mach-O 架构与依赖。GitHub 发布按矩阵检查应有产物，复制构建元数据 | 新工作流的远程执行、macOS 原生包与安装、各平台实际升级。自动更新清单的托管与部署仍是独立的发行步骤 |
 
@@ -19,7 +22,7 @@
 
 | 能力 | Windows 基准 | Linux | macOS |
 | --- | --- | --- | --- |
-| 前端与引擎 | GUI、独立托盘、CLI、TUI、按需日志 Web UI 使用 runtime IPC | 同一组入口，托盘使用 D-Bus SNI。显示依赖桌面托盘宿主 | 同一组入口，托盘使用菜单栏，单击打开。macOS 原生交互待验 |
+| 前端与引擎 | GUI 内置日志和诊断报告。独立托盘、CLI、TUI、按需日志 Web UI 使用 runtime IPC | 同一组入口，托盘使用 D-Bus SNI。显示依赖桌面托盘宿主 | 同一组入口，托盘使用菜单栏，单击打开。macOS 原生交互待验 |
 | 网卡和选路 | 网卡类型、算出的目标路由及源地址可交叉核验，有 Hyper-V 分类 | `/proc/net/route` 主表配合 UDP 源地址校验。策略路由、多路径和虚拟网卡类型覆盖有限 | 有通用的接口与目标路由查询，网卡角色、无线与 DNS 元数据不完整 |
 | 无线识别 | WLAN API 提供 SSID，网络规则和信任使用该字段 | SSID 走 Wireless Extensions ioctl。驱动或设备没有该接口时信息为空 | 无线标志固定为 false，SSID 为空。BIT-mobile、按 SSID 匹配的规则和网络信任缺字段 |
 | 本机 IPv6 | 逐地址提供 DAD 状态、来源、生命周期和临时标志。0.2.4 接受常规与临时首选地址并存 | 通用清单提供地址与前缀。DAD 状态和来源为 Unknown，首页即使有公网地址仍可能显示待定 | 与 Linux 同一信息缺口 |
@@ -30,7 +33,7 @@
 | 凭据 | DPAPI 和独立的 Windows 服务身份 | 桌面依赖 Secret Service 与 `secret-tool`，系统依赖 systemd 的 LoadCredential。轻量环境缺会话密钥环时，账户保存能力受限 | 使用 Keychain 与系统 broker。Finder 初次运行、跨包升级后账户可用性及签名身份仍待原生验证 |
 | 更新 | 支持签名 MSI；全用户安装经发行页的已签名 Setup 更新，`ClientMachine.msi` 作为独立资产供安装与回退；满足条件的个人模式有无需提权的自动安装 | 应用内只识别 DEB 差分渠道，维护程序调用 `dpkg`。RPM、AppImage、Nix 和 tar 缺原渠道安装路径 | 应用内识别 PKG，需管理员。DMG 拖入或仅装客户端且没有特权助手时，应用内安装入口受限 |
 
-高级设置在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
+软件设置的更新页在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
 
 ## 支持等级矩阵（按架构）
 

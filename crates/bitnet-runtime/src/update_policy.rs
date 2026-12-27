@@ -6,7 +6,7 @@ use std::time::Duration;
 pub const STARTUP_DELAY_SECS: u64 = 30;
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
 pub const FAILURE_BACKOFF_SECS: u64 = 60 * 60;
-pub(crate) const RELEASE_DOWNLOADS: &str = "https://github.com/KJH-x/bitnet/releases";
+pub const RELEASE_DOWNLOADS: &str = "https://github.com/KJH-x/bitnet/releases";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateOutcome {

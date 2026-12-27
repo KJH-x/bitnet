@@ -659,7 +659,7 @@ async fn configure(client: &Client, args: &Args) -> Result<(), AppError> {
         ));
     }
     eprintln!("BitNet 首次配置 / Configure\n账号仅保存到系统保护的凭据存储；已有密码不会显示。");
-    let username = prompt("校园网账号：")?;
+    let username = prompt("校园账号：")?;
     let password = read_password(false, args)?;
     client.ensure_running().await?;
     client

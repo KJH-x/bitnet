@@ -342,8 +342,8 @@ impl Default for GatewayConfig {
     }
 }
 
-const DEFAULT_HEALTH_TEXT_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
-const DEFAULT_HEALTH_STATUS_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
+pub const DEFAULT_HEALTH_TEXT_URL: &str = "http://www.msftconnecttest.com/connecttest.txt";
+pub const DEFAULT_HEALTH_STATUS_URL: &str = "http://connectivitycheck.gstatic.com/generate_204";
 pub const MAX_HEALTH_TARGETS: usize = 8;
 pub const MAX_IPV6_TARGETS: usize = 8;
 // RFC 8484 GET for the fixed example.com AAAA question.
@@ -943,11 +943,55 @@ pub enum Ipv6EchoKind {
     Invalid,
     /// A bot or JavaScript challenge page instead of the echo.
     Challenge,
-    /// The request timed out before any body arrived.
+    /// The probe timed out before a complete reply arrived.
     Timeout,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Only typed observations cross the IPC and event boundaries. Transport
+/// errors can contain a private request URL, headers, or response fragments.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Ipv6ProbeFailure {
+    pub stage: ProbeStage,
+    pub category: ProbeFailureKind,
+    /// Body bytes returned by the HTTP client, excluding headers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_read: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeStage {
+    Dns,
+    Destination,
+    Request,
+    Status,
+    ReadBody,
+    Validate,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ProbeFailureKind {
+    LookupFailed,
+    NoDestination,
+    ClientSetup,
+    Timeout,
+    ConnectionRefused,
+    ConnectionReset,
+    Connect,
+    Request,
+    UnexpectedStatus,
+    IncompleteBody,
+    ReadFailed,
+    BodyLimit,
+    Challenge,
+    UnexpectedBody,
+    PacketTooSmall,
+}
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Ipv6ProbeObservation {
     pub target: usize,
     #[serde(default)]
@@ -959,6 +1003,8 @@ pub struct Ipv6ProbeObservation {
     pub status: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<ProbeOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure: Option<Ipv6ProbeFailure>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub echo: Option<Ipv6EchoKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1140,12 +1186,19 @@ pub struct Snapshot {
     pub active_binding: Option<NetworkBinding>,
     pub settings: Settings,
     pub accounts: Vec<AccountInfo>,
+    /// None denotes a peer that does not publish storage availability.
+    #[serde(default)]
+    pub credential_store_available: Option<bool>,
+    #[serde(default)]
+    pub history_available: Option<bool>,
     pub last_error: Option<AppError>,
     pub last_success_at: Option<u64>,
     pub next_retry_at: Option<u64>,
     pub retry_count: u32,
     pub network_generation: u64,
     pub sequence: u64,
+    #[serde(default)]
+    pub history_cursor: i64,
     pub capabilities: Vec<String>,
     pub service: ServiceStatus,
 }
@@ -1166,16 +1219,20 @@ impl Snapshot {
             active_binding: None,
             settings: Settings::default(),
             accounts: Vec::new(),
+            credential_store_available: None,
+            history_available: None,
             last_error: None,
             last_success_at: None,
             next_retry_at: None,
             retry_count: 0,
             network_generation: 0,
             sequence: 0,
+            history_cursor: 0,
             capabilities: vec![
                 "accounts".into(),
                 "rules".into(),
                 "history".into(),
+                "statistics_24h".into(),
                 "diagnostics".into(),
                 "network_trust".into(),
             ],
@@ -1288,6 +1345,9 @@ pub enum Command {
     History {
         limit: u32,
     },
+    HistorySince {
+        after_id: i64,
+    },
     HistoryBefore {
         limit: u32,
         before_id: i64,
@@ -1369,6 +1429,17 @@ pub struct Statistics {
     pub longest_observed_online_seconds: u64,
     pub session_interruptions: u64,
     pub health_anomalies: u64,
+    // Rolling 24 hours. Older engines lack the statistics_24h capability.
+    pub today_login_successes: u64,
+    pub today_login_failures: u64,
+    pub today_reconnects: u64,
+    pub today_last_success_at: Option<u64>,
+    pub today_average_recovery_ms: Option<u64>,
+    pub today_events: u64,
+    pub today_observed_online_seconds: u64,
+    pub today_longest_observed_online_seconds: u64,
+    pub today_session_interruptions: u64,
+    pub today_health_anomalies: u64,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]

@@ -1,7 +1,6 @@
 use bitnet_core::{AppError, ErrorCode, Scope};
 use serde::{Deserialize, Serialize};
 
-const FILE: &str = "gui-preferences.json";
 const DIRECTORY: &str = "desktop";
 const GEOMETRY_FILE: &str = "window-geometry.json";
 
@@ -11,7 +10,7 @@ pub(crate) struct Geometry {
     size: (f32, f32),
     maximized: bool,
     #[serde(default)]
-    pub(crate) page: Option<super::Page>,
+    compact: bool,
 }
 
 impl Geometry {
@@ -19,19 +18,25 @@ impl Geometry {
         position: Option<iced::Point>,
         size: iced::Size,
         maximized: bool,
-        page: super::Page,
+        compact: bool,
     ) -> Self {
         Self {
             position: position.map(|position| (position.x, position.y)),
             size: (size.width, size.height),
             maximized,
-            page: Some(page),
+            compact,
         }
+    }
+
+    pub(crate) fn compact(self) -> bool {
+        self.compact
     }
 
     pub(crate) fn apply(self, settings: &mut iced::window::Settings) {
         let (width, height) = self.size;
-        if (840.0..=8192.0).contains(&width) && (600.0..=8192.0).contains(&height) {
+        if (settings.min_size.map_or(860., |s| s.width)..=8192.0).contains(&width)
+            && (settings.min_size.map_or(600., |s| s.height)..=8192.0).contains(&height)
+        {
             settings.size = iced::Size::new(width, height);
         }
         if let Some((x, y)) = self.position {
@@ -59,7 +64,7 @@ pub(crate) fn save_geometry(geometry: Geometry) -> Result<(), AppError> {
         match read_geometry() {
             Some(previous) => Geometry {
                 maximized: true,
-                page: geometry.page,
+                compact: geometry.compact,
                 ..previous
             },
             None => Geometry {
@@ -77,28 +82,47 @@ pub(crate) fn save_geometry(geometry: Geometry) -> Result<(), AppError> {
     bitnet_platform::write_private_file(&directory.join(GEOMETRY_FILE), &data)
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-#[serde(default)]
-struct Preferences {
-    show_advanced: bool,
-}
-
-pub(crate) fn show_advanced() -> bool {
+pub(crate) fn show_all_events() -> bool {
     bitnet_platform::paths(Scope::User)
         .ok()
         .and_then(|paths| {
-            bitnet_platform::read_private_file(&paths.data_dir.join(DIRECTORY).join(FILE)).ok()?
+            bitnet_platform::read_private_file(&paths.data_dir.join(DIRECTORY).join("event-filter"))
+                .ok()
+                .flatten()
         })
-        .and_then(|data| serde_json::from_slice::<Preferences>(&data).ok())
-        .unwrap_or_default()
-        .show_advanced
+        .is_some_and(|data| data == b"all")
+}
+pub(crate) fn save_event_filter(all: bool) -> Result<(), AppError> {
+    let dir = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join(DIRECTORY);
+    bitnet_platform::prepare_private_directory(&dir)?;
+    bitnet_platform::write_private_file(
+        &dir.join("event-filter"),
+        if all { b"all" } else { b"issues" },
+    )
 }
 
-pub(crate) fn set_show_advanced(show_advanced: bool) -> Result<(), AppError> {
-    let paths = bitnet_platform::paths(Scope::User)?;
-    let directory = paths.data_dir.join(DIRECTORY);
-    let encoded = serde_json::to_vec(&Preferences { show_advanced })
-        .map_err(|_| AppError::new(ErrorCode::Internal, "Could not encode desktop preferences"))?;
-    bitnet_platform::prepare_private_directory(&directory)?;
-    bitnet_platform::write_private_file(&directory.join(FILE), &encoded)
+pub(crate) fn alternate_adapters() -> bool {
+    bitnet_platform::paths(Scope::User)
+        .ok()
+        .and_then(|paths| {
+            bitnet_platform::read_private_file(
+                &paths.data_dir.join(DIRECTORY).join("alternate-adapters"),
+            )
+            .ok()
+            .flatten()
+        })
+        .is_some_and(|data| data == b"show")
+}
+
+pub(crate) fn save_alternate_adapters(show: bool) -> Result<(), AppError> {
+    let dir = bitnet_platform::paths(Scope::User)?
+        .data_dir
+        .join(DIRECTORY);
+    bitnet_platform::prepare_private_directory(&dir)?;
+    bitnet_platform::write_private_file(
+        &dir.join("alternate-adapters"),
+        if show { b"show" } else { b"hide" },
+    )
 }
