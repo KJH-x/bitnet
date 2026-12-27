@@ -31,7 +31,7 @@ jobs:
           prerelease=false
           case "$version" in
             0.2.8) tag="$version"; prerelease=true ;;
-            0.2.9) prerelease=true ;;
+            0.2.9|0.3.7) prerelease=true ;;
           esac
           test "$GITHUB_REF" = "refs/tags/$tag"
           git merge-base --is-ancestor HEAD refs/remotes/origin/main

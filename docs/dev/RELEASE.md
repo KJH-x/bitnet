@@ -12,7 +12,7 @@
 | --- | --- |
 | Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
 | Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可测试 Windows 2025、macOS 26 Intel/ARM。选择 `verify_release_payloads` 可从分支执行生产载荷打包，检查 Linux 完整包和 macOS 内嵌服务 PKG。该模式使用公开信任根，产物留在 Actions。 |
-| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
+| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 和 `v0.3.7` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
 
 单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
 
