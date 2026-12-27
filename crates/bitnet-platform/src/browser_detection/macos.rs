@@ -187,15 +187,15 @@ pub(super) fn system(_: &Context) -> Vec<Observation> {
                     value.split_once(" : ")
                 })
                 .collect();
-            let value = |key| {
+            let value = |key: &str| {
                 entries
                     .iter()
                     .find_map(|(name, value)| (*name == key).then_some(value.trim()))
             };
             let enabled = |key| value(key) == Some("1");
             let manual = ["HTTPEnable", "HTTPSEnable", "SOCKSEnable"]
-                .iter()
-                .any(|key| enabled(key));
+                .into_iter()
+                .any(enabled);
             let pac = enabled("ProxyAutoConfigEnable");
             let bypass = enabled("ExcludeSimpleHostnames")
                 || text.lines().any(|line| {

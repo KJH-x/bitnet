@@ -127,8 +127,11 @@ fn registry_value(key: &Key, name: &str) -> Result<Option<Value>, ProbeStatus> {
             .map(Value::from),
         REG_SZ | REG_EXPAND_SZ if bytes.len().is_multiple_of(2) => {
             let units: Vec<_> = bytes
-                .chunks_exact(2)
-                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .copied()
+                .map(u16::from_le_bytes)
                 .take_while(|unit| *unit != 0)
                 .collect();
             String::from_utf16(&units).ok().map(Value::String)
