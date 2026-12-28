@@ -808,11 +808,11 @@ impl App {
             SettingsTab::Checks => {
                 return Some(
                     row![
-                        text(self.t("修改即时生效", "Changes take effect immediately"))
+                        text(self.t("修改即时生效", "Applies immediately"))
                             .size(12)
                             .style(design::text_style(design::muted)),
                         Space::new().width(Length::Fill),
-                        button(self.t("恢复默认参数", "Restore defaults"))
+                        button(self.t("恢复默认时间参数", "Reset timings"))
                             .style(action_style)
                             .on_press_maybe(ready.then_some(Message::RestoreCheckDefaults))
                     ]
@@ -822,7 +822,7 @@ impl App {
             }
             SettingsTab::Transfer => {
                 return Some(
-                    button(self.t("检查并确认", "Check and confirm"))
+                    button(self.t("覆盖并导入设置", "Replace settings"))
                         .on_press_maybe(
                             (ready && !self.import_content.text().trim().is_empty())
                                 .then_some(Message::ImportSettings),
@@ -877,8 +877,8 @@ impl App {
                 style
             })
             .placeholder(self.t(
-                "在此粘贴设置 JSON。确认后将覆盖当前设置。",
-                "Paste settings JSON here. Confirming replaces your current settings.",
+                "在此粘贴设置 JSON。导入后将覆盖当前设置。",
+                "Paste settings JSON here. Importing replaces your current settings.",
             ))
             .height(Length::Fill)
             .on_action(Message::ImportAction)

@@ -106,8 +106,8 @@ fn stage(name: &'static str) -> impl FnOnce(windows::core::Error) -> ExportError
 
 fn configure(english: bool, history: bool) -> windows::core::Result<IFileSaveDialog> {
     let title = match (english, history) {
-        (true, true) => w!("Export event history"),
-        (false, true) => w!("导出日志"),
+        (true, true) => w!("Export all events"),
+        (false, true) => w!("导出全部事件"),
         (true, false) => w!("Export settings"),
         (false, false) => w!("导出设置"),
     };

@@ -1,4 +1,5 @@
 mod browser_detection;
+mod traffic_switch;
 mod viewers;
 const NARROW: u32 = 548;
 const WIDE: u32 = 812;
@@ -857,7 +858,8 @@ impl App {
                     .style(design::bare_button),
             ]
             .spacing(d.space.sm)
-            .align_y(alignment::Vertical::Center),
+            .align_y(alignment::Vertical::Center)
+            .wrap(),
         ]
         .spacing(d.card.gap);
         self.dialog(
@@ -892,13 +894,15 @@ impl App {
             || settings_dialog.is_some()
             || detail_dialog.is_some()
             || self.browser_detection_open
+            || self.traffic_editor.is_some()
             || prompt.is_some();
         let mut layers = stack([Element::new(ViewLayer {
             window_root: true,
             content,
             inactive: overlay_open,
         })]);
-        let covered = self.browser_detection_open || confirmation.is_some();
+        let covered =
+            self.browser_detection_open || self.traffic_editor.is_some() || confirmation.is_some();
         if let Some(entries) = health_editor {
             layers = layers.push(layer(self.health_editor_view(entries), covered));
         }
@@ -925,6 +929,9 @@ impl App {
         }
         if let Some(dialog) = detail_dialog {
             layers = layers.push(layer(dialog, covered));
+        }
+        if let Some(editor) = &self.traffic_editor {
+            layers = layers.push(layer(self.traffic_dialog(editor), confirmation.is_some()));
         }
         if self.browser_detection_open {
             layers = layers.push(layer(
@@ -1018,6 +1025,10 @@ impl App {
         );
         let footer: Option<Element<'_, Message>> = match &close {
             Message::AccountCancel => Some(self.add_account_actions()),
+            Message::TrafficOpen(false) => self
+                .traffic_editor
+                .as_ref()
+                .map(|editor| self.traffic_actions(editor)),
             Message::BrowserDetectionOpen(false) => Some(self.browser_detection_refresh()),
             Message::CancelHealthEditor
             | Message::SettingsAction(SettingsAction::CloseIpv6Editor) => {
@@ -1026,11 +1037,29 @@ impl App {
 
             Message::HealthDetail(None) if self.health_detail == Some(HealthDetail::Ipv6) => Some(
                 row![
-                    button(text(self.t("IPv6 管理", "IPv6 management")).size(d.typography.body))
-                        .on_press(Message::EditNetwork(NetworkSection::Ipv6))
-                        .style(design::bare_button),
                     button(
-                        text(self.t("诊断与修复", "Diagnose and repair")).size(d.typography.body)
+                        text(self.t(
+                            "IPv6 管理",
+                            if self.compact_dashboard() {
+                                "Manage IPv6"
+                            } else {
+                                "IPv6 management"
+                            }
+                        ))
+                        .size(d.typography.body)
+                    )
+                    .on_press(Message::EditNetwork(NetworkSection::Ipv6))
+                    .style(design::bare_button),
+                    button(
+                        text(self.t(
+                            "诊断与修复",
+                            if self.compact_dashboard() {
+                                "Diagnose"
+                            } else {
+                                "Diagnose and repair"
+                            }
+                        ))
+                        .size(d.typography.body)
                     )
                     .on_press(Message::OpenIpv6Diagnostics)
                     .style(design::solid),
@@ -1345,17 +1374,22 @@ impl App {
                 Page::Logs => Some(
                     row![
                         self.event_filters(),
-                        button(text(self.t("导出日志", "Export logs")).size(12))
-                            .padding([3, 4])
-                            .on_press_maybe(
-                                (self.snapshot_current
-                                    && !self.busy
-                                    && !self.settings_actions.export_pending)
-                                    .then_some(Message::SettingsAction(
-                                        SettingsAction::ExportHistory
-                                    ))
-                            )
-                            .style(design::bare_button),
+                        button(
+                            text(if size.width < 385. {
+                                self.t("导出全部", "Export all")
+                            } else {
+                                self.t("导出全部事件", "Export all events")
+                            })
+                            .size(12)
+                        )
+                        .padding([3, 4])
+                        .on_press_maybe(
+                            (self.snapshot_current
+                                && !self.busy
+                                && !self.settings_actions.export_pending)
+                                .then_some(Message::SettingsAction(SettingsAction::ExportHistory))
+                        )
+                        .style(design::bare_button),
                         button(
                             text(if size.width < 385. {
                                 self.t("日志目录", "Log folder")
@@ -1521,7 +1555,7 @@ impl App {
                 info.is_some_and(is_preferred),
             )
         };
-        let caption = text("IPv6")
+        let caption = text(self.t("本机 IPv6", "Local IPv6"))
             .size(d.typography.meta)
             .style(design::text_style(design::muted))
             .width(label_width);
@@ -1567,8 +1601,8 @@ impl App {
         {
             summary = summary.push(
                 text(self.t(
-                    "自动认证已暂停，可在「软件设置 → 常规」恢复。",
-                    "Automatic authentication is paused. Resume it in Settings → General.",
+                    "自动认证已暂停，可在「常规设置」恢复。",
+                    "Automatic sign-in is paused. Resume it in Preferences.",
                 ))
                 .size(d.typography.meta)
                 .style(design::text_style(design::muted)),
@@ -1606,15 +1640,29 @@ impl App {
             .align_y(alignment::Vertical::Center);
         if offline {
             actions = actions.push(
-                control(self.t("登录", "Sign in"), Length::Fill)
-                    .on_press_maybe(portal_controls.then_some(Message::OpenQuickLogin))
-                    .style(design::solid),
+                control(
+                    if snapshot.accounts.is_empty() {
+                        self.t("登录", "Sign in")
+                    } else {
+                        self.t("输入账号", "Enter ID")
+                    },
+                    Length::Fill,
+                )
+                .on_press_maybe(portal_controls.then_some(Message::OpenQuickLogin))
+                .style(design::solid),
             );
             if !snapshot.accounts.is_empty() {
                 actions = actions.push(
-                    control(self.t("已存账号", "Use saved"), Length::Fill)
-                        .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
-                        .style(design::bare_button),
+                    control(
+                        if compact {
+                            self.t("已存账号", "Use saved")
+                        } else {
+                            self.t("用已存账号登录", "Use saved")
+                        },
+                        Length::Fill,
+                    )
+                    .on_press_maybe(portal_controls.then_some(Self::login_message(snapshot)))
+                    .style(design::bare_button),
                 );
             }
         } else {
@@ -2279,7 +2327,7 @@ impl App {
         let capacity = page_capacity(size.height, 160.0, 44.0, 12);
         let range = page_window(accounts.len(), self.account_offset, capacity);
         for item in &accounts[range.clone()] {
-            let is_current = selected == Some(item.id.as_str());
+            let is_selected = selected == Some(item.id.as_str());
             let target = self
                 .snapshot
                 .as_ref()
@@ -2290,20 +2338,25 @@ impl App {
                     && snapshot.session.username.as_deref() == Some(item.username.as_str())
             });
             let cell_width = 96.0;
-            let state: Element<'_, Message> = if is_current && (is_online || target.is_none()) {
+            let actionable = target.is_some() && !(is_selected && is_online);
+            let state: Element<'_, Message> = if !actionable && (is_selected || is_online) {
                 container(
-                    text(self.t("当前账号", "Current"))
-                        .size(d.typography.meta)
-                        .style(design::text_style(design::success))
-                        .width(Length::Fill)
-                        .align_x(alignment::Horizontal::Center),
+                    text(if is_online {
+                        self.t("已登录", "Online")
+                    } else {
+                        self.t("已选", "Selected")
+                    })
+                    .size(d.typography.meta)
+                    .style(design::text_style(design::success))
+                    .width(Length::Fill)
+                    .align_x(alignment::Horizontal::Center),
                 )
                 .width(Length::Fixed(cell_width))
                 .padding([3.0, 0.0])
                 .style(design::tint(design::success, 0.14))
                 .into()
             } else {
-                let label = self.t("切换", "Switch");
+                let label = self.saved_account_action(is_online);
                 button(button_label(label, d.typography.meta))
                     .on_press_maybe(target.map(Message::SwitchAccount))
                     .width(Length::Fixed(cell_width))
@@ -2314,11 +2367,24 @@ impl App {
 
             rows = rows.push(
                 row![
-                    container(
-                        text(&item.username)
+                    container({
+                        let mut name = column![text(&item.username)
                             .size(d.typography.body)
                             .wrapping(text::Wrapping::None)
-                    )
+                            .ellipsis(text::Ellipsis::End)];
+                        if actionable && (is_online || is_selected) {
+                            name = name.push(
+                                text(if is_online {
+                                    self.t("已登录", "Online")
+                                } else {
+                                    self.t("已选", "Selected")
+                                })
+                                .size(d.typography.meta)
+                                .style(design::text_style(design::muted)),
+                            );
+                        }
+                        name
+                    })
                     .width(Length::Fill)
                     .clip(true),
                     state,
@@ -2338,13 +2404,10 @@ impl App {
             );
         }
 
-        let add =
-            button(text(self.t("添加校园账号", "Add campus account")).size(d.typography.body))
-                .on_press_maybe(
-                    (!self.busy && self.snapshot_current).then_some(Message::AccountAdd),
-                )
-                .padding([d.space.xs + 2.0, d.space.md])
-                .style(design::solid);
+        let add = button(text(self.t("添加校园账号", "Add account")).size(d.typography.body))
+            .on_press_maybe((!self.busy && self.snapshot_current).then_some(Message::AccountAdd))
+            .padding([d.space.xs + 2.0, d.space.md])
+            .style(design::solid);
         let mut content = column![rows].spacing(d.card.gap);
         if accounts.len() > capacity {
             content = content.push(self.page_controls(
@@ -2383,7 +2446,7 @@ impl App {
                     text(if verifying {
                         self.t("正在验证登录…", "Verifying sign-in…")
                     } else {
-                        self.t("确认并验证", "Verify and save")
+                        self.t("验证并保存", "Verify and save")
                     })
                     .size(d.typography.body)
                 )
@@ -2498,8 +2561,8 @@ impl App {
             ),
             Element::from(
                 text(self.t(
-                    "验证会退出当前账号，远程桌面可能断开。验证通过后保存。",
-                    "Signs out first. Remote Desktop may disconnect. Saves after verification."
+                    "网卡选择立即保存。验证会退出当前账号，远程桌面可能断开。验证通过后保存账号。",
+                    "Adapter changes are saved immediately. Verification signs out first and may disconnect Remote Desktop. The account is saved on success."
                 ))
                 .size(12)
                 .style(design::text_style(design::warning))
@@ -2508,7 +2571,7 @@ impl App {
         .spacing(if compact { 4. } else { d.card.gap });
 
         self.dialog(
-            self.t("添加校园账号", "Add campus account"),
+            self.t("添加校园账号", "Add account"),
             body.into(),
             Message::AccountCancel,
             NARROW,
@@ -2864,8 +2927,8 @@ impl App {
             if !daily {
                 content = content.push(
                     text(self.t(
-                        "更新后台后可查看今日统计",
-                        "Update the engine for daily statistics",
+                        "更新后台后可查看最近 24 小时统计",
+                        "Update the engine for 24-hour statistics",
                     ))
                     .size(12)
                     .style(design::text_style(design::muted)),
@@ -2874,7 +2937,7 @@ impl App {
             let header = container(
                 row![
                     text("").width(Length::Fill),
-                    text(self.t("今日", "Today"))
+                    text(self.t("最近 24 小时", "Last 24 h"))
                         .size(13)
                         .width(Length::Fixed(value_width))
                         .align_x(alignment::Horizontal::Right)
@@ -3280,6 +3343,51 @@ impl App {
         }
     }
 
+    fn saved_account_action(&self, online: bool) -> &'static str {
+        if online {
+            self.t("选用", "Select")
+        } else if self
+            .snapshot
+            .as_ref()
+            .is_some_and(|s| s.session.auth == AuthState::Unauthenticated)
+        {
+            self.t("登录", "Sign in")
+        } else {
+            self.t("切换", "Switch")
+        }
+    }
+
+    fn delete_target<'a>(
+        &'a self,
+        confirmation: &'a Confirmation,
+    ) -> Option<(&'static str, &'a str)> {
+        let snapshot = self.snapshot.as_ref();
+        match confirmation {
+            Confirmation::DeleteAccount { id, .. } => Some((
+                self.t("账号", "Account"),
+                snapshot
+                    .and_then(|s| s.accounts.iter().find(|a| a.id == *id))
+                    .map_or(id.as_str(), |a| a.username.as_str()),
+            )),
+            Confirmation::DeleteProfile(id) => Some((
+                self.t("认证环境", "Profile"),
+                snapshot
+                    .and_then(|s| s.settings.profiles.iter().find(|p| p.id == *id))
+                    .map_or(id.as_str(), |p| p.name.as_str()),
+            )),
+            Confirmation::DeleteRule(id) => Some((
+                self.t("网络规则", "Rule"),
+                self.draft
+                    .settings
+                    .rules
+                    .iter()
+                    .find(|r| r.id == *id)
+                    .map_or(id.as_str(), |r| r.name.as_str()),
+            )),
+            _ => None,
+        }
+    }
+
     fn confirmation_view(&self, confirmation: &Confirmation) -> Element<'_, Message> {
         let (title, detail) = match confirmation {
             Confirmation::SwitchAccount(target) => (
@@ -3300,10 +3408,10 @@ impl App {
             Confirmation::Logout => (self.t("确认注销校园网？", "Disconnect the campus session?"), self.t("可能影响共享这个认证会话的设备。注销后自动认证保持暂停，直到你主动恢复。", "Devices sharing this session may lose connectivity. Automatic authentication stays paused until you resume it.")),
             Confirmation::ForceLogin => (self.t("强制重新认证？", "Force reauthentication?"), self.t("将执行完整的重新认证流程，可能影响共享连接。", "A full reauthentication may affect devices sharing this connection.")),
             Confirmation::DeleteAccount { unlock_at: Some(_), .. } => (
-                self.t("删除当前使用的账号？", "Delete the current account?"),
+                self.t("删除正在使用的账号？", "Delete an account in use?"),
                 self.t(
-                    "建议先设置另一个账号的自动登录再删除。如果继续，网络会话可能会无法保持。\n5秒后可忽略此提示并继续删除。",
-                    "Set up automatic sign-in for another account before deleting. If you continue, the network session may not stay connected.\nYou can ignore this warning and delete after 5 seconds.",
+                    "此账号已选中或已登录。删除账号和保存的密码可能中断连接，建议先切换账号。\n5 秒后可继续删除。",
+                    "This account is selected or signed in. Deleting it and its saved password may interrupt the connection. Consider switching accounts first.\nYou can delete it after 5 seconds.",
                 ),
             ),
             Confirmation::DeleteAccount { .. } => (self.t("删除已保存的账号？", "Delete the saved account?"), self.t("账号及保存的密码将被删除。", "The account and saved password will be deleted.")),
@@ -3378,6 +3486,13 @@ impl App {
             heading
         };
         let mut contents = column![heading];
+        if let Some((label, name)) = self.delete_target(confirmation) {
+            contents = contents.push(
+                text(format!("{label} · {name}"))
+                    .size(d.typography.body)
+                    .wrapping(text::Wrapping::WordOrGlyph),
+            );
+        }
         if let Confirmation::Ipv6Repair(request) = confirmation {
             if let Some(name) = &request.adapter_name {
                 contents = contents.push(pair(self.t("网卡", "Adapter"), name));
@@ -3450,6 +3565,10 @@ impl App {
                                                 unlock_at: Some(_),
                                                 ..
                                             } => self.t("仍要删除", "Delete anyway"),
+                                            Confirmation::DeleteAccount { .. }
+                                            | Confirmation::DeleteProfile(_)
+                                            | Confirmation::DeleteRule(_) =>
+                                                self.t("删除", "Delete"),
                                             Confirmation::SwitchAccount(_) =>
                                                 self.t("切换并登录", "Switch and sign in"),
                                             _ => self.t("确认继续", "Confirm"),

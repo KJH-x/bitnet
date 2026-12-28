@@ -46,8 +46,15 @@ jobs:
             --version "$VERSION" --revision "$REVISION" --stage "$STAGE"
           if [ "$STAGE" = final ]; then
             python3 scripts/release_artifacts.py collect --directory .local/signed --output .local/distribute \
-              --version "$VERSION" --revision "$REVISION"
+              --audit .local/audit --version "$VERSION" --revision "$REVISION"
           fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: inputs.stage == 'final'
+        with:
+          name: signed-audit
+          path: .local/audit/
+          include-hidden-files: true
+          if-no-files-found: error
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: signed-${{ inputs.stage }}

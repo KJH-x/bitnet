@@ -54,6 +54,13 @@ jobs:
           python3 scripts/test-fingerprint-source.py
           python3 scripts/test-release-artifacts.py
           python3 scripts/test-native-package-payload.py
+      - name: Check release notes for the workspace version
+        if: inputs.mode == 'check'
+        run: |
+          version=$(python3 scripts/package-version.py)
+          if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            python3 scripts/release_page.py check --if-present --version "$version" --revision "$(git rev-parse HEAD)"
+          fi
       - name: Verify Debian package ownership migration
         run: |
           image=$(python3 scripts/package_profile.py full image amd64)

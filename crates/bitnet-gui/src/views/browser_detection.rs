@@ -88,6 +88,18 @@ fn settings_read_counts(report: &Report) -> (usize, usize) {
     (readable, detected)
 }
 
+fn settings_read_health(readable: usize, detected: usize) -> Health {
+    if detected == 0 {
+        Health::Unknown
+    } else if readable == detected {
+        Health::Healthy
+    } else if readable == 0 {
+        Health::Unavailable
+    } else {
+        Health::Degraded
+    }
+}
+
 impl App {
     fn browser_detection_current_report(&self) -> Option<&Report> {
         match &self.browser_detection_scan {
@@ -100,15 +112,7 @@ impl App {
     pub(super) fn browser_detection_entry(&self) -> Element<'_, Message> {
         let (count, health) = if let Some(report) = self.browser_detection_current_report() {
             let (readable, detected) = settings_read_counts(report);
-            let health = if detected == 0 {
-                Health::Unknown
-            } else if readable == detected {
-                Health::Healthy
-            } else if readable == 0 {
-                Health::Unavailable
-            } else {
-                Health::Degraded
-            };
+            let health = settings_read_health(readable, detected);
             (format!("{readable}/{detected}"), health)
         } else {
             let health = if matches!(self.browser_detection_scan, BrowserDetectionScan::Failed) {
@@ -185,13 +189,19 @@ impl App {
     fn browser_detection_report(&self, report: &Report) -> Element<'_, Message> {
         let d = design::get();
         let (readable, detected) = settings_read_counts(report);
-        let mut content = column![text(format!(
-            "{} · {readable}/{detected}",
-            self.t("配置读取正常", "Settings read successfully"),
-        ))
-        .size(d.typography.body)]
-        .spacing(d.space.md)
-        .width(Length::Fill);
+        let status = match settings_read_health(readable, detected) {
+            Health::Unknown => self.t("未检测到浏览器", "No browsers detected"),
+            Health::Unavailable => self.t("未能完整读取配置", "No complete settings reads"),
+            Health::Degraded => self.t(
+                "部分浏览器配置读取正常",
+                "Some settings reads were incomplete",
+            ),
+            Health::Healthy => self.t("配置读取正常", "Settings read successfully"),
+        };
+        let mut content =
+            column![text(format!("{status} · {readable}/{detected}")).size(d.typography.body)]
+                .spacing(d.space.md)
+                .width(Length::Fill);
         if !report.system.is_empty() {
             let system = column(
                 report
@@ -386,6 +396,14 @@ impl App {
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn browser_status_distinguishes_missing_failed_partial_and_complete_reads() {
+        assert_eq!(settings_read_health(0, 0), Health::Unknown);
+        assert_eq!(settings_read_health(0, 2), Health::Unavailable);
+        assert_eq!(settings_read_health(1, 2), Health::Degraded);
+        assert_eq!(settings_read_health(2, 2), Health::Healthy);
+    }
 
     #[test]
     fn browser_badge_counts_local_settings_reads() {

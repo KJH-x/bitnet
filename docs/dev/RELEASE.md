@@ -12,7 +12,7 @@
 | --- | --- |
 | Build and check | 分支推送和 PR 执行合同检查和编译测试。Windows x64、WoW64 x86 与原生 ARM64 分开运行。Linux Lite i386 同时检查 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27。 |
 | Development packages | 手动选择平台、架构与 Profile，用开发密钥生成 Actions artifacts。勾选 `canary` 可测试 Windows 2025、macOS 26 Intel/ARM。选择 `verify_release_payloads` 可从分支执行生产载荷打包，检查 Linux 完整包和 macOS 内嵌服务 PKG。该模式使用公开信任根，产物留在 Actions。 |
-| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。标签 `v0.2.9` 和 `v0.3.7` 对应 GitHub Pre-release。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
+| Publish signed BitNet release | 标签出自 `main` 的提交，采用 `v<版本>`。预发布渠道由 [PRERELEASES](../../scripts/release_page.py) 指定，含历史裸标签 `0.2.8`、`v0.2.9` 和 `v0.3.7`。发布矩阵为 Windows 3、macOS 2 和 Linux Full 2，合计 38 个用户分发文件。Linux 另有 3 个 Lite 和 3 个 Legacy 候选，各自验证后晋升。 |
 
 单个 Linux 候选完成验证后，将其目标 ID 加入 `scripts/release_targets.py` 中的 `APPROVED_LINUX_CANDIDATES`，同时更新矩阵测试。i386 需要两个 glibc 运行环境的记录。Legacy 还需在声明支持的 systemd 版本实测安装、升级和回退。
 
@@ -21,6 +21,72 @@ Legacy 内部 Debian 版本使用 `<版本>~legacy1`，使 dpkg 按前一稳定�
 构建、开发包及生产包工作流恢复同一套 Cargo 源码下载缓存。只有 `main` 推送的检查任务保存缓存。签名及发布任务独立运行。[GitHub 缓存作用域](https://docs.github.com/en/actions/reference/workflows-and-actions/dependency-caching#restrictions-for-accessing-a-cache)
 
 各平台产物均写 `build-info.json`：记录版本、架构、渲染后端（固定 `vello-cpu`）、是否包含 iced-mcp 桥接（`mcp_bridge_included`，桥接默认不监听，需显式 `--iced-mcp` 配合模拟模式、独立数据目录与令牌）以及源码指纹。Linux 与 macOS 脚本至少写 `version`/`arch`/`renderer`/`source_sha256`；Windows 另含 `development`、`public_key`、`wix_source`、`static_crt_imports_checked` 与 `installation_tested`。
+
+## GitHub 发布页验收
+
+正式版与预发布版都执行以下检查。**在推送标签、手动触发或重跑发布流程前，先核对目标提交的发布脚本、公开文件清单和中文正文。** 工作流会自动公开草稿，任一项不符就暂停触发。已有草稿保持未公开，修正并复核后再发布。
+
+### 下载与版本说明
+
+先读上一公开版本的发布页，核对两个公开标签之间的完整改动，覆盖中间开发版本。参考 [v0.2.9 的下载表](https://github.com/KJH-x/bitnet/releases/tag/v0.2.9)。正文使用中文，按下列顺序组织。
+
+1. **下载**。首屏说明版本渠道和常用架构的选法。表格按「系统与架构、推荐下载、其他格式」逐行列出实际目标，直接链接本标签的文件。Windows 首选 Setup，Mac 按芯片选择 DMG，Debian 和 Ubuntu 桌面用户同时安装同架构的 core 与 gui 两个 DEB。
+2. **主要变化**。用「功能、上一公开版本、本版、升级后如何使用」矩阵逐项说明用户能感知的变化。跨系列发布覆盖整个版本区间，逐项写出入口、行为和适用平台。提交列表、自动生成的 PR 摘要与贡献者名单留在仓库历史中。
+3. **升级与限制**。说明安装方式、账号与配置保留、兼容条件、已知限制及需要用户操作的步骤。区分已实测和待验收范围。
+4. **文件校验**。提供本标签的摘要清单、签名文件、对应提交的项目公钥链接及验签命令。正文省去 CI 日志、内部证据、测试计数和排障过程。
+
+以 [v0.2.9 至 v0.3.7](https://github.com/KJH-x/bitnet/compare/v0.2.9...v0.3.7) 为例，核稿时逐行确认以下变化均有说明。
+
+| 功能 | 0.2.x 主线的使用方式 | 0.3.7 需要说明的变化 |
+| --- | --- | --- |
+| 桌面与设置 | 侧栏切换五个页面，窗口最小 840×600 | 六面板看板最小 860×480，紧凑窗口最小 320×262。卡片翻面进入设置，说明状态图标、窗口外观和托盘恢复 |
+| 网卡与账号 | 从账户、网络页管理账号和网卡 | 看板切换账号、验证提示、备选网卡与地址遮盖。管理信任记录时展开看板，在「选择网卡」点击「信任」列标题 |
+| 用量与运行统计 | 连接页查看当前会话 | 三个用量入口，区分未激活、缺数据与零值。统计分最近 24 小时和累计两列 |
+| 事件与日志 | 连接状态及日志分开查看 | 看板筛选异常或全部事件，窗口高度决定显示条数。内置日志查看、完整历史导出和 Windows 原生保存框 |
+| 网络检测与诊断 | 互联网、DNS、IPv6 与本机 HTML 报告 | 浏览器配置读取比例和状态徽标、代理与安全 DNS 对照、IPv6 失败阶段、内置报告及客户端和后台版本分列。配置读取结果与实际请求结果分开解释 |
+| Windows 安装与维护 | 个人模式和系统服务模式 | 安装事务占用提示与重试、升级和修复确认、桌面恢复、配套卸载、失败回退及程序版本信息 |
+
+### 公开附件白名单
+
+按 [目标定义](../../scripts/release_targets.py) 中 `production_targets("final")` 的各个 `target.assets(version)` 取文件名并集。核对完整名称和架构，数量用于复查。发布范围变化时同步修订矩阵及验收预期。
+
+| 目标 | 每个架构的公开文件 | 数量 |
+| --- | --- | ---: |
+| Windows x64、ARM64、x86 | Setup、Portable、ZIP、Client MSI、ClientMachine MSI、Service MSI | 18 |
+| macOS Apple Silicon、Intel | DMG、完整 PKG、Client PKG、Service PKG、App 压缩包 | 10 |
+| Linux Full amd64、arm64 | core DEB、gui DEB、RPM、AppImage、个人归档 | 10 |
+| 全平台共用 | `SHA256SUMS`、`SHA256SUMS.minisig2` 各一份 | 2 |
+| **GitHub 上传附件合计** | **38 个分发文件和 2 个校验文件** | **40** |
+
+每个目标的 `build-info.json`、`build-source.json`、`release-evidence.json`、`sbom.cdx.json` 共 28 份，连同日志、调试文件、测试报告和中间产物保留在 Actions 或本地归档。内部校验照常执行。公开目录按白名单单独组装，禁止整目录上传构建输出。GitHub 自动提供的源码归档另计。
+
+### 签名与发布复核
+
+- **推送标签前**，确认公开目录只包含白名单文件。用 38 个分发文件生成 38 行 `SHA256SUMS`，对清单原始字节签名并验证公钥、版本和提交。清单中的文件集合变化时重新生成清单并签名，禁止只删附件后沿用旧签名清单。
+- **公开草稿前**，读回 GitHub 草稿，逐一核对文件名、上传状态 `uploaded` 和 SHA-256。检查下载表每个链接的标签与文件名、版本对比表、升级提示、校验链接以及 Pre-release 和 Latest 标记。缺件、多件、重名、错链、摘要或签名不符均保留草稿。
+- **公开后**，从发布页重新读取正文与附件清单，下载两份校验文件验签并比对所有分发文件的摘要。确认渠道、正文、下载链接与附件全部合格后，再登记发布验收通过。
+
+### 自动检查与人工复核
+
+每个发行版本提交一份 `.github/releases/<标签>.md`，以 [v0.3.7 的中文稿](../../.github/releases/v0.3.7.md) 为样例。保留 `{{REPO}}` 和 `{{REVISION}}` 占位符，渲染时分别替换为仓库 URL 和发行提交。文件名、下载链接及正文版本号使用明确的版本。四个二级标题依次为「下载」「从 旧版 到 本版」「升级与已知限制」「文件校验」。旧版可以写具体版本号或 `0.2.x` 一类系列号。
+
+在仓库根目录用 PowerShell 预检。下例适用于预发布，正式版使用 `--prerelease false`。
+
+```powershell
+$version = python scripts/package-version.py --for-package
+python scripts/release_page.py check --version $version --tag "v$version" --revision (git rev-parse HEAD) --prerelease true
+python scripts/test-release-artifacts.py
+```
+
+| 环节 | 自动执行的检查 |
+| --- | --- |
+| 分支推送和 PR | 数字版本存在对应中文稿时，用 `--if-present` 逐行核对推荐格式、其他下载及架构，检查功能对比、升级说明、公钥和校验命令。开发分支可先行验证代码 |
+| 标签构建 | [发布流程](../../.github/workflows/release.yml)在构建前核对标签、主线归属、版本及正文渠道。中文稿为必需项，标签及正文渠道须与 [release_page.py](../../scripts/release_page.py) 中的 `release_tag` 和 `PRERELEASES` 一致 |
+| 签名 | [签名流程](../../.github/workflows/sign-assets.yml)分别保留 `signed-final` 和 `signed-audit`。前者仅含公开白名单，后者含 28 份内部记录及独立签名清单。内部签名绑定版本、提交、运行号和公开清单及其签名的摘要 |
+| 证明与发布 | [资产检查器](../../scripts/release_artifacts.py)核对两组清单、签名与文件。[发布页检查器](../../scripts/release_page.py)只按批准的文件名逐个上传，使用校对过的正文，核对草稿后再公开 |
+| 公开回读 | 复核标签、正文、预发布与 Latest 状态、附件名称与摘要。下载公开清单和签名，用项目公钥验签并与签名前后的目标文件比对 |
+
+维护者在推送标签前阅读两个公开版本间的全部改动，核对正文对用户行为、升级风险和已知限制的说明。重跑先查远端标签实际指向和已有发布页。已有公开页只读复核。已有草稿的正文、渠道、清单和附件全部相符时，发布同一 ID 的草稿。重名、查询失败、标签漂移或任一项不符时停止并保留原页。旧标签重跑仍执行旧提交的工作流。
 
 ## Windows 工具与构建
 
@@ -99,9 +165,9 @@ python scripts/release-manifest.py --spec release-assets.json --version 0.1.0 --
 
 GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，必要时配置 `BITNET_UPDATE_FEED` 为 Full v1 清单的直返 HTTPS 地址。`release.yml` 向各可复用签名任务显式传递 `BITNET_RELEASE_SIGNING_KEY` 的名称，密钥值由受保护的 `release-signing` 环境在审批后提供。签名和发布环境各自限制发行标签并设置审批人。[GitHub 可复用工作流](https://docs.github.com/en/actions/how-tos/reuse-automations/reuse-workflows)
 
-0.2.9 预发布的签名环境与发布环境均使用精确标签 `v0.2.9`。源码提交通过分支检查后，由标签启动预发布。稳定更新通道由独立的 v1 签名清单控制。
+`release-signing` 和 `release-publish` 分别配置精确标签许可。0.3.7 使用 `v0.3.7`。服务包、客户端和最终资产分阶段签名，各阶段按环境规则等待审批。发布阶段单独审批。稳定更新通道由独立的 v1 签名清单控制。
 
-构建先交付 Windows Service MSI 和 macOS Service PKG。签名后装配 Windows 两个 Client MSI，再签客户端 MSI。最终装配接收已验签的内嵌包，产出 Windows Setup、ZIP、Portable 及 macOS PKG、DMG 和归档。Linux 交付完成格式校验的包。签名任务按当前标签、提交、工作流 run、目标和 SHA-256 核验输入。公开资产共用 `SHA256SUMS` 和 `SHA256SUMS.minisig2`，清单覆盖安装包、构建记录和 CycloneDX SBOM。内嵌服务包保留供安装时校验的签名。GitHub attestation 使用独立权限生成，发布任务复核后上传草稿并公开。
+构建先交付 Windows Service MSI 和 macOS Service PKG。签名后装配 Windows 两个 Client MSI，再签客户端 MSI。最终装配接收已验签的内嵌包，产出 Windows Setup、ZIP、Portable 及 macOS PKG、DMG 和归档。Linux 交付完成格式校验的包。签名任务按当前标签、提交、工作流 run、目标和 SHA-256 核验输入。公开清单只覆盖分发文件，构建记录及 CycloneDX SBOM 按[公开附件白名单](#公开附件白名单)分开保管。内嵌服务包保留供安装时校验的签名。GitHub attestation 使用独立权限生成，发布任务复核后上传草稿并公开。
 
 生产签名使用 `bootstrap-minisign2.py` 固定摘要的上游 Minisign 2.0.0 二进制，以 SLH-DSA-SHA2-128s 签名。macOS 开发包使用同一工具和独立密钥，Linux 开发包使用 APT 提供的 Minisign。发布前从 GitHub 草稿读取实际资产名称、上传状态和 SHA-256，逐项核对已验签的本地文件，发现差异时保留草稿。[Minisign 2.0.0](https://github.com/jedisct1/minisign/releases/tag/2.0.0)
 
@@ -112,6 +178,23 @@ minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
 ```
 
 ## 现有证据与待验收
+
+### 0.3.7 主线与开发包
+
+[合并提交 2af2259](https://github.com/KJH-x/bitnet/commit/2af2259b867ab35d3ef1896f3701278beba4169c) 与 `398ea2c` 的 Git 文件树一致。[预发布任务](https://github.com/KJH-x/bitnet/actions/runs/52083490516)以标签 `v0.3.7` 为输入。[v0.3.7](https://github.com/KJH-x/bitnet/releases/tag/v0.3.7) 的公开清单覆盖 38 个分发文件。连同清单和签名共 40 个附件。留存的发布页快照、签名清单和公钥验签结果与[公开附件白名单](#公开附件白名单)一致。首发时额外上传的 28 份内部 JSON 仅作历史排查。
+
+Windows x64 开发包使用 `398ea2c` 工作树和 Rust 1.93.1。169 个构建输入的 SHA-256 为 `098151efdaddaec63c2ef29d1ccec987c931476cdd4fe77647a5217beaf3f1ab`。该值按工作树原始字节计算，输入中有四个文件使用 CRLF。标签的 LF 检出指纹为 `48935c78aed94b422ab9ea94bef7040662a42ca82cd7810ed3302c7f03b3e4b4`。
+
+| 本地开发包 | SHA-256 前 12 位 |
+| --- | --- |
+| Setup | `8ded833fda82` |
+| Portable | `ad387c1631d6` |
+| ZIP | `5e5bb2ed3941` |
+| Client MSI | `fbe36cb5d131` |
+| ClientMachine MSI | `2a13d4f29603` |
+| Service MSI | `26092b16bf13` |
+
+六个文件的开发签名与摘要已核对，`installation_tested=false`。同版本首轮开发包另有七个 PE 文件的图标、版本和静态运行库检查及三份 MSI 只读审查。GitHub 发行资产使用独立的发布密钥与签名清单。
 
 ### 0.3.4 Windows 安装器开发检查
 

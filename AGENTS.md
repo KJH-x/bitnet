@@ -1,5 +1,13 @@
 # BitNet implementation
 
+## GitHub Release and Pre-release
+
+- Before pushing a release tag, dispatching or rerunning a publish workflow, or approving publication, follow [GitHub 发布页验收](docs/dev/RELEASE.md#github-发布页验收). Check the workflow at the target commit. Stop before triggering publication if it uploads internal records or uses generated notes in place of the reviewed Chinese description.
+- Read the previous public release and compare the full tag range. Lead with a linked OS/architecture download matrix, then a user-facing comparison table covering all major changes, upgrade guidance, known limitations and verification instructions.
+- Publish only the approved packages and `SHA256SUMS` plus `SHA256SUMS.minisig2`. The seven Full targets yield 38 packages and 40 uploaded assets. Keep build metadata, evidence, SBOMs, logs and intermediate files in CI or local archives. Sign the exact public package list. Verify the draft and the live page independently, including names, digests, download links, notes and release channel.
+
+## Development
+
 The accepted design is in docs/dev/ARCHITECTURE.md (index: docs/README.md). Keep daemon, GUI, CLI and maintenance dependencies isolated. GUI and CLI use the same Command/Reply model; never add independent authentication loops to either frontend.
 
 - Never run real campus login/logout or alter host networking during development. Use loopback fixtures and explicit simulation.

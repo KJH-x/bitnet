@@ -1,8 +1,10 @@
 # BitNet 平台与发行对照
 
-桌面实验分支为 0.3.7，功能以 Windows x64 为基准。历史矩阵采用 0.2.8 源码和 0.2.6 安装基线。GitHub 标签 `0.2.8` 的预发布覆盖七个 Full 目标，Linux Lite 与 Legacy 保留开发候选状态。实际构建、原生运行和隔离安装分别记入 [实现与验收状态](STATUS.md)。
+主线版本为 `0.3.7`。[标签构建](https://github.com/KJH-x/bitnet/actions/runs/52083490516)覆盖 Windows x64、x86 和 ARM64，macOS x86_64 和 arm64，以及 Linux amd64 和 arm64，共七个 Full 目标。Linux Lite 与 Legacy 保留开发候选状态。构建、模拟运行和隔离安装的证据分列于[验收记录](STATUS.md)。
 
-## 开发工作树进展
+开发分支的[自动切换](FRONTENDS.md#按网关用量自动切换账号)由 Full 桌面界面配置，个人与系统后台共用判断逻辑。Windows x64 已覆盖后台模拟和客户端回归。Linux、macOS 与 Windows 其他架构的分支构建、混合版本实机与真实网关另行验收。
+
+## 0.3.7 实现与验收范围
 
 | 项目 | 已实施 | 待验证或补齐 |
 | --- | --- | --- |
@@ -14,11 +16,11 @@
 | 托盘 | Windows 托盘进程统一启动 GUI，关闭窗口只隐藏；Linux 检查 SNI host 实际就绪，宿主消失时恢复主窗口，watcher 重启后重新登记。激活监听在退出前提交已受理的回复 | Dock64 原环境、macOS 原生菜单栏与常驻/隐藏生命周期 |
 | 后台服务 | Windows 停止信号唤醒引擎，退出阶段记录耗时与线程 CPU 时间。Linux 与 macOS 分开读取安装、运行和开机启用状态。DEB 升级采用 `try-restart`。Unix 已安装系统助手的交互式启动有个人后台交接和失败恢复 | macOS 首次由 Installer 异步完成，结束后需核对实际后台与账户。Linux / macOS 隔离虚拟机仍需验收安装、切换、授权取消和升级保留 |
 | 更新 | 根据当前安装形态选择应用内签名安装或发行入口，GUI 与 TUI 只在使用条件满足时显示自动安装选项 | 已签名 DEB 和 PKG 的升级、授权取消、回退仍需原生安装测试 |
-| 构建与发布 | CI 统一 Rust 1.98.1 与 `--locked`，加入各架构模拟引擎和 CLI 运行检查。打包核对 PE、ELF 和 Mach-O 架构与依赖。GitHub 发布按矩阵检查应有产物，复制构建元数据 | 新工作流的远程执行、macOS 原生包与安装、各平台实际升级。自动更新清单的托管与部署仍是独立的发行步骤 |
+| 构建与发布 | CI 使用 Rust 1.98.1 和 `--locked`。Windows 在 x64、WoW64 x86 和原生 ARM64 上执行引擎与 CLI 模拟检查。Linux 与 macOS 均覆盖两种 Full 架构 | 各平台真实安装、升级及回退。自动更新清单的托管和部署独立验收 |
 
-以下是当前 0.2.6 Windows 开发包的基线；Linux 与 macOS 行的证据仍来自 0.2.4/0.2.3 的实际产物与源码。
+以下功能表保留 Windows 0.2.6、Linux 0.2.4 和 macOS 0.2.3 的基线。0.3.7 平台实现与验证范围以上表为准。
 
-## 当前发布包的用户功能
+## 历史版本的用户功能
 
 | 能力 | Windows 基准 | Linux | macOS |
 | --- | --- | --- | --- |
@@ -35,7 +37,7 @@
 
 软件设置的更新页在三个系统都显示「自动安装无需提权的个人版更新」，执行层只允许 Windows 个人模式且机器未安装系统服务。应按实际包型和系统能力展示「自动安装」「需授权安装」或「查看更新」。[设置视图](../../crates/bitnet-gui/src/views/settings.rs) · [自动更新策略](../../crates/bitnet-runtime/src/update_policy.rs) · [维护实现](../../crates/bitnet-runtime/src/maintenance.rs)
 
-## 支持等级矩阵（按架构）
+## 历史支持等级矩阵（0.2.8 源码与 0.2.6 安装基线）
 
 标记与行为单向对应，数字只用于说明"为什么不是上一级"。
 
@@ -74,9 +76,9 @@
 
 Ubuntu 18.04/20.04 的 amd64 Lite 个人模式已有程序启动与模拟记录。Debian 11、RHEL/Rocky 9 按发行版补运行证据。i386 常规 CI 配置 Debian 12/glibc 2.36 和 Ubuntu 18.04/glibc 2.27 两种独立运行环境。三种架构的旧系统 DEB 和 Lite 归档均是独立开发候选。
 
-Linux 缺可见托盘宿主已用 0.2.4 用户归档在私有 D-Bus 复现。watcher 报告没有 SNI host 时，当前托盘仍宣布可用，`--hidden` 随即退出 GUI。需根据 host 状态保留可打开的窗口，覆盖宿主缺失和宿主重启。另在 Wayland 完成十轮窗口生命周期后，有一次退出托盘的请求没有收到确认，重跑时收到确认且退出码为 0。待补服务端发完确认后再终止监听的验收。 [托盘实现](../../crates/bitnet-desktop/src/tray.rs) · [激活实现](../../crates/bitnet-desktop/src/tray/resident.rs)
+Linux 0.2.4 的归档曾在缺少可见托盘宿主时退出隐藏窗口。0.3.7 的[托盘](../../crates/bitnet-desktop/src/tray.rs)检查 SNI 宿主状态，[激活监听](../../crates/bitnet-desktop/src/tray/resident.rs)在退出前完成已接受的回复。实机验收覆盖宿主缺失、宿主重启与 Wayland 多轮退出。
 
-Linux 可用 rtnetlink 获取地址 flags 与 lifetime，通过内核目标选路查询补齐策略路由，再按网络管理后端取得地址来源。macOS 需要补平台地址状态、CoreWLAN 和 DNS 信息。来源信息缺失时保留未知状态。公共回显与本机地址状态继续独立。 [Unix 网卡](../../crates/bitnet-platform/src/network_unix.rs) · [Windows 网卡](../../crates/bitnet-platform/src/network_windows.rs) · [诊断实现](../../crates/bitnet-runtime/src/diagnostics.rs)
+0.3.7 的 [Unix 网卡采集](../../crates/bitnet-platform/src/network_unix.rs)包含 Linux 地址生命周期、路由和 macOS 地址、CoreWLAN 及 DNS 数据。来源信息缺失时标为未知。[诊断](../../crates/bitnet-runtime/src/diagnostics.rs)分列公共回显与本机地址状态。
 
 ## 构建与包型
 
@@ -88,13 +90,13 @@ Linux 可用 rtnetlink 获取地址 flags 与 lifetime，通过内核目标选�
 | macOS 包 | Darwin 装配 DMG、PKG 和 App 归档。部署变量默认 11.0，Mach-O 校验 CPU、实际最低部署版本与动态依赖。Service PKG 签名在装配 App 之前验证 | Intel 和 Apple Silicon 的安装、授权、签名和最低支持系统启动 |
 | Linux 链接 | Full 以 Jammy glibc 2.35 为基线，静态链接 Jammy 的 OpenSSL。Lite 与 Legacy 使用 glibc 2.27 和 Cargo vendored OpenSSL，i386 的 Debian 12 运行检查另用 2.36。检查动态依赖、解释器、RPATH 和包内程序 | 仓库各架构工作流结果与最低系统中的真实安装、升级和回退 |
 | 工具链与版本 | CI 固定 Rust 1.98.1 并使用 `--locked`。Windows 支持预发布包号，Linux、macOS 和标签发行路径要求数字版本 | 版本提升时同步更新受支持工具链和安装包元数据 |
-| 来源与能力 | 应用指纹覆盖 Cargo 和 crates。打包脚本、安装器、工具链、目标 CPU、链接配置与最终文件字节不在同一个凭据中。Linux/macOS 构建信息缺 MCP、更新信任根和验收字段 | 为每个平台记录 target triple、SDK、Rust、链接依赖、打包输入、二进制哈希及功能清单 |
-| 发布与信任 | GitHub 发布校验目录数量和已有附件签名，缺各平台的预期产物清单。发布附件过滤构建信息，未生成更新清单。macOS CI 未传 Developer ID 或公证流程需要的配置 | 根据目标矩阵声明明确的产物清单，保留构建信息。自动更新启用时生成签名的更新清单。明确采用哪种 macOS 签名及公证渠道 |
+| 来源与能力 | 应用指纹覆盖 Cargo 工作区清单、锁文件、`.cargo` 与 `crates`。另有构建参数、安装验证标记和 SBOM | 按平台核对目标架构、工具链、实际安装及最终包摘要 |
+| 发布与信任 | [发布清单](../../scripts/release_artifacts.py)按目标检查文件名、签名和构建记录，发布前核对 GitHub 草稿中各附件状态与 SHA-256 | 自动更新清单的签名与部署、macOS Developer ID 和公证单独验收 |
 
 [构建矩阵](../../.github/workflows/build.yml) · [发布工作流](../../.github/workflows/release.yml) · [Windows 打包](../../scripts/package-windows.ps1) · [Linux 打包](../../scripts/package-linux.sh) · [macOS 打包](../../scripts/package-macos.sh) · [应用源码指纹](../../scripts/fingerprint-source.py)
 
 ## 后续顺序
 
-1. 补齐 Unix 本机 IPv6 地址状态和平台能力判断。修正 Linux 无托盘宿主时的静默退出，以及 macOS 对服务运行和开机设置的区分。
-2. 为 Linux 各包型与 macOS 安装来源明确后台能力和更新入口。验证启停、升级保留偏好、凭据跨版本读取及个人后台交接。
-3. 给发布矩阵加最终包字节检查与原生运行验收。Windows 至少覆盖快速隐藏再唤出。Linux 覆盖真实 SNI host、无 host、X11 与 Wayland。macOS 覆盖 Finder 首启、菜单栏唤出、重登、跨版本 Keychain 和 launchd。GUI 前端运行验收应观察实际窗口。
+1. 在校园 Wi-Fi 验证 Unix 地址来源、路由、macOS 定位权限及服务的运行与开机状态。
+2. 逐一验证 Linux 各包型与 macOS 各安装来源的后台启停、升级保留偏好、凭据跨版本读取及个人后台交接。
+3. 观察实际桌面。Windows 覆盖快速隐藏与唤出，Linux 覆盖真实 SNI 宿主、无宿主、X11 和 Wayland。macOS 覆盖 Finder 首启、菜单栏唤出、重新登录、跨版本 Keychain 和 launchd。

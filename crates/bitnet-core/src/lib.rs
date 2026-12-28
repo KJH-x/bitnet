@@ -530,6 +530,44 @@ pub struct NetworkPermission {
     pub allowed: bool,
 }
 
+/// A locally approved, one-way queue. Empty means revealed but not enabled.
+/// Metering belongs to the gateway: never persist counters or a reset date here.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct TrafficSwitch {
+    pub limit_gib: u32,
+    pub order: Vec<String>,
+}
+impl Default for TrafficSwitch {
+    fn default() -> Self {
+        Self {
+            limit_gib: 500,
+            order: Vec::new(),
+        }
+    }
+}
+impl TrafficSwitch {
+    pub fn validate(&self) -> Result<(), AppError> {
+        if self.limit_gib == 0
+            || self.order.len() == 1
+            || self.order.len() > 32
+            || self.order.iter().enumerate().any(|(index, id)| {
+                id.trim().is_empty() || id.len() > 128 || self.order[..index].contains(id)
+            })
+        {
+            return Err(AppError::new(
+                ErrorCode::InvalidInput,
+                "自动切换需要正整数 GiB 阈值和至少两个不同的已保存账号",
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn limit_bytes(&self) -> u64 {
+        u64::from(self.limit_gib) << 30
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
@@ -539,6 +577,8 @@ pub struct Settings {
     pub paused: bool,
     pub selected_account: Option<String>,
     pub blocked_accounts: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub traffic_switch: Option<TrafficSwitch>,
     /// Locally approved network fingerprints. Imported preferences cannot add trust.
     pub trusted_networks: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -584,6 +624,7 @@ impl Default for Settings {
             paused: false,
             selected_account: None,
             blocked_accounts: Vec::new(),
+            traffic_switch: None,
             trusted_networks: Vec::new(),
             network_permissions: Vec::new(),
             profiles: Vec::new(),
@@ -683,6 +724,9 @@ impl Settings {
     }
 
     pub fn validate(&self) -> Result<(), AppError> {
+        if let Some(rule) = &self.traffic_switch {
+            rule.validate()?;
+        }
         if self.schema_version != 1 {
             return Err(AppError::new(ErrorCode::Incompatible, "不支持的配置版本"));
         }
@@ -1331,6 +1375,11 @@ pub enum Command {
     AccountSelect {
         id: String,
     },
+    SetTrafficSwitch {
+        rule: Option<TrafficSwitch>,
+        expected_scope: Scope,
+        expected_revision: u64,
+    },
     SwitchAccount {
         id: String,
         expected_network: String,
@@ -1362,10 +1411,19 @@ pub enum Command {
     Shutdown,
 }
 
+/// Optional reply fields understood by the client. Legacy requests opt in to none.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientCapabilities {
+    pub traffic_switch: bool,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Request {
     pub api_version: u32,
     pub request_id: String,
+    #[serde(default)]
+    pub client_capabilities: ClientCapabilities,
     pub command: Command,
 }
 impl Request {
@@ -1373,6 +1431,9 @@ impl Request {
         Self {
             api_version: API_VERSION,
             request_id: format!("{}-{}", std::process::id(), now_ms()),
+            client_capabilities: ClientCapabilities {
+                traffic_switch: true,
+            },
             command,
         }
     }

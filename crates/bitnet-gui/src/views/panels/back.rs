@@ -176,29 +176,41 @@ impl App {
                     .iter()
                     .find(|a| Some(&a.id) == cfg.selected_account.as_ref())
                     .map_or("—", |a| a.username.as_str());
+                let online = if s.session.auth == AuthState::Authenticated {
+                    s.session.username.as_deref().unwrap_or("—")
+                } else {
+                    "—"
+                };
                 let count = if s.credential_store_available == Some(false) {
                     self.t("无法读取已保存账号", "Saved accounts unavailable")
                         .to_owned()
-                } else if self.english() {
-                    match s.accounts.len() {
-                        1 => "1 account total".into(),
-                        n => format!("{n} accounts total"),
-                    }
+                } else if en {
+                    format!("Saved accounts: {}", s.accounts.len())
                 } else {
-                    format!("共 {} 个账号", s.accounts.len())
+                    format!("已保存 {} 个账号", s.accounts.len())
                 };
-                let current = format!("{} {user}", self.t("当前", "Current"));
-                let body = column![row![
-                    label(current, 12., design::text),
-                    gap(),
+                let mut body = column![
+                    line(self.t("已登录", "Online"), online, design::text),
+                    line(self.t("已选", "Selected"), user, design::text),
                     label(count, 12., design::muted),
                 ]
-                .align_y(alignment::Vertical::Center)];
-                section(
-                    self.t("账号与信任", "Accounts and trust"),
-                    body.into(),
-                    Space::new().into(),
-                )
+                .spacing(5);
+                let mut footer: Panel = Space::new().into();
+                if let Some(rule) = &cfg.traffic_switch {
+                    if !rule.order.is_empty() {
+                        body = body.push(line(
+                            self.t("切换阈值", "Switch at"),
+                            format!("{} GiB", rule.limit_gib),
+                            design::text,
+                        ));
+                    }
+                    footer = quick(
+                        self.t("自动切换", "Auto-switch"),
+                        (!self.busy && self.snapshot_current).then_some(Message::TrafficOpen(true)),
+                    )
+                    .into();
+                }
+                section(self.t("账号设置", "Account settings"), body.into(), footer)
             }
             32 => {
                 let mut body = column![].spacing(5);

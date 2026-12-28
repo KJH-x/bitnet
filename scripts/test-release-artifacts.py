@@ -2,7 +2,10 @@
 """Exercise release matrix and staged signing validation with inert fixtures."""
 
 import base64
+import io
+import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -10,6 +13,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import release_artifacts as release
+import release_page as page
 from release_targets import BY_ID, TARGETS, matrix, production_targets
 
 
@@ -36,7 +40,7 @@ class ReleaseTests(unittest.TestCase):
 
     def args(self, directory, output, stage="final"):
         return SimpleNamespace(directory=directory, output=output, stage=stage, version=VERSION,
-                               revision="b" * 40, run_id="127")
+                               revision="b" * 40, run_id="127", audit=self.root / "audit")
 
     def fake_minisign(self, command, asset, *arguments):
         values = dict(zip(arguments[::2], arguments[1::2]))
@@ -88,6 +92,192 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             matrix("production", "linux", profile="legacy-system")
 
+    def test_reviewed_notes_and_channel(self):
+        args = SimpleNamespace(repository="KJH-x/bitnet", tag="v0.3.7", version="0.3.7",
+                               revision="a" * 40, prerelease=True)
+        notes = page.render_notes(args)
+        repo = f"https://github.com/{args.repository}"
+        self.assertEqual(notes.count("/releases/download/v0.3.7/"), 27)
+        self.assertIn(f"/blob/{args.revision}/docs/bitnet-release.minisign2.pub", notes)
+        args.prerelease = False
+        with self.assertRaisesRegex(ValueError, "channel"):
+            page.render_notes(args)
+        with self.assertRaisesRegex(ValueError, "channel"):
+            page.validate_notes(notes.replace("预发布版", "正式版"), args, repo)
+        args.prerelease = True
+        for old, bad in (
+            ("## 下载", "## What's Changed"),
+            ("| 功能 |", "| 主题 |"),
+            ("| Windows x64 |", "| Windows x86 |"),
+            ("BitNetSetup-0.3.7-windows-x64.exe", "BitNetSetup-0.3.7-windows-x86.exe"),
+            ("v0.3.7/bitnet-core", "v0.2.9/bitnet-core"),
+            ("Linux amd64", "Linux arm64"),
+            ("从 0.2.x 到", "从 0.3.7 到"),
+            ("升级与已知限制", "升级"),
+            ("SHA256SUMS.minisig2", "SHA256SUMS.minisig"),
+            ("minisign -Vm", "TODO"),
+            ("项目公钥", "release-evidence.json"),
+        ):
+            with self.subTest(old=old), self.assertRaises(ValueError):
+                page.validate_notes(notes.replace(old, bad), args, repo)
+        args.version = "0.3.8"
+        with self.assertRaisesRegex(ValueError, "tag"):
+            page.render_notes(args)
+        args.tag = "v0.3.8"
+        args.prerelease = False
+        with patch.object(release, "ROOT", self.root), self.assertRaises(FileNotFoundError):
+            page.render_notes(args)
+
+    def test_branch_and_tag_use_the_same_channel_and_version(self):
+        self.assertEqual(page.release_tag("0.2.8"), "0.2.8")
+        self.assertEqual(page.release_tag("0.2.9"), "v0.2.9")
+        self.assertEqual(page.release_tag("0.3.7"), "v0.3.7")
+        source = (release.ROOT / ".github/releases/v0.3.7.md").read_text(encoding="utf-8")
+        draft = self.root / ".github/releases/v1.2.3.md"
+        draft.parent.mkdir(parents=True)
+
+        def invoke(*flags, mode="check"):
+            argv = ["release_page.py", mode, "--version", "1.2.3", "--revision", "c" * 40, *flags]
+            with patch.object(release, "ROOT", self.root), patch.object(sys, "argv", argv), \
+                    patch.object(sys, "stdout", io.StringIO()) as output, patch.object(sys, "stderr", io.StringIO()):
+                page.main()
+                return output.getvalue()
+
+        self.assertEqual(invoke("--if-present"), "")
+        for flags in ((), ("--tag", "v1.2.3"), ("--tag", "v1.2.3", "--if-present")):
+            with self.assertRaises(SystemExit):
+                invoke(*flags)
+        with self.assertRaises(SystemExit):
+            invoke("--if-present", mode="publish")
+        source = source.replace("0.3.7", "1.2.3")
+        draft.write_text(source, encoding="utf-8")
+        for flags in (("--if-present",), ("--tag", "v1.2.3")):
+            with self.assertRaises(SystemExit):
+                invoke(*flags)
+        draft.write_text(source.replace("预发布版", "正式版"), encoding="utf-8")
+        self.assertEqual(invoke("--if-present"), "prerelease=false\n")
+        self.assertEqual(invoke("--tag", "v1.2.3"), "prerelease=false\n")
+        with self.assertRaises(SystemExit):
+            invoke("--tag", "v1.2.3", "--prerelease", "true")
+
+    def test_publisher_resumes_only_the_verified_draft_and_rechecks_live_page(self):
+        args = self.collected()
+        args.repository, args.tag, args.prerelease = "KJH-x/bitnet", page.release_tag(VERSION), True
+        notes = "## 下载\n\n验证中文正文与原稿一致。\n"
+        files = release.files_at(args.directory)
+        inventory = "".join(f"{name}\tsha256:{release.sha(file)}\tuploaded\n"
+                            for name, file in files.items())
+        actions = []
+        remote = SimpleNamespace(draft=None, body="Unexpected generated notes", latest=False,
+                                 revision=args.revision, release_id=123)
+
+        def mock_gh(*command):
+            api = f"repos/{args.repository}"
+            if command[0] == "api":
+                if command[1] == "--method":
+                    self.assertEqual(command[2:], ("PATCH", f"{api}/releases/123", "-F", "draft=false",
+                                                   "-f", "make_latest=false"))
+                    self.assertTrue(remote.draft)
+                    remote.draft = False
+                    actions.append("edit")
+                    return b""
+                if command[1] == f"{api}/git/ref/tags/{args.tag}":
+                    return json.dumps({"object": {"type": "tag", "sha": "a" * 40}})
+                if command[1] == f"{api}/git/tags/{'a' * 40}":
+                    return json.dumps({"object": {"type": "commit", "sha": remote.revision}})
+                if command[1] == f"{api}/releases/123":
+                    actions.append("view")
+                    return json.dumps({"tag_name": args.tag, "draft": remote.draft, "prerelease": True,
+                                       "id": remote.release_id, "body": remote.body})
+                self.assertEqual(command[1], "--paginate")
+                if command[2] == f"{api}/releases?per_page=100":
+                    self.assertIn(f'.tag_name == "{args.tag}"', command[-1])
+                    return b"" if remote.draft is None else b"123\n"
+                self.assertEqual(command[2], f"{api}/releases/123/assets")
+                return inventory.encode()
+            action = command[1]
+            actions.append(action)
+            if action == "create":
+                self.assertIsNone(remote.draft)
+                remote.draft = True
+                self.assertIn("--draft", command)
+                self.assertIn("--verify-tag", command)
+                self.assertIn("--prerelease", command)
+                self.assertNotIn("--generate-notes", command)
+                self.assertEqual(command[command.index("--notes-file") + 1].read_text("utf-8"), notes)
+                self.assertEqual(set(command[-40:]), set(files.values()))
+            elif action == "list":
+                return json.dumps([{"tagName": args.tag, "isLatest": remote.latest}])
+            elif action == "download":
+                destination = command[command.index("--dir") + 1]
+                for name in (release.CHECKSUMS, release.CHECKSUM_SIGNATURE):
+                    (destination / name).write_bytes(files[name].read_bytes())
+            else:
+                self.fail(f"Unknown command {action}")
+
+        with patch.object(release, "RELEASE_KEY", self.public), patch.object(page, "gh", mock_gh):
+            remote.revision = "d" * 40
+            with self.assertRaisesRegex(ValueError, "Remote tag"):
+                page.publish(args, notes)
+            self.assertEqual(actions, [])
+            remote.revision = args.revision
+            with self.assertRaisesRegex(ValueError, "notes differ"):
+                page.publish(args, notes)
+            self.assertEqual(actions, ["create", "view"])
+            actions.clear()
+            remote.body = notes
+            remote.revision = "d" * 40
+            with self.assertRaisesRegex(ValueError, "Remote tag"):
+                page.publish(args, notes)
+            self.assertEqual(actions, ["view"])
+            remote.revision = args.revision
+            remote.release_id = 456
+            with self.assertRaisesRegex(ValueError, "notes differ"):
+                page.publish(args, notes)
+            self.assertTrue(remote.draft)
+            remote.release_id = 123
+            actions.clear()
+            page.publish(args, notes)
+            self.assertEqual(actions, ["view", "edit", "view", "list", "download"])
+            actions.clear()
+            remote.latest = True
+            with self.assertRaisesRegex(ValueError, "Latest"):
+                page.publish(args, notes)
+            self.assertEqual(actions, ["view", "list"])
+            actions.clear()
+            remote.latest = False
+            page.publish(args, notes)
+            self.assertEqual(actions, ["view", "list", "download"])
+            actions.clear()
+            remote.draft = None
+            page.publish(args, notes)
+            self.assertEqual(actions, ["create", "view", "edit", "view", "list", "download"])
+            actions.clear()
+            inventory += "release-evidence.json\tsha256:unrelated\tuploaded\n"
+            with self.assertRaisesRegex(ValueError, "asset names"):
+                page.publish(args, notes)
+            self.assertNotIn("edit", actions)
+            actions.clear()
+            (args.directory / "release-evidence.json").write_bytes(b"internal")
+            with self.assertRaisesRegex(ValueError, "Wrong files"):
+                page.publish(args, notes)
+            self.assertEqual(actions, [])
+
+    def test_publisher_rejects_duplicate_pages_and_wrong_lightweight_tag(self):
+        args = SimpleNamespace(repository="KJH-x/bitnet", tag="v0.3.7", revision="c" * 40)
+        with patch.object(page, "gh", return_value=b"123\n456\n"), self.assertRaisesRegex(ValueError, "Multiple"):
+            page.existing_release(args)
+        with patch.object(page, "gh", side_effect=OSError("unavailable")), self.assertRaises(OSError):
+            page.existing_release(args)
+        for revision in (args.revision, "d" * 40):
+            info = json.dumps({"object": {"type": "commit", "sha": revision}})
+            with patch.object(page, "gh", return_value=info):
+                if revision == args.revision:
+                    page.check_remote_tag(args)
+                else:
+                    with self.assertRaisesRegex(ValueError, "Remote tag"):
+                        page.check_remote_tag(args)
+
     def test_rejects_normalized_missing_or_changed_remote_assets(self):
         directory = self.root / "release"
         directory.mkdir()
@@ -104,7 +294,7 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "asset names"):
             release.verify_uploaded(directory, inventory)
 
-    def test_staged_signatures_and_release_manifest(self):
+    def test_staged_signatures(self):
         for stage in ("service", "clients"):
             signer = self.args(self.stage(stage), self.root / ("signed-" + stage), stage)
             release.sign(signer, SOURCE, self.public, None)
@@ -113,24 +303,69 @@ class ReleaseTests(unittest.TestCase):
                     release.verify_signature(signer.output / target.id / name, self.public,
                                              release.signing_comment(VERSION, target, name))
 
+    def collected(self):
         signer = self.args(self.stage("final"), self.root / "signed")
         release.sign(signer, SOURCE, self.public, None)
         collector = self.args(signer.output, self.root / "release")
         release.collect(collector, SOURCE, self.public, None)
         verifier = self.args(collector.output, None)
         release.verify_release(verifier, self.public)
-        self.assertEqual(
-            {item.name for item in collector.output.iterdir() if ".minisig" in item.name},
-            {"SHA256SUMS.minisig2"},
-        )
+        return verifier
+
+    def test_public_manifest_and_internal_evidence_are_disjoint(self):
+        verifier = self.collected()
+        assets = {name for target in production_targets("final") for name in target.assets(VERSION)}
+        self.assertEqual(len(assets), 38)
+        self.assertEqual(set(release.files_at(verifier.directory)), assets | {"SHA256SUMS", "SHA256SUMS.minisig2"})
+        rows = (verifier.directory / "SHA256SUMS").read_text("ascii").splitlines()
+        self.assertEqual(len(rows), 38)
+        self.assertEqual({line[66:] for line in rows}, assets)
+        self.assertEqual(len(list(verifier.audit.glob("*.json"))), 28)
+        self.assertTrue((verifier.audit / "windows-x86-sbom.cdx.json").is_file())
+        for file in ("release-evidence.json", "build-info.json", "sbom.cdx.json", "release.log"):
+            junk = verifier.directory / file
+            junk.write_bytes(b"internal only")
+            with self.assertRaisesRegex(ValueError, "Wrong files"):
+                release.verify_release(verifier, self.public)
+            junk.unlink()
+
+    def test_rejects_wrong_run_or_changed_packages(self):
+        verifier = self.collected()
         verifier.run_id = "128"
-        with self.assertRaisesRegex(ValueError, "different commit or workflow run"):
+        with self.assertRaisesRegex(ValueError, "trusted comment"):
             release.verify_release(verifier, self.public)
         verifier.run_id = "127"
-        package = collector.output / BY_ID["windows-x64"].assets(VERSION)[0]
+        package = verifier.directory / BY_ID["windows-x64"].assets(VERSION)[0]
         package.write_text("changed", encoding="ascii")
         with self.assertRaisesRegex(ValueError, "checksum file"):
             release.verify_release(verifier, self.public)
+
+    def test_internal_evidence_is_signed_and_bound_to_public_pair(self):
+        verifier = self.collected()
+        report = verifier.audit / "windows-x64-release-evidence.json"
+        original = report.read_bytes()
+        report.write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "Internal evidence"):
+            release.verify_release(verifier, self.public)
+        report.write_bytes(original)
+        # Replace a public package and sign its new manifest without updating the audit.
+        files = {name: verifier.directory / name for name in release.published_names(VERSION)}
+        next(iter(files.values())).write_bytes(b"replacement")
+        release.sign_manifest(verifier.directory / release.CHECKSUMS, files,
+                              release.checksum_comment(verifier), self.public, None)
+        with self.assertRaisesRegex(ValueError, "Internal evidence"):
+            release.verify_release(verifier, self.public)
+        report.unlink()
+        with self.assertRaisesRegex(ValueError, "Wrong files"):
+            release.verify_release(verifier, self.public)
+
+    def test_injected_input_fails_collection(self):
+        signer = self.args(self.stage("final"), self.root / "signed")
+        release.sign(signer, SOURCE, self.public, None)
+        (signer.output / "windows-x64" / "unexpected.json").write_bytes(b"{}")
+        with self.assertRaisesRegex(ValueError, "unexpected"):
+            release.collect(self.args(signer.output, self.root / "release"), SOURCE, self.public, None)
+        self.assertFalse((self.root / "release" / release.CHECKSUMS).exists())
 
     def test_rejects_injection_and_wrong_run_before_signing(self):
         root = self.stage("service")

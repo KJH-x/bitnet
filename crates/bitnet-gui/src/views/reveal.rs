@@ -62,6 +62,7 @@ impl App {
                 && self.confirmation.is_none()
                 && self.health_detail.is_none()
                 && !self.browser_detection_open
+                && self.traffic_editor.is_none()
                 && !self.account_editing
                 && self.network_prompt.is_none()
                 && self.quick_login.is_none()

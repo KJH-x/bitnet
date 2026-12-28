@@ -432,6 +432,26 @@ async fn process_request(
     queue: mpsc::Sender<Envelope>,
     state: Published,
 ) -> (Reply, Option<oneshot::Sender<()>>) {
+    let capabilities = request.client_capabilities;
+    let (mut reply, receipt) = process_command(request, caller, queue, state).await;
+    // Older clients reject unknown Settings fields. Adapt only the outgoing
+    // copy, for both the direct status path and queued command responses.
+    if !capabilities.traffic_switch {
+        match &mut reply.result {
+            Ok(ReplyData::Snapshot(snapshot)) => snapshot.settings.traffic_switch = None,
+            Ok(ReplyData::Settings(settings)) => settings.traffic_switch = None,
+            _ => {}
+        }
+    }
+    (reply, receipt)
+}
+
+async fn process_command(
+    request: Request,
+    caller: Caller,
+    queue: mpsc::Sender<Envelope>,
+    state: Published,
+) -> (Reply, Option<oneshot::Sender<()>>) {
     let request_id = request.request_id.clone();
     if request.api_version != API_VERSION || request.request_id.len() > 128 {
         return (
@@ -709,6 +729,82 @@ mod history_watch_tests {
         Caller {
             owner: true,
             administrator: false,
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_status_omits_traffic_settings_without_changing_the_published_snapshot() {
+        let mut snapshot = Snapshot::new(Scope::User);
+        let legacy_settings = serde_json::to_value(&snapshot.settings).unwrap();
+        snapshot.settings.traffic_switch = Some(TrafficSwitch::default());
+        let (_tx, rx) = watch::channel(snapshot);
+        let state = Published::new(rx, None);
+        let (queue, commands) = mpsc::channel(1);
+        let current = Request::new(Command::Status);
+        let mut wire = serde_json::to_value(&current).unwrap();
+        assert_eq!(wire["client_capabilities"]["traffic_switch"], true);
+        wire.as_object_mut().unwrap().remove("client_capabilities");
+        for legacy in [wire.clone(), {
+            wire["client_capabilities"] = serde_json::json!({"future_option": true});
+            wire
+        }] {
+            let request: Request = serde_json::from_value(legacy).unwrap();
+            assert!(!request.client_capabilities.traffic_switch);
+            let (reply, _) = process_request(request, owner(), queue.clone(), state.clone()).await;
+            let snapshot = reply.result.unwrap().snapshot().unwrap();
+            assert_eq!(
+                serde_json::to_value(snapshot.settings).unwrap(),
+                legacy_settings
+            );
+        }
+        let (reply, _) = process_request(current, owner(), queue, state).await;
+        assert_eq!(
+            reply
+                .result
+                .unwrap()
+                .snapshot()
+                .unwrap()
+                .settings
+                .traffic_switch,
+            Some(TrafficSwitch::default())
+        );
+        assert!(commands.is_empty());
+    }
+
+    #[tokio::test]
+    async fn queued_replies_negotiate_traffic_settings_and_keep_the_write_receipt() {
+        let mut snapshot = Snapshot::new(Scope::User);
+        let rule = TrafficSwitch {
+            order: vec!["a".into(), "b".into()],
+            ..Default::default()
+        };
+        snapshot.settings.traffic_switch = Some(rule.clone());
+        let (_tx, rx) = watch::channel(snapshot.clone());
+        let state = Published::new(rx, None);
+        let (queue, mut commands) = mpsc::channel(1);
+        for supported in [false, true] {
+            let mut request = Request::new(Command::Pause);
+            request.client_capabilities.traffic_switch = supported;
+            let waiting = tokio::spawn(process_request(
+                request,
+                owner(),
+                queue.clone(),
+                state.clone(),
+            ));
+            let envelope = commands.recv().await.unwrap();
+            envelope
+                .answer
+                .send(Reply {
+                    api_version: API_VERSION,
+                    request_id: envelope.request.request_id,
+                    result: Ok(ReplyData::Snapshot(Box::new(snapshot.clone()))),
+                })
+                .unwrap();
+            let (reply, receipt) = waiting.await.unwrap();
+            receipt.unwrap().send(()).unwrap();
+            envelope.response_written.await.unwrap();
+            let settings = reply.result.unwrap().snapshot().unwrap().settings;
+            assert_eq!(settings.traffic_switch.as_ref(), supported.then_some(&rule));
         }
     }
 

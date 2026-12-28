@@ -881,8 +881,8 @@ fn save_file(choice: Option<PathBuf>, encoded: &str) -> Result<bool, ExportError
 #[cfg(target_os = "linux")]
 fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
     let (title, name) = match (english, history) {
-        (true, true) => ("Export event history", "bitnet-events.json"),
-        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, true) => ("Export all events", "bitnet-events.json"),
+        (false, true) => ("导出全部事件", "bitnet-events.json"),
         (true, false) => ("Export settings", "bitnet-settings.json"),
         (false, false) => ("导出设置", "bitnet-settings.json"),
     };
@@ -927,8 +927,8 @@ fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
 #[cfg(target_os = "macos")]
 fn save_dialog(english: bool, history: bool) -> Result<Option<PathBuf>, ()> {
     let (prompt, name) = match (english, history) {
-        (true, true) => ("Export event history", "bitnet-events.json"),
-        (false, true) => ("导出日志", "bitnet-events.json"),
+        (true, true) => ("Export all events", "bitnet-events.json"),
+        (false, true) => ("导出全部事件", "bitnet-events.json"),
         (true, false) => ("Export settings", "bitnet-settings.json"),
         (false, false) => ("导出设置", "bitnet-settings.json"),
     };

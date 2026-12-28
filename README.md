@@ -4,7 +4,7 @@
 
 **当前源码版本为 0.3.7。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
 
-*0.3.7 界面实验分支支持在连接看板和 320 × 262 紧凑面板之间切换。详见[桌面布局](docs/dev/UI-030-LAYOUT.md)。*
+桌面端可在六面板看板与 320 × 262 紧凑窗口之间切换。在「网络检测」中点击「浏览器」右侧的状态徽标，可查看本机代理与安全 DNS 配置。详见[桌面布局](docs/dev/UI-030-LAYOUT.md)。
 
 公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
 
@@ -21,15 +21,15 @@ BitNet 面向北京理工大学校园网，负责账号认证、连接监测和�
 | 目标平台 | 发行配置 | 定位 |
 | --- | --- | --- |
 | Windows 7 / 8 / 8.1 | — | ❌ 放弃 |
-| Windows 10 x86 | Full | 🆗 兼容（未原生验证） |
+| Windows 10 x86 | Full | 🆗 CI 覆盖 WoW64，32 位系统待验 |
 | Windows 10 / 11 x64 | Full | ✅ 正式 |
-| Windows 11 ARM64 | Full | ✅ 正式目标（未原生验证） |
+| Windows 11 ARM64 | Full | ✅ 原生运行器通过引擎与 CLI 模拟测试，桌面安装待验 |
 | Ubuntu 18.04 / 20.04 amd64 | Lite | ⚠️ 个人模式开发候选。系统服务另有开发 DEB |
 | Ubuntu 22.04+ / Debian 12+ | Full | ✅ 正式 |
 | Debian 11、RHEL / Rocky 9 | Lite | ⚠️ 兼容 |
 | Debian 12 i386 | Lite | ⚠️ 个人模式开发候选，CI 覆盖 Debian 12 和 Ubuntu 18.04 的 32 位 ABI |
-| macOS 13+ | Full | ✅ 正式目标（未原生验证） |
-| macOS 11 / 12 | Full | ⚠️ 未测试，不保证 |
+| macOS 13+ | Full | ✅ Intel 和 Apple Silicon 构建通过，桌面安装待验 |
+| macOS 11 / 12 | Full | ⚠️ 兼容性待验证 |
 
 Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。Full 增加 GUI 与托盘。Linux 深入验证进度见 [实现与验收状态](docs/dev/STATUS.md)，平台矩阵见 [平台与发行对照](docs/dev/PLATFORM-PARITY.md)。
 
@@ -43,7 +43,7 @@ Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。
 
 1. **连接可靠性**：先做隧道环境的只读出口推荐，再按接口与已确认网络保存状态；区分有线门户、`BIT-web`、系统认证的 `BIT-mobile` 与普通网络；出口、认证与外网可用性分别判断。
 2. **日常操作与平台覆盖**：继续完善 Linux 与 macOS 的桌面体验，增加可选实时网速，保留独立后台部署方式。
-3. **安装和发行**：配置生产签名并发布 Releases；Pages 可提供签名更新清单，R2 可提供包直链，部署选型取决于维护成本与下载可达性。
+3. **安装和发行**。在隔离环境验证跨版本升级和回退，评估签名更新清单的托管方式与安装包下载可达性。
 4. **本地排障**：三平台同批提供按需诊断、可读摘要与加密报告。
 
 认证协议与同类功能的上游跟进对象是 [BITERNET](https://github.com/bitoolkit/biternet)。

@@ -25,14 +25,22 @@ const ENGINE_LOG_FILES: [&str; 5] = [
     "engine.4.jsonl",
 ];
 
+mod traffic_switch;
+
 enum Vault {
     Real(CredentialStore),
     Simulation,
 }
 #[derive(Clone, Copy)]
-enum AccountActivation {
+enum AccountActivation<'a> {
     Verify,
-    Switch { confirmed: bool },
+    Switch {
+        confirmed: bool,
+    },
+    Traffic {
+        from: &'a str,
+        binding: &'a NetworkBinding,
+    },
 }
 pub struct Engine {
     snapshot: Snapshot,
@@ -50,6 +58,7 @@ pub struct Engine {
     ipv6_observe_until: Option<Instant>,
     ipv6_local_sampled_at: Option<Instant>,
     failed_credential: Option<String>,
+    temporary_login: Option<(String, String)>,
     publish: watch::Sender<Snapshot>,
     simulation_session: GatewaySession,
     stopping: bool,
@@ -89,6 +98,7 @@ impl Engine {
         snapshot.capabilities.push("enable_automatic".into());
         snapshot.capabilities.push("verify_account".into());
         snapshot.capabilities.push("switch_account".into());
+        snapshot.capabilities.push("traffic_switch".into());
         snapshot.capabilities.push("login_once".into());
         snapshot.capabilities.push("network_permissions".into());
         snapshot.capabilities.push("clear_logs".into());
@@ -143,6 +153,7 @@ impl Engine {
             ipv6_observe_until: None,
             ipv6_local_sampled_at: None,
             failed_credential: None,
+            temporary_login: None,
             publish,
             simulation_session: GatewaySession {
                 auth: AuthState::Unauthenticated,
@@ -583,13 +594,20 @@ impl Engine {
         Ok(())
     }
     pub async fn check(&mut self, allow_login: bool) -> Result<(), AppError> {
-        self.check_network(allow_login, false).await
+        // An interactive check can be cancelled by its caller. Let the daemon
+        // own a fresh check and the complete logout / restore transaction.
+        if self.check_network(allow_login, false).await?
+            && self.traffic_pair(&self.snapshot.session).is_some()
+        {
+            self.next_check = 0;
+        }
+        Ok(())
     }
     async fn check_network(
         &mut self,
         allow_login: bool,
         explicit_login: bool,
-    ) -> Result<(), AppError> {
+    ) -> Result<bool, AppError> {
         if !self.simulation {
             self.snapshot.service = bitnet_platform::service::status();
         }
@@ -597,7 +615,7 @@ impl Engine {
         self.refresh_network().await?;
         if self.snapshot.active_binding.is_none() {
             self.emit();
-            return Ok(());
+            return Ok(false);
         }
         let system_authentication = uses_system_authentication(&self.snapshot);
         if system_authentication
@@ -627,7 +645,7 @@ impl Engine {
                 self.snapshot.last_error = None;
             }
             self.emit();
-            return Ok(());
+            return Ok(false);
         }
         self.snapshot.state = EngineState::Checking;
         self.emit();
@@ -691,8 +709,54 @@ impl Engine {
                 &details,
             );
         }
-        self.reconcile_auth(allow_login).await
+        let online = self.snapshot.session.auth == AuthState::Authenticated;
+        if self.snapshot.session.auth == AuthState::Unauthenticated
+            || (online
+                && self
+                    .temporary_login
+                    .as_ref()
+                    .is_some_and(|(network, user)| {
+                        network_fingerprint(&self.snapshot).as_ref() != Some(network)
+                            || self
+                                .snapshot
+                                .session
+                                .username
+                                .as_ref()
+                                .is_some_and(|current| current != user)
+                    }))
+        {
+            self.temporary_login = None;
+        }
+        self.reconcile_auth(allow_login).await?;
+        // Only act on a fresh authenticated gateway sample, never cached
+        // history, a health probe, or the side effects of signing in.
+        Ok(online && allow_login)
     }
+
+    async fn periodic_check(
+        &mut self,
+        event: Option<&mut watch::Receiver<u64>>,
+    ) -> Result<(), AppError> {
+        let sampled = if let Some(event) = event {
+            tokio::select! {
+                biased;
+                _ = event.changed() => {
+                    self.next_check = now_secs() + 2;
+                    return Ok(());
+                }
+                result = self.check_network(true, false) => result?,
+            }
+        } else {
+            self.check_network(true, false).await?
+        };
+        // Once a switch starts, its own network watcher handles recovery.
+        // Dropping the future here could leave verification_hold set.
+        if sampled && !service::is_stopping() {
+            self.check_traffic_switch().await;
+        }
+        Ok(())
+    }
+
     async fn enable_automatic(&mut self, expected_network: &str) -> Result<(), AppError> {
         self.check(false).await?;
         if uses_system_authentication(&self.snapshot) {
@@ -848,6 +912,7 @@ impl Engine {
         };
         match result {
             Ok(session) => {
+                self.temporary_login = None;
                 self.snapshot.session = session;
                 self.observe_online();
                 self.snapshot.state = EngineState::Online;
@@ -1019,6 +1084,7 @@ impl Engine {
         self.snapshot.last_success_at = Some(now_secs());
         self.snapshot.last_error = None;
         self.reconcile_auth(false).await?;
+        self.temporary_login = Some((expected_network.to_owned(), candidate.username));
         self.event("login_success", "仅本次登录成功", None, None);
         Ok(())
     }
@@ -1027,7 +1093,7 @@ impl Engine {
         &mut self,
         candidate: AccountSecret,
         expected_network: &str,
-        activation: AccountActivation,
+        activation: AccountActivation<'_>,
     ) -> Result<(), AppError> {
         validate_account_id(&candidate.id)?;
         GatewayClient::validate_credentials(&candidate.username, candidate.password.expose())
@@ -1068,11 +1134,28 @@ impl Engine {
         }
         self.verification_binding(expected_network, Some(&binding))
             .await?;
+        if let AccountActivation::Traffic {
+            from,
+            binding: expected,
+        } = activation
+        {
+            // Re-evaluate both identity and quota immediately before logout.
+            // A reset or a concurrent session change invalidates the first sample.
+            if &binding != expected
+                || service::is_stopping()
+                || self.traffic_pair(&original) != Some((from, candidate.id.as_str()))
+            {
+                self.snapshot.session = original;
+                self.next_check = 0;
+                return Ok(());
+            }
+        }
         if let AccountActivation::Switch { confirmed } = activation {
             if original.auth == AuthState::Authenticated
                 && original.username.as_deref() == Some(&candidate.username)
             {
                 self.select_saved_account(&candidate.id)?;
+                self.temporary_login = None;
                 self.snapshot.session = original;
                 self.snapshot.verification_hold = false;
                 self.snapshot.last_error = None;
@@ -1105,6 +1188,27 @@ impl Engine {
             .next()
             .filter(|_| previous_accounts.next().is_none())
             .cloned();
+        if let AccountActivation::Traffic { from, .. } = activation {
+            let accounts = stored_accounts.as_deref().unwrap_or(&self.accounts);
+            let unchanged = |saved: &AccountSecret| {
+                accounts.iter().any(|a| {
+                    a.id == saved.id
+                        && a.username == saved.username
+                        && a.password.expose() == saved.password.expose()
+                }) && !accounts
+                    .iter()
+                    .any(|a| a.id != saved.id && a.username == saved.username)
+            };
+            if previous.as_ref().is_none_or(|a| a.id != from)
+                || !self.traffic_account(from).is_some_and(unchanged)
+                || !unchanged(&candidate)
+            {
+                return Err(AppError::new(
+                    ErrorCode::CredentialsUnavailable,
+                    "账号凭据已变化，已保留当前会话",
+                ));
+            }
+        }
         drop(stored_accounts);
         let was_held = self.snapshot.verification_hold;
         self.snapshot.verification_hold = true;
@@ -1155,6 +1259,7 @@ impl Engine {
                 let operation = match activation {
                     AccountActivation::Verify => "账号验证失败，凭据未保存",
                     AccountActivation::Switch { .. } => "账号切换失败",
+                    AccountActivation::Traffic { .. } => "流量自动切换失败",
                 };
                 let error = AppError::new(
                     error.code,
@@ -1175,7 +1280,9 @@ impl Engine {
         self.next_check = 0;
         let save = match activation {
             AccountActivation::Verify => self.save_verified_account(candidate),
-            AccountActivation::Switch { .. } => self.select_saved_account(&candidate.id),
+            AccountActivation::Switch { .. } | AccountActivation::Traffic { .. } => {
+                self.select_saved_account(&candidate.id)
+            }
         };
         if let Err(error) = save {
             self.snapshot.last_error = Some(error.clone());
@@ -1183,12 +1290,14 @@ impl Engine {
             return Err(error);
         }
         self.snapshot.verification_hold = false;
+        self.temporary_login = None;
         self.snapshot.last_error = None;
         self.event(
             "login_success",
             match activation {
                 AccountActivation::Verify => "新凭据登录成功并已复核",
                 AccountActivation::Switch { .. } => "已切换账号并确认登录",
+                AccountActivation::Traffic { .. } => "网关用量达到阈值，已按顺序切换并确认登录",
             },
             self.snapshot.settings.selected_account.as_deref(),
             Some(started.elapsed().as_millis() as u64),
@@ -1328,6 +1437,7 @@ impl Engine {
 
     fn save_verified_account(&mut self, candidate: AccountSecret) -> Result<(), AppError> {
         let id = candidate.id.clone();
+        self.detach_traffic_identity(&id, Some(&candidate.username))?;
         let mut settings = self.snapshot.settings.clone();
         settings.selected_account = Some(id.clone());
         settings.blocked_accounts.retain(|blocked| blocked != &id);
@@ -1739,6 +1849,7 @@ impl Engine {
                 if accounts.len() >= 32 {
                     return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账号"));
                 }
+                self.detach_traffic_identity(&id, Some(&username))?;
                 accounts.push(AccountSecret {
                     id: id.clone(),
                     username,
@@ -1780,6 +1891,7 @@ impl Engine {
                 .await?;
             }
             Command::AccountDelete { id } => {
+                self.detach_traffic_identity(&id, None)?;
                 let accounts = self
                     .accounts
                     .iter()
@@ -1790,8 +1902,8 @@ impl Engine {
                 self.accounts = accounts;
                 if self.snapshot.settings.selected_account.as_ref() == Some(&id) {
                     self.snapshot.settings.selected_account = None;
-                    self.persist()?;
                 }
+                self.persist()?;
                 self.account_metadata();
                 self.event(
                     "account_deleted",
@@ -1808,6 +1920,13 @@ impl Engine {
                 self.persist()?;
                 self.failed_credential = None;
                 self.next_check = 0;
+            }
+            Command::SetTrafficSwitch {
+                rule,
+                expected_scope,
+                expected_revision,
+            } => {
+                self.set_traffic_switch(rule, expected_scope, expected_revision)?;
             }
             Command::SwitchAccount {
                 id,
@@ -1842,6 +1961,8 @@ impl Engine {
                 mut settings,
                 expected_revision,
             } => {
+                // The authority to end an online session is local to this engine.
+                settings.traffic_switch = self.snapshot.settings.traffic_switch.clone();
                 settings.validate()?;
                 if expected_revision != self.snapshot.settings.revision {
                     return Err(AppError::new(
@@ -1979,6 +2100,7 @@ impl Engine {
             Command::ExportSettings => {
                 let mut portable = self.snapshot.settings.clone();
                 portable.network_permissions.clear();
+                portable.traffic_switch = None;
                 return Ok(ReplyData::Settings(Box::new(portable)));
             }
             Command::Shutdown => {
@@ -2550,6 +2672,24 @@ pub fn resolve_account(
     settings: &Settings,
     interface: Option<&NetworkInterface>,
 ) -> Result<Option<String>, AppError> {
+    resolve_account_with_fallback(settings, interface, settings.selected_account.as_ref())
+}
+
+pub fn traffic_network_restricted(s: &Snapshot) -> bool {
+    let interface = active_interface(s);
+    uses_system_authentication(s)
+        || ignored_network(&s.settings, interface)
+        || !matches!(
+            resolve_account_with_fallback(&s.settings, interface, None),
+            Ok(None)
+        )
+}
+
+fn resolve_account_with_fallback(
+    settings: &Settings,
+    interface: Option<&NetworkInterface>,
+    fallback: Option<&String>,
+) -> Result<Option<String>, AppError> {
     let mut matching = settings
         .rules
         .iter()
@@ -2585,7 +2725,7 @@ pub fn resolve_account(
             return Ok(first.account_id.clone());
         }
     }
-    Ok(settings.selected_account.clone())
+    Ok(fallback.cloned())
 }
 
 fn ignored_network(settings: &Settings, interface: Option<&NetworkInterface>) -> bool {
@@ -2776,7 +2916,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 last_tick=current;
                 if engine.next_check<=now_secs(){
                     let mut event=changes.receiver.clone();event.borrow_and_update();
-                    let result=if network_events_open&&!simulation{tokio::select!{result=engine.check(true)=>result,_=event.changed()=>{engine.next_check=now_secs()+2;Ok(())}}}else{engine.check(true).await};
+                    let result=engine.periodic_check((network_events_open && !simulation).then_some(&mut event)).await;
                     if service::is_stopping() { break; }
                     if let Err(e)=result{engine.set_error(e);engine.emit();}
                 }
@@ -3085,6 +3225,273 @@ mod tests {
         engine.apply_health_result(second.context, second.task.await.unwrap());
         assert!(engine.next_health > now_secs());
         assert!(engine.last_health_finished.unwrap().elapsed() < Duration::from_secs(10));
+    }
+
+    fn traffic_rule() -> TrafficSwitch {
+        TrafficSwitch {
+            order: ["demo", "b", "c"].into_iter().map(String::from).collect(),
+            ..Default::default()
+        }
+    }
+
+    async fn traffic_fixture(name: &str) -> (Engine, AppPaths) {
+        let (mut e, paths) = isolated(name);
+        e.snapshot.settings.selected_account = Some("demo".into());
+        for id in ["b", "c"] {
+            e.execute(
+                Command::AccountPut {
+                    id: id.into(),
+                    username: format!("student-{id}"),
+                    password: Secret::new("simulation-only"),
+                },
+                &owner(),
+            )
+            .await
+            .unwrap();
+        }
+        e.execute(Command::Resume, &owner()).await.unwrap();
+        e.execute(
+            Command::SetTrafficSwitch {
+                rule: Some(traffic_rule()),
+                expected_scope: Scope::User,
+                expected_revision: e.snapshot.settings.revision,
+            },
+            &owner(),
+        )
+        .await
+        .unwrap();
+        (e, paths)
+    }
+
+    #[tokio::test]
+    async fn traffic_only_uses_current_gateway_bytes_and_stops_at_last_account() {
+        let (mut e, paths) = traffic_fixture("traffic-order").await;
+        let limit = 500_u64 << 30;
+        assert_eq!(traffic_rule().limit_bytes(), limit);
+        for bytes in [None, Some(0), Some(limit - 1)] {
+            e.snapshot.session.bytes_used = Some(u64::MAX);
+            e.simulation_session.bytes_used = bytes;
+            e.periodic_check(None).await.unwrap();
+            assert_eq!(e.snapshot.session.bytes_used, bytes);
+            assert_eq!(e.snapshot.session.username.as_deref(), Some("demo"));
+        }
+        e.simulation_session.bytes_used = Some(limit);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.snapshot.session.username.as_deref(), Some("student-b"));
+        assert_eq!(
+            persistence::read_settings(&paths.config_file)
+                .unwrap()
+                .selected_account
+                .as_deref(),
+            Some("b")
+        );
+        e.simulation_session.bytes_used = Some(0);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.snapshot.session.username.as_deref(), Some("student-b"));
+        e.simulation_session.bytes_used = Some(limit + 1);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.snapshot.session.username.as_deref(), Some("student-c"));
+        e.simulation_session.bytes_used = Some(u64::MAX);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.snapshot.session.bytes_used, Some(u64::MAX));
+        assert_eq!(e.snapshot.settings.selected_account.as_deref(), Some("c"));
+        assert!(!e.snapshot.verification_hold);
+    }
+
+    #[tokio::test]
+    async fn traffic_rechecks_before_logout_and_skips_cancelled_samples() {
+        let (mut e, _) = traffic_fixture("traffic-recheck").await;
+        e.snapshot.session.bytes_used = Some(500_u64 << 30);
+        e.simulation_session.bytes_used = Some(0);
+        assert_eq!(e.traffic_pair(&e.snapshot.session), Some(("demo", "b")));
+        e.check_traffic_switch().await;
+        assert_eq!(e.snapshot.session.bytes_used, Some(0));
+        assert_eq!(e.snapshot.session.username.as_deref(), Some("demo"));
+        e.simulation_session.bytes_used = Some(u64::MAX);
+        let (tx, mut rx) = watch::channel(0);
+        tx.send(1).unwrap();
+        e.periodic_check(Some(&mut rx)).await.unwrap();
+        assert_eq!(e.snapshot.session.bytes_used, Some(0));
+        assert!(!e.snapshot.verification_hold);
+        e.snapshot.session.bytes_used = Some(u64::MAX);
+        e.simulation_session.username = Some("external".into());
+        e.check_traffic_switch().await;
+        assert_eq!(e.simulation_session.username.as_deref(), Some("external"));
+        assert_eq!(
+            e.snapshot.settings.selected_account.as_deref(),
+            Some("demo")
+        );
+    }
+
+    #[tokio::test]
+    async fn traffic_protects_ambiguous_temporary_and_restricted_sessions() {
+        let (mut e, _) = traffic_fixture("traffic-guard").await;
+        let mut sample = e.simulation_session.clone();
+        sample.bytes_used = Some(u64::MAX);
+        assert!(e.traffic_pair(&sample).is_some());
+        e.temporary_login = Some((network_fingerprint(&e.snapshot).unwrap(), "demo".into()));
+        assert!(e.traffic_pair(&sample).is_none());
+        e.temporary_login = None;
+        e.snapshot.verification_hold = true;
+        assert!(e.traffic_pair(&sample).is_none());
+        e.snapshot.verification_hold = false;
+        e.snapshot.settings.paused = true;
+        assert!(e.traffic_pair(&sample).is_none());
+        e.snapshot.settings.paused = false;
+        e.snapshot.settings.automatic = false;
+        assert!(e.traffic_pair(&sample).is_none());
+        e.snapshot.settings.automatic = true;
+        e.snapshot.network_trusted = false;
+        assert!(e.traffic_pair(&sample).is_none());
+        e.snapshot.network_trusted = true;
+        e.snapshot.settings.rules.push(NetworkRule {
+            id: "fixed".into(),
+            name: "fixed".into(),
+            interface_id: None,
+            ssid: None,
+            gateway: None,
+            account_id: Some("demo".into()),
+            ignore: false,
+            priority: 1,
+        });
+        assert!(e.traffic_pair(&sample).is_none());
+        e.snapshot.settings.rules.clear();
+        sample.auth = AuthState::Unknown;
+        assert!(e.traffic_pair(&sample).is_none());
+        sample.auth = AuthState::Authenticated;
+        e.accounts.push(AccountSecret {
+            id: "alias".into(),
+            username: "demo".into(),
+            password: Secret::new("simulation-only"),
+        });
+        assert!(e.traffic_pair(&sample).is_none());
+        e.accounts.pop();
+        sample.username = None;
+        assert!(e.traffic_pair(&sample).is_none());
+    }
+
+    #[tokio::test]
+    async fn traffic_restores_before_skipping_failed_credentials_on_next_sample() {
+        let (mut e, _) = traffic_fixture("traffic-fallback").await;
+        e.accounts
+            .iter_mut()
+            .find(|a| a.id == "b")
+            .unwrap()
+            .password = Secret::new("wrong");
+        e.simulation_session.bytes_used = Some(u64::MAX);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.simulation_session.username.as_deref(), Some("demo"));
+        assert_eq!(e.snapshot.settings.blocked_accounts, ["b"]);
+        assert!(!e.snapshot.verification_hold);
+        e.simulation_session.bytes_used = Some(u64::MAX);
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.simulation_session.username.as_deref(), Some("student-c"));
+    }
+
+    #[tokio::test]
+    async fn traffic_rule_is_local_revision_checked_and_persistent() {
+        let (mut e, paths) = traffic_fixture("traffic-persist").await;
+        let saved = || {
+            persistence::read_settings(&paths.config_file)
+                .unwrap()
+                .traffic_switch
+        };
+        assert_eq!(saved(), Some(traffic_rule()));
+        let rev = e.snapshot.settings.revision;
+        assert!(e.set_traffic_switch(None, Scope::System, rev).is_err());
+        assert!(e.set_traffic_switch(None, Scope::User, rev - 1).is_err());
+        for order in [vec!["b"], vec!["b", "b"], vec!["b", "absent"]] {
+            let rule = TrafficSwitch {
+                order: order.into_iter().map(String::from).collect(),
+                ..traffic_rule()
+            };
+            assert!(e.set_traffic_switch(Some(rule), Scope::User, rev).is_err());
+        }
+        assert!(e
+            .set_traffic_switch(
+                Some(TrafficSwitch {
+                    limit_gib: 0,
+                    ..traffic_rule()
+                }),
+                Scope::User,
+                rev
+            )
+            .is_err());
+        let ReplyData::Settings(portable) =
+            e.execute(Command::ExportSettings, &owner()).await.unwrap()
+        else {
+            panic!()
+        };
+        assert!(portable.traffic_switch.is_none());
+        e.execute(
+            Command::SettingsPut {
+                settings: *portable,
+                expected_revision: rev,
+            },
+            &owner(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved(), Some(traffic_rule()));
+        e.execute(Command::AccountDelete { id: "c".into() }, &owner())
+            .await
+            .unwrap();
+        assert_eq!(saved().unwrap().order, ["demo", "b"]);
+        e.execute(
+            Command::AccountPut {
+                id: "b".into(),
+                username: "different".into(),
+                password: Secret::new("simulation-only"),
+            },
+            &owner(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved(), None);
+        e.set_traffic_switch(
+            Some(TrafficSwitch::default()),
+            Scope::User,
+            e.snapshot.settings.revision,
+        )
+        .unwrap();
+        assert_eq!(saved(), Some(TrafficSwitch::default()));
+        drop(e);
+        let (tx, _) = watch::channel(Snapshot::new(Scope::User));
+        let mut e = Engine::open_in(Scope::User, true, tx, paths.clone()).unwrap();
+        assert_eq!(
+            e.snapshot.settings.traffic_switch,
+            Some(TrafficSwitch::default())
+        );
+        e.set_traffic_switch(None, Scope::User, e.snapshot.settings.revision)
+            .unwrap();
+        assert_eq!(saved(), None);
+        assert!(!std::fs::read_to_string(&paths.config_file)
+            .unwrap()
+            .contains("traffic_switch"));
+    }
+
+    #[tokio::test]
+    async fn traffic_rejects_credential_replacement_if_revocation_cannot_be_saved() {
+        let (mut e, paths) = traffic_fixture("traffic-storage").await;
+        e.paths.config_file = paths.data_dir.clone();
+        let result = e
+            .execute(
+                Command::AccountPut {
+                    id: "b".into(),
+                    username: "replacement".into(),
+                    password: Secret::new("simulation-only"),
+                },
+                &owner(),
+            )
+            .await;
+        assert!(result.is_err());
+        assert_eq!(e.traffic_account("b").unwrap().username, "student-b");
+        assert_eq!(
+            persistence::read_settings(&paths.config_file)
+                .unwrap()
+                .traffic_switch,
+            Some(traffic_rule())
+        );
     }
 
     fn saved_switch(engine: &Engine, id: &str, confirmed: bool) -> Command {

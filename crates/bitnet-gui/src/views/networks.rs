@@ -404,6 +404,16 @@ impl App {
 
         let editable = self.snapshot_current && !self.busy;
         let mut content = column![].spacing(d.card.gap);
+        if snapshot.settings.interface_id.is_some() {
+            content = content.push(
+                button(
+                    text(self.t("恢复自动选择网卡", "Use automatic adapter selection"))
+                        .size(d.typography.meta),
+                )
+                .on_press_maybe(editable.then_some(Message::InterfaceSelected(None)))
+                .style(design::bare_button),
+            );
+        }
         if self.enabling_automatic {
             let ready = editable
                 && selected_binding(snapshot).is_some()

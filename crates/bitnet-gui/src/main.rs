@@ -7,6 +7,8 @@ fn animation_snapshot() -> Option<Duration> {
     None
 }
 mod gui_preferences;
+mod traffic;
+use traffic::TrafficDraft;
 mod ipv6_repair;
 mod settings_actions;
 mod tray;
@@ -549,6 +551,11 @@ enum Message {
     CopyIp(String),
     AddressCopied(bool),
     CopyVersions,
+    TrafficOpen(bool),
+    TrafficLimit(String),
+    TrafficMove(usize, i8),
+    TrafficInclude(String),
+    TrafficSave(bool),
     VersionsCopied(bool),
     Usage,
     Turn(u8),
@@ -885,6 +892,9 @@ struct App {
     network_section: NetworkSection,
     health_detail: Option<HealthDetail>,
     browser_detection_open: bool,
+    version_clicks: Option<(Instant, u8)>,
+    traffic_editor: Option<TrafficDraft>,
+    traffic_pending: bool,
     browser_detection_scan: BrowserDetectionScan,
     native_service: Option<bitnet_core::ServiceStatus>,
     network_offset: usize,
@@ -973,6 +983,9 @@ impl App {
             network_section: NetworkSection::Adapters,
             health_detail: None,
             browser_detection_open: false,
+            version_clicks: None,
+            traffic_editor: None,
+            traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             network_offset: 0,
@@ -1499,6 +1512,7 @@ impl App {
                 && self.settings_actions.update_install.is_none()
                 && self.health_detail.is_none()
                 && !self.browser_detection_open
+                && self.traffic_editor.is_none()
                 && self.quick_login.is_none()
         })
     }
@@ -1598,6 +1612,7 @@ impl App {
             || self.settings_actions.ipv6_editor.is_some()
             || !self.import_content.text().trim().is_empty()
             || !self.profile_name.trim().is_empty()
+            || self.traffic_editor.is_some()
             || self.network_section == NetworkSection::RuleEditor
     }
     fn reset_scope_inputs(&mut self) {
@@ -1630,6 +1645,9 @@ impl App {
         self.health_detail = None;
         self.network_offset = 0;
         self.settings_actions.reset_scope();
+        self.version_clicks = None;
+        self.traffic_pending = false;
+        self.traffic_editor = None;
         self.draft = SettingsDraft::new(Settings::default());
         self.number_edit = None;
         self.settings_due = false;
@@ -1890,10 +1908,13 @@ impl App {
     }
 
     fn is_current_account(&self, id: &str) -> bool {
-        self.snapshot
-            .as_ref()
-            .and_then(|snapshot| snapshot.settings.selected_account.as_deref())
-            == Some(id)
+        self.snapshot.as_ref().is_some_and(|s| {
+            s.settings.selected_account.as_deref() == Some(id)
+                || (s.session.auth == AuthState::Authenticated
+                    && s.accounts
+                        .iter()
+                        .any(|a| a.id == id && s.session.username.as_ref() == Some(&a.username)))
+        })
     }
 
     fn validated_targets(&self) -> Result<Settings, AppError> {
@@ -2061,7 +2082,36 @@ impl App {
                 );
                 Task::none()
             }
+            Message::TrafficOpen(open) => self.open_traffic(open),
+            Message::TrafficLimit(limit) => {
+                if let Some(editor) = &mut self.traffic_editor {
+                    if limit.len() <= 10 && limit.bytes().all(|c| c.is_ascii_digit()) {
+                        editor.limit = limit;
+                    }
+                }
+                Task::none()
+            }
+            Message::TrafficMove(index, delta) => {
+                if let Some(editor) = &mut self.traffic_editor {
+                    editor.move_account(index, delta);
+                }
+                Task::none()
+            }
+            Message::TrafficInclude(id) => {
+                if let Some(editor) = &mut self.traffic_editor {
+                    if editor.order.contains(&id) {
+                        editor.order.retain(|a| *a != id);
+                    } else {
+                        editor.order.push(id);
+                    }
+                }
+                Task::none()
+            }
+            Message::TrafficSave(enable) => self.save_traffic(enable),
             Message::CopyVersions => {
+                if self.version_click(Instant::now()) {
+                    return self.reveal_traffic();
+                }
                 let engine = self
                     .snapshot
                     .as_ref()
@@ -2347,6 +2397,7 @@ impl App {
             }
             Message::Completed(result) => {
                 self.busy = false;
+                let traffic_pending = std::mem::take(&mut self.traffic_pending);
                 let credential_request = self.credential_request.take();
                 let checked = std::mem::take(&mut self.pending_check);
                 let settings_write = self.pending_settings.take();
@@ -2382,9 +2433,22 @@ impl App {
                             self.draft.settings.blocked_accounts =
                                 snapshot.settings.blocked_accounts.clone();
                         }
-                        let (attention, message) = if credential_request
-                            .is_some_and(CredentialRequest::saves_account)
-                        {
+                        let (attention, message) = if traffic_pending {
+                            self.traffic_editor = None;
+                            (
+                                false,
+                                match &snapshot.settings.traffic_switch {
+                                    Some(r) if r.order.is_empty() => self.traffic_shortcut_hint(),
+                                    Some(_) => {
+                                        self.t("已保存自动切换规则", "Auto-switch rule saved")
+                                    }
+                                    None => self.t(
+                                        "自动切换已停用，入口已隐藏",
+                                        "Auto-switch disabled and hidden",
+                                    ),
+                                },
+                            )
+                        } else if credential_request.is_some_and(CredentialRequest::saves_account) {
                             if credential_request == Some(CredentialRequest::VerifyQuickLogin) {
                                 self.quick_login = None;
                             } else {
@@ -2940,6 +3004,9 @@ impl App {
             Message::Escape => {
                 if self.confirmation.is_some() {
                     return self.update(Message::Cancel);
+                }
+                if self.traffic_editor.is_some() {
+                    return self.update(Message::TrafficOpen(false));
                 }
                 if self.browser_detection_open {
                     return self.update(Message::BrowserDetectionOpen(false));
@@ -3868,6 +3935,9 @@ mod tests {
             network_offset: 0,
             health_detail: None,
             browser_detection_open: false,
+            version_clicks: None,
+            traffic_editor: None,
+            traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
             notice: None,
@@ -3903,6 +3973,96 @@ mod tests {
             trust_offset: 0,
         }
     }
+    #[test]
+    fn traffic_unlock_requires_five_close_clicks_and_a_capable_engine() {
+        let mut app = fixture();
+        let start = Instant::now();
+        for _ in 0..4 {
+            assert!(!app.version_click(start));
+        }
+        assert!(!app.version_click(start + Duration::from_secs(4)));
+        app.version_clicks = None;
+        for _ in 0..5 {
+            let _ = app.update(Message::CopyVersions);
+        }
+        assert!(!app.traffic_pending);
+        app.snapshot
+            .as_mut()
+            .unwrap()
+            .capabilities
+            .push("traffic_switch".into());
+        for _ in 0..4 {
+            let _ = app.update(Message::CopyVersions);
+            assert!(!app.traffic_pending);
+        }
+        let _ = app.update(Message::CopyVersions);
+        assert!(app.traffic_pending);
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .settings
+            .traffic_switch
+            .is_none());
+        let mut reply = app.snapshot.clone().unwrap();
+        reply.settings.traffic_switch = Some(Default::default());
+        reply.settings.revision += 1;
+        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        assert!(!app.traffic_pending);
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .settings
+            .traffic_switch
+            .as_ref()
+            .unwrap()
+            .order
+            .is_empty());
+    }
+
+    #[test]
+    fn traffic_editor_reopens_from_engine_orders_validates_and_hides() {
+        let mut app = fixture();
+        let s = app.snapshot.as_mut().unwrap();
+        s.settings.traffic_switch = Some(Default::default());
+        let _ = app.update(Message::TrafficOpen(true));
+        let _ = app.update(Message::TrafficInclude("a".into()));
+        let _ = app.update(Message::TrafficSave(true));
+        assert!(!app.busy);
+        let _ = app.update(Message::TrafficInclude("b".into()));
+        let _ = app.update(Message::TrafficMove(1, -1));
+        let _ = app.update(Message::TrafficMove(0, -1));
+        let _ = app.update(Message::TrafficLimit("0".into()));
+        assert!(app.traffic_editor.as_ref().unwrap().rule().is_none());
+        let _ = app.update(Message::TrafficLimit("500".into()));
+        let rule = app.traffic_editor.as_ref().unwrap().rule().unwrap();
+        assert_eq!(rule.order, ["b", "a"]);
+        let mut app = fixture();
+        app.snapshot.as_mut().unwrap().settings.traffic_switch = Some(rule);
+        let _ = app.update(Message::TrafficOpen(true));
+        assert_eq!(app.traffic_editor.as_ref().unwrap().order, ["b", "a"]);
+        app.snapshot.as_mut().unwrap().settings.revision += 1;
+        let _ = app.update(Message::TrafficSave(false));
+        assert!(!app.busy);
+        let _ = app.update(Message::TrafficOpen(false));
+        let _ = app.update(Message::TrafficOpen(true));
+        let _ = app.update(Message::TrafficSave(false));
+        assert!(app.traffic_pending);
+        let mut reply = app.snapshot.clone().unwrap();
+        reply.settings.traffic_switch = None;
+        reply.settings.revision += 1;
+        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        assert!(app.traffic_editor.is_none());
+        assert!(app
+            .snapshot
+            .as_ref()
+            .unwrap()
+            .settings
+            .traffic_switch
+            .is_none());
+    }
+
     #[test]
     fn startup_intent_keeps_manual_and_automatic_visibility_separate() {
         let parse =

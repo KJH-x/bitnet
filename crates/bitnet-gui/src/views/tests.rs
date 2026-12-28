@@ -133,6 +133,83 @@ impl ControlRegions {
 }
 
 #[tokio::test]
+async fn selected_and_online_accounts_have_distinct_actions_and_delete_protection() {
+    let mut app = crate::tests::login_fixture();
+    let snapshot = app.snapshot.as_mut().unwrap();
+    snapshot.settings.selected_account = Some("first".into());
+    snapshot.session.auth = AuthState::Authenticated;
+    snapshot.session.username = Some("B".into());
+    for (id, username) in [("first", "A"), ("second", "B"), ("third", "C")] {
+        snapshot.accounts.push(AccountInfo {
+            id: id.into(),
+            username: username.into(),
+            has_password: true,
+        });
+    }
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        assert_eq!(app.saved_account_action(true), app.t("选用", "Select"));
+        assert_eq!(app.saved_account_action(false), app.t("切换", "Switch"));
+        for (id, username, protected) in [
+            ("first", "A", true),
+            ("second", "B", true),
+            ("third", "C", false),
+        ] {
+            let _ = app.update(Message::Ask(Confirmation::DeleteAccount {
+                id: id.into(),
+                unlock_at: None,
+            }));
+            let confirmation = app.confirmation.as_ref().unwrap();
+            assert_eq!(
+                app.delete_target(confirmation),
+                Some((app.t("账号", "Account"), username))
+            );
+            assert_eq!(confirmation.is_locked(), protected);
+        }
+    }
+    app.snapshot.as_mut().unwrap().session.auth = AuthState::Unauthenticated;
+    assert_eq!(app.saved_account_action(false), "Sign in");
+    assert!(!app.is_current_account("second"));
+}
+
+#[test]
+fn deleting_a_network_item_identifies_it_by_name() {
+    let mut app = crate::tests::fixture();
+    app.draft.settings.rules.push(bitnet_core::NetworkRule {
+        id: "rule-42".into(),
+        name: "Guest".into(),
+        interface_id: None,
+        ssid: Some("Guest".into()),
+        gateway: None,
+        account_id: None,
+        ignore: true,
+        priority: 5,
+    });
+    let settings = &mut app.snapshot.as_mut().unwrap().settings;
+    settings.profiles.push(bitnet_core::NetworkProfile {
+        id: "profile-42".into(),
+        name: "Lab".into(),
+        gateway: settings.gateway.clone(),
+        interface_id: None,
+        interface_ssid: None,
+        account_id: None,
+        rules: vec![],
+    });
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        assert_eq!(
+            app.delete_target(&Confirmation::DeleteRule("rule-42".into())),
+            Some((app.t("网络规则", "Rule"), "Guest"))
+        );
+        assert_eq!(
+            app.delete_target(&Confirmation::DeleteProfile("profile-42".into())),
+            Some((app.t("认证环境", "Profile"), "Lab"))
+        );
+        assert_eq!(app.delete_target(&Confirmation::Logout), None);
+    }
+}
+
+#[tokio::test]
 async fn dashboard_footer_and_compact_toolbar_fit_their_controls() {
     for bytes in [
         include_bytes!("../../assets/fonts/BitNetHanSansSC-Regular-3755.otf").as_slice(),
@@ -339,6 +416,7 @@ async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
         let ipv6 = bounds("IPv6");
         let browser = bounds(app.t("浏览器", "Browsers"));
         let count = bounds("2/2");
+        bounds(app.t("最近 24 小时统计", "Last 24 h statistics"));
         let ipv6_time = bounds("342 ms");
         let (_, badge) = output
             .labels
@@ -372,6 +450,13 @@ async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
         let size = Size::new(320., 262.);
         app.dashboard.size = Some(size);
         let output = inspect(app.shell(), size);
+        assert!(output.labels.iter().any(|(value, _)| {
+            value
+                == &format!(
+                    "{} · 0/1",
+                    app.t("未能完整读取配置", "No complete settings reads")
+                )
+        }));
         let (_, refresh) = output
             .labels
             .iter()
@@ -854,7 +939,16 @@ async fn render_client_surfaces() {
                 let (_, footer) = ui
                     .labels
                     .iter()
-                    .find(|(s, _)| s == app.t("诊断与修复", "Diagnose and repair"))
+                    .find(|(s, _)| {
+                        s == app.t(
+                            "诊断与修复",
+                            if app.compact_dashboard() {
+                                "Diagnose"
+                            } else {
+                                "Diagnose and repair"
+                            },
+                        )
+                    })
                     .expect("IPv6 diagnostic action");
                 assert!(
                     footer.height > 10. && footer.y + footer.height < size.height,
@@ -1195,7 +1289,7 @@ async fn log_export_actions_fit_on_settings_side() {
                 ]
             } else if page == Page::Logs {
                 [
-                    app.t("导出日志", "Export logs"),
+                    app.t("导出全部事件", "Export all events"),
                     app.t("打开日志文件夹", "Open log folder"),
                 ]
             } else {

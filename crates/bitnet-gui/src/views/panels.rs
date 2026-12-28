@@ -730,7 +730,11 @@ impl App {
                 .style(design::danger_outline)
             } else {
                 item(
-                    self.t("登录", "Sign in"),
+                    if selected.is_some() {
+                        self.t("用已存账号登录", "Use saved")
+                    } else {
+                        self.t("登录", "Sign in")
+                    },
                     enabled.then_some(if selected.is_some() {
                         Self::login_message(s)
                     } else {
@@ -969,9 +973,9 @@ impl App {
                 if states.iter().all(|v| **v == Health::Unknown) {
                     self.t("尚未检测", "Not checked").into()
                 } else if self.english() {
-                    format!("{passed}/3 passed")
+                    format!("Network {passed}/3 OK")
                 } else {
-                    format!("{passed} 项正常")
+                    format!("网络 {passed}/3 正常")
                 },
                 12.,
                 if passed == 3 {
@@ -1036,11 +1040,19 @@ impl App {
     fn account_panel<'a>(&'a self, s: &'a Snapshot) -> Panel<'a> {
         let mut body = column![].spacing(5);
         let mut accounts = s.accounts.iter().collect::<Vec<_>>();
-        accounts.sort_by_key(|a| Some(&a.id) != s.settings.selected_account.as_ref());
+        let online = |username: &str| {
+            s.session.auth == AuthState::Authenticated
+                && s.session.username.as_deref() == Some(username)
+        };
+        accounts.sort_by_key(|a| {
+            (
+                !online(&a.username),
+                Some(&a.id) != s.settings.selected_account.as_ref(),
+            )
+        });
         for a in accounts.into_iter().take(3) {
             let selected = Some(&a.id) == s.settings.selected_account.as_ref();
-            let active = s.session.auth == AuthState::Authenticated
-                && s.session.username.as_deref() == Some(&a.username);
+            let active = online(&a.username);
             let name = label(
                 &a.username,
                 13.,
@@ -1051,24 +1063,17 @@ impl App {
                 },
             )
             .width(Length::Fill);
-            let target = SavedAccountTarget::capture(s, &a.id);
+            let target = SavedAccountTarget::capture(s, &a.id)
+                .filter(|_| self.snapshot_current && !self.busy);
             let action: Panel =
                 if selected && (active || s.session.auth != AuthState::Authenticated) {
-                    container(label(
-                        if active {
-                            self.t("当前", "Current")
-                        } else {
-                            self.t("已选", "Selected")
-                        },
-                        12.,
-                        design::success,
-                    ))
-                    .padding([4, 8])
-                    .into()
+                    container(label(self.t("已选", "Selected"), 12., design::success))
+                        .padding([4, 8])
+                        .into()
                 } else {
                     item(
-                        self.t("切换", "Switch"),
-                        target.filter(|_| !self.busy).map(Message::SwitchAccount),
+                        self.saved_account_action(active),
+                        target.map(Message::SwitchAccount),
                         false,
                     )
                     .into()
@@ -1078,10 +1083,10 @@ impl App {
                     column![
                         name,
                         label(
-                            if selected {
-                                self.t("当前账号", "Current")
-                            } else if active {
+                            if active {
                                 self.t("已登录", "Online")
+                            } else if selected && s.session.auth == AuthState::Authenticated {
+                                self.t("已选", "Selected")
                             } else {
                                 self.t("已保存", "Saved")
                             },
@@ -1234,8 +1239,8 @@ impl App {
         if !self.supports_daily_statistics() {
             body = body.push(label(
                 self.t(
-                    "更新后台后可查看今日统计",
-                    "Update the engine for daily statistics",
+                    "更新后台后可查看最近 24 小时统计",
+                    "Update the engine for 24-hour statistics",
                 ),
                 12.,
                 design::muted,
@@ -1319,9 +1324,9 @@ impl App {
         .spacing(5);
         section(
             if self.dashboard.stats_read.failed && self.statistics.is_some() {
-                self.t("运行统计 · 更新延迟", "Statistics · Delayed")
+                self.t("最近 24 小时统计 · 更新延迟", "24 h statistics · Delayed")
             } else {
-                self.t("运行统计", "Statistics")
+                self.t("最近 24 小时统计", "Last 24 h statistics")
             },
             body.into(),
             actions.into(),

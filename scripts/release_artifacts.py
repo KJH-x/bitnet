@@ -23,6 +23,8 @@ SBOM = "sbom.cdx.json"
 RELEASE_KEY = ROOT / "docs/bitnet-release.minisign2.pub"
 CHECKSUMS = "SHA256SUMS"
 CHECKSUM_SIGNATURE = CHECKSUMS + ".minisig2"
+AUDIT = "INTERNAL-SHA256SUMS"
+AUDIT_METADATA = METADATA | {EVIDENCE, SBOM}
 
 
 def read_json(path):
@@ -292,12 +294,7 @@ def sign(args, source, public_path, secret_path):
 
 
 def published_names(version):
-    names = set()
-    for target in production_targets("final"):
-        names.update(target.assets(version))
-        for metadata in METADATA | {EVIDENCE, SBOM}:
-            names.add(f"BitNet-{version}-{target.id}-{metadata}")
-    return names
+    return {name for target in production_targets("final") for name in target.assets(version)}
 
 
 def checksums(files):
@@ -308,32 +305,42 @@ def checksum_comment(args):
     return f"BitNet {args.version} {args.revision} {CHECKSUMS}"
 
 
+def audit_comment(args):
+    return f"BitNet {args.version} {args.revision} run {args.run_id} {AUDIT}"
+
+
+def sign_manifest(path, files, comment, public_path, secret_path):
+    path.write_bytes(checksums(files).encode("ascii"))
+    run_minisign("-Sm", path, "-s", secret_path, "-x", path.with_name(path.name + ".minisig2"),
+                 "-t", comment)
+    verify_signature(path, public_path, comment, ".minisig2")
+
+
 def collect(args, source, public_path, secret_path):
     targets = production_targets("final")
     if {entry.name for entry in args.directory.iterdir()} != {target.id for target in targets}:
         raise ValueError("Incomplete signed target matrix")
     args.output.mkdir(parents=True)
+    args.audit.mkdir(parents=True)
     for target in targets:
         files = checked_files(args.directory / target.id, target, "final", args.version, stamped=True)
         if read_json(files[EVIDENCE]) != evidence_for(target, args, source, files):
             raise ValueError(f"{target.id}: signed artifact evidence mismatch")
-        for name, file in files.items():
-            if name in retained_signatures(target, "final", args.version):
-                continue
-            output = (f"BitNet-{args.version}-{target.id}-{name}"
-                      if name in METADATA | {EVIDENCE, SBOM} else name)
-            dest = args.output / output
+        for name in target.assets(args.version):
+            dest = args.output / name
             if dest.exists():
-                raise ValueError(f"Release asset name collision: {output}")
-            shutil.copyfile(file, dest)
+                raise ValueError(f"Release asset name collision: {name}")
+            shutil.copyfile(files[name], dest)
+        for name in AUDIT_METADATA:
+            shutil.copyfile(files[name], args.audit / f"{target.id}-{name}")
     files = files_at(args.output)
     if set(files) != published_names(args.version):
         raise ValueError("Wrong files in release directory")
-    digest_file = args.output / CHECKSUMS
-    digest_file.write_text(checksums(files), encoding="ascii", newline="\n")
-    run_minisign("-Sm", digest_file, "-s", secret_path, "-x", args.output / CHECKSUM_SIGNATURE,
-                 "-t", checksum_comment(args))
-    verify_signature(digest_file, public_path, checksum_comment(args), ".minisig2")
+    sign_manifest(args.output / CHECKSUMS, files, checksum_comment(args), public_path, secret_path)
+    # The internal signature binds all provenance to the exact public manifest and run.
+    records = files_at(args.audit)
+    records.update({name: args.output / name for name in (CHECKSUMS, CHECKSUM_SIGNATURE)})
+    sign_manifest(args.audit / AUDIT, records, audit_comment(args), public_path, secret_path)
 
 
 def verify_release(args, public_path):
@@ -342,10 +349,21 @@ def verify_release(args, public_path):
         raise ValueError("Wrong files in signed release")
     verify_signature(files.pop(CHECKSUMS), public_path, checksum_comment(args), ".minisig2")
     files.pop(CHECKSUM_SIGNATURE)
-    if (args.directory / CHECKSUMS).read_text(encoding="ascii") != checksums(files):
+    if (args.directory / CHECKSUMS).read_bytes() != checksums(files).encode("ascii"):
         raise ValueError("Release checksum file does not match the assets")
-    for target in production_targets("final"):
-        item = read_json(files[f"BitNet-{args.version}-{target.id}-{EVIDENCE}"])
+    records = files_at(args.audit)
+    targets = production_targets("final")
+    required = {f"{target.id}-{name}" for target in targets for name in AUDIT_METADATA}
+    if set(records) != required | {AUDIT, AUDIT + ".minisig2"}:
+        raise ValueError("Wrong files in internal release evidence")
+    manifest = records.pop(AUDIT)
+    records.pop(AUDIT + ".minisig2")
+    verify_signature(manifest, public_path, audit_comment(args), ".minisig2")
+    records.update({name: args.directory / name for name in (CHECKSUMS, CHECKSUM_SIGNATURE)})
+    if manifest.read_bytes() != checksums(records).encode("ascii"):
+        raise ValueError("Internal evidence does not match the signed release")
+    for target in targets:
+        item = read_json(records[f"{target.id}-{EVIDENCE}"])
         if any(item.get(name) != value for name, value in {
             "version": args.version, "target_id": target.id, "revision": args.revision,
             "run_id": args.run_id, "stage": "final",
@@ -362,10 +380,10 @@ def verify_uploaded(directory, inventory):
         uploaded[name] = digest
     files = files_at(directory)
     if uploaded.keys() != files.keys():
-        raise ValueError("GitHub draft asset names differ from the verified release")
+        raise ValueError("GitHub asset names differ from the verified release")
     for name, file in files.items():
         if uploaded[name] != "sha256:" + sha(file):
-            raise ValueError(f"GitHub draft asset digest differs: {name}")
+            raise ValueError(f"GitHub asset digest differs: {name}")
 
 
 def verify_development(args, source):
@@ -387,6 +405,7 @@ def main():
     parser.add_argument("action", choices=("public", "stamp", "sign", "collect", "verify", "verify-development"))
     parser.add_argument("--directory", type=Path, required=True)
     parser.add_argument("--output", type=Path)
+    parser.add_argument("--audit", type=Path, help="Separate internal evidence directory for collect/verify")
     parser.add_argument("--version")
     parser.add_argument("--stage", choices=("service", "clients", "final"), default="final")
     parser.add_argument("--target", choices=BY_ID)
@@ -423,6 +442,8 @@ def main():
             return
         if args.action != "verify" and not args.output:
             raise ValueError("Signing requires a new output directory")
+        if args.action in {"verify", "collect"} and not args.audit:
+            raise ValueError("Supply the separate --audit directory")
         with tempfile.TemporaryDirectory() as temporary:
             public_path = Path(temporary) / "release.pub"
             secret_path = Path(temporary) / "release.key"
