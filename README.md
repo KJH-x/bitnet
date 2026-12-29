@@ -1,4 +1,14 @@
-# BitNet
+<p align="center">
+  <img src="crates/bitnet-desktop/icons/bitnet.png" alt="BitNet 软件图标" width="112" height="112">
+</p>
+
+<h1 align="center">BitNet</h1>
+
+<p align="center">
+  <a href="https://github.com/KJH-x/bitnet/actions/workflows/build.yml"><img src="https://github.com/KJH-x/bitnet/actions/workflows/build.yml/badge.svg?branch=main" alt="Build and check"></a>
+  <a href="https://github.com/KJH-x/bitnet/commits/main"><img src="https://img.shields.io/github/last-commit/KJH-x/bitnet" alt="Last commit"></a>
+  <a href="https://github.com/KJH-x/bitnet/releases"><img src="https://img.shields.io/github/v/release/KJH-x/bitnet?include_prereleases&label=pre-release" alt="Pre-release"></a>
+</p>
 
 北京理工大学校园网认证与连接管理器。Rust 引擎为桌面界面、终端界面、命令行和系统后台提供同一套认证逻辑。
 
@@ -9,6 +19,35 @@
 公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
 
 Windows 安装器提供两种模式：**为所有人安装**（随系统后台运行，Windows 登录前即可连网，推荐）和**仅为自己安装**（登录 Windows 后才能连网，适合公用电脑）。安装后可在「后台服务」页改用另一种形态；安装、升级与静默参数见 [安装与维护](docs/INSTALL.md)。
+
+## 实机运行截图
+
+<table>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/readme/dashboard-light.png" alt="实机运行截图：展开看板（浅色主题）" width="100%">
+      <br>
+      <sub>展开看板 · 浅色主题</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/readme/dashboard-dark.png" alt="实机运行截图：展开看板（深色主题）" width="100%">
+      <br>
+      <sub>展开看板 · 深色主题</sub>
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <img src="docs/images/readme/compact-light.png" alt="实机运行截图：紧凑面板（浅色主题）" width="62%">
+      <br>
+      <sub>紧凑面板 · 浅色主题</sub>
+    </td>
+    <td align="center" width="50%">
+      <img src="docs/images/readme/service-dark.png" alt="实机运行截图：后台服务（深色主题）" width="62%">
+      <br>
+      <sub>后台服务 · 深色主题</sub>
+    </td>
+  </tr>
+</table>
 
 ## 项目定位
 
@@ -32,21 +71,6 @@ BitNet 面向北京理工大学校园网，负责账号认证、连接监测和�
 | macOS 11 / 12 | Full | ⚠️ 未测试，不保证 |
 
 Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。Full 增加 GUI 与托盘。Linux 深入验证进度见 [实现与验收状态](docs/dev/STATUS.md)，平台矩阵见 [平台与发行对照](docs/dev/PLATFORM-PARITY.md)。
-
-## 产品决策
-
-- **不做遥测**：连接恢复、重试与错误统计只留本机。问题反馈走用户主动导出的诊断包，软件内预览摘要，文件由用户手动提交。更新检查仅拉取发布清单和安装包，不附带账号、网卡、诊断结果或稳定设备标识。
-- **只做签名软件更新，不做远程控制或策略推送**：客户端主动拉取 HTTPS 清单，经内置公钥验证后检查版本、平台与安装范围，按本机设置提示或执行已开启的个人版自动更新；系统服务升级仍走本机管理员授权与安装链。账号切换、信任、出口、认证地址与系统设置都由本机操作控制。
-- **按需诊断**。本地报告展示各站点响应、耗时和选路，分享前请核对其中的地址和连接信息。诊断包的字段规划见 [加密诊断包计划](docs/dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md)。
-
-## 扩展方向
-
-1. **连接可靠性**：先做隧道环境的只读出口推荐，再按接口与已确认网络保存状态；区分有线门户、`BIT-web`、系统认证的 `BIT-mobile` 与普通网络；出口、认证与外网可用性分别判断。
-2. **日常操作与平台覆盖**：继续完善 Linux 与 macOS 的桌面体验，增加可选实时网速，保留独立后台部署方式。
-3. **安装和发行**：配置生产签名并发布 Releases；Pages 可提供签名更新清单，R2 可提供包直链，部署选型取决于维护成本与下载可达性。
-4. **本地排障**：三平台同批提供按需诊断、可读摘要与加密报告。
-
-认证协议与同类功能的上游跟进对象是 [BITERNET](https://github.com/bitoolkit/biternet)。
 
 ## 使用方式
 
@@ -80,30 +104,17 @@ bitctl service status
 
 开启自动认证前需确认当前网络属于校园连接。未知网络的手动登录也需要明确确认；账户、网关或网络变化后仍会重新评估。确认记录不是 HTTP 网关的加密身份证明。
 
-## 开发与安全演示
+## 运行时占用
 
-构建桌面端和完整工作区需要 Rust 1.93 或更新工具链，以及平台原生编译工具。桌面端的滚轮动画由固定到上游提交的 Iced 0.15 开发版提供。用户安装包不需要 Rust、Python、Node 或 WebView。
+典型工况下的实测内存占用（Windows 11）：
 
-```text
-cargo test --workspace
-cargo build --workspace
-cargo run -p bitnet-cli -- --help
-```
+* **GUI**：约 19 MiB（150% 缩放）/ 约 16 MiB（100% 缩放）
+  * *隐藏界面时会释放全部资源，紧凑模式下占用更小。*
+* **托盘**：约 4 MiB
+* **TUI**：约 2.5 MiB
+* **后台 (`bitnet-engine`)**：约 7 MiB
 
-Windows PowerShell 的隔离演示（合成账户，无校园网请求）：
-
-```powershell
-$env:BITNET_DATA_DIR = Join-Path $PWD '.local/demo'
-$env:BITNET_SIMULATE_ONLY = '1'
-New-Item -ItemType Directory -Path $env:BITNET_DATA_DIR -Force | Out-Null
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR start --simulate
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR account select demo
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR connect
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR status --json
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR stop
-```
-
-演示模式的账户仅保存在内存；设置和暂停状态保存在指定演示目录。不要在演示中输入真实校园网密码。开发测试不会安装系统服务、修改网卡、终止其他程序或执行真实注销。
+> 注：以上数据来源于开发者机器，请以实际情况为准。
 
 ## 文档
 
@@ -120,6 +131,3 @@ target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR stop
 - 依赖许可与来源：[docs/LICENSES.md](docs/LICENSES.md)
 
 代码采用 MIT 许可证。校园网客户端的上游跟进目标是 [BITERNET（bitoolkit/biternet）](https://github.com/bitoolkit/biternet)，原名 BitGateway，协议库现名 `biternet-client`。本项目的 SRUN 编解码移植自迁移前的 `bitgateway-client`，原始提交、版权和许可见 [gateway NOTICE](crates/bitnet-gateway/NOTICE)。`KJH-x/BIT-Connect` 与本地 netdiag 用作需求和设计参考。
-## GUI 自动化
-
-桌面程序内置 [iced-mcp](https://github.com/allient/iced-mcp) 桥接。运行 `bitnet-gui --iced-mcp` 前，设置 `BITNET_SIMULATE_ONLY=1`、独立测试目录的绝对路径 `BITNET_DATA_DIR` 和至少 32 字符的随机 `ICED_MCP_TOKEN`。可用 `ICED_MCP_PORT` 指定空闲端口，再用 `iced-mcp-server` 和同一令牌连接 `127.0.0.1`。普通启动不监听端口。桥接不提供系统剪贴板或应用消息日志。
