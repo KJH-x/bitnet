@@ -68,7 +68,14 @@ foreach($entry in @(@{Database=$client; Files=$clientFiles},@{Database=$clientMa
     }
 }
 if(Compare-Object ($clientFiles.Keys | Sort-Object) ($clientMachineFiles.Keys | Sort-Object)) {throw 'The two client installers must install the same files'}
-foreach($fileName in @('bitnet-tray.exe','bitnet-tui.exe','bitnet-web.exe','FONT-OFL.txt')) {
+$servicePrograms = @('bitnet-engine.exe','bitnet-maint.exe')
+$clientPrograms = $servicePrograms + @('bitnet-cli.exe','bitnet-gui.exe','bitnet-tray.exe','bitnet-tui.exe','bitnet-web.exe')
+foreach ($pair in @(@{ Files=$clientFiles; Expected=$clientPrograms }, @{ Files=$serviceFiles; Expected=$servicePrograms })) {
+    $programs = @($pair.Files.Keys | Where-Object { $_ -like '*.exe' })
+    if (Compare-Object $pair.Expected $programs -CaseSensitive) { throw 'MSI executable set mismatch' }
+}
+if($clientFiles.ContainsKey('bitnet.portable') -or $serviceFiles.ContainsKey('bitnet.portable')) {throw 'Only the Portable launcher may create the Portable mode marker'}
+foreach($fileName in @('bitnet-tray.exe','bitnet-tui.exe','bitnet-web.exe','FONT-OFL.txt','Service.msi','Service.msi.minisig')) {
     if(-not $clientFiles.ContainsKey($fileName) -or $serviceFiles.ContainsKey($fileName)) {throw "Unexpected MSI ownership: $fileName"}
 }
 $view=$service.OpenView('SELECT `Name`,`Arguments`,`StartName` FROM `ServiceInstall`'); $view.Execute(); $record=$view.Fetch()
@@ -78,7 +85,7 @@ if(-not $record -or $record.StringData(1) -ne 'NOT (BITNET_SETUP_DEFER_START = "
    (Property $service 'SecureCustomProperties').Split(';') -notcontains 'BITNET_SETUP_DEFER_START') {throw 'Setup must be able to defer the initial service start'}
 $view=$service.OpenView('SELECT `Action` FROM `InstallExecuteSequence` WHERE `Action` = ''MsiConfigureServices''')
 $view.Execute()
-if($view.Fetch()) {throw 'Service MSI must leave recovery configuration to bitmaint after installation'}
+if($view.Fetch()) {throw 'Service MSI must leave recovery configuration to bitnet-maint after installation'}
 $view=$service.OpenView('SELECT `SDDLText` FROM `MsiLockPermissionsEx`'); $view.Execute(); $record=$view.Fetch()
 if(-not $record) {throw 'Protected service-data ACL is absent'}
 $sddl=[string]$record.StringData(1)

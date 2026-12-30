@@ -53,9 +53,9 @@ Section
   File "${STAGE}\bitnet-tray.exe"
   File "${STAGE}\bitnet-tui.exe"
   File "${STAGE}\bitnet-web.exe"
-  File "${STAGE}\bitengine.exe"
-  File "${STAGE}\bitctl.exe"
-  File "${STAGE}\bitmaint.exe"
+  File "${STAGE}\bitnet-engine.exe"
+  File "${STAGE}\bitnet-cli.exe"
+  File "${STAGE}\bitnet-maint.exe"
   SetOutPath "$Stage\licenses"
   File "${STAGE}\licenses\*"
   IfErrors releaseStage
@@ -71,9 +71,9 @@ releaseStage:
   Delete "$Stage\bitnet-tray.exe"
   Delete "$Stage\bitnet-tui.exe"
   Delete "$Stage\bitnet-web.exe"
-  Delete "$Stage\bitengine.exe"
-  Delete "$Stage\bitctl.exe"
-  Delete "$Stage\bitmaint.exe"
+  Delete "$Stage\bitnet-engine.exe"
+  Delete "$Stage\bitnet-cli.exe"
+  Delete "$Stage\bitnet-maint.exe"
   Delete "$Stage\.ready"
   Delete "$Stage\licenses\*"
   RMDir "$Stage\licenses"
@@ -82,13 +82,24 @@ releaseStage:
 
 launch:
   !insertmacro RequireRegularPath "$Payload"
+  !insertmacro RequireRegularPath "$Payload\.ready"
   !insertmacro RequireRegularPath "$Payload\bitnet-gui.exe"
   !insertmacro RequireRegularPath "$Payload\bitnet-tray.exe"
   !insertmacro RequireRegularPath "$Payload\bitnet-tui.exe"
   !insertmacro RequireRegularPath "$Payload\bitnet-web.exe"
-  !insertmacro RequireRegularPath "$Payload\bitengine.exe"
-  !insertmacro RequireRegularPath "$Payload\bitctl.exe"
-  !insertmacro RequireRegularPath "$Payload\bitmaint.exe"
+  !insertmacro RequireRegularPath "$Payload\bitnet-engine.exe"
+  !insertmacro RequireRegularPath "$Payload\bitnet-cli.exe"
+  !insertmacro RequireRegularPath "$Payload\bitnet-maint.exe"
+  ; This file belongs to the EXE cache only, never the shared ZIP input.
+  ; OPEN_ALWAYS recreates a missing marker on reuse without truncating an
+  ; existing file. Open the reparse point itself and reject it before Exec.
+  System::Call 'kernel32::CreateFileW(w "$Payload\bitnet.portable", i 0x80000000, i 7, p 0, i 4, i 0x00200000, p 0) p .r3'
+  StrCmp $3 -1 failed
+  System::Call 'kernel32::GetFileSizeEx(p r3, *l .r4) i .r5'
+  System::Call 'kernel32::CloseHandle(p r3)'
+  StrCmp $5 0 failed
+  StrCmp $4 0 0 failed
+  !insertmacro RequireRegularPath "$Payload\bitnet.portable"
   ${GetParameters} $Args
   ${GetOptions} $Args "--autostart" $0
   ${IfNot} ${Errors}

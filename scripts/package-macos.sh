@@ -56,7 +56,7 @@ fi
 test -n "${BITNET_RELEASE_PUBLIC_KEY:-}"; test -f "$public"
 if [ "$phase" = all ]; then test -f "$secret"; fi
 if [ "$phase" != all ] || [ -n "${BITNET_UPDATE_FEED:-}" ]; then
-    grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitmaint" >/dev/null || { echo 'Rebuild bitmaint with this public key' >&2; exit 2; }
+    grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitnet-maint" >/dev/null || { echo 'Rebuild bitnet-maint with this public key' >&2; exit 2; }
 fi
 native=$(python3 "$root/scripts/check-unix-payload.py" macos "$arch" "$minimum_macos" "$bin")
 if [ "$phase" = all ]; then
@@ -83,12 +83,12 @@ for docs in "$app/Contents/Resources/licenses" "$helpers/BitNetLicenses"; do
     install -m 0644 "$licenses/THIRD-PARTY-NOTICES.json" "$docs/THIRD-PARTY-NOTICES.json"
 done
 install -m 0644 "$root/crates/bitnet-gui/assets/fonts/LICENSE.txt" "$app/Contents/Resources/licenses/FONT-OFL.txt"
-for name in bitnet-gui bitnet-tray bitengine bitctl bitmaint bitnet-tui bitnet-web; do
+for name in bitnet-gui bitnet-tray bitnet-engine bitnet-cli bitnet-maint bitnet-tui bitnet-web; do
     install -m 0755 "$bin/$name" "$app/Contents/MacOS/$name"
 done
-install -m 0755 "$bin/bitengine" "$helpers/top.nsapi.bitnet.engine"
-install -m 0755 "$bin/bitmaint" "$helpers/top.nsapi.bitnet.maint"
-install -m 0755 "$bin/bitkeychain" "$helpers/top.nsapi.bitnet.keychain"
+install -m 0755 "$bin/bitnet-engine" "$helpers/top.nsapi.bitnet.engine"
+install -m 0755 "$bin/bitnet-maint" "$helpers/top.nsapi.bitnet.maint"
+install -m 0755 "$bin/bitnet-keychain" "$helpers/top.nsapi.bitnet.keychain"
 for label in top.nsapi.bitnet top.nsapi.bitnet.keychain; do
     plutil -lint "$root/installers/macos/$label.plist"
     install -m 0644 "$root/installers/macos/$label.plist" "$helpers/BitNetTemplates/$label.plist"

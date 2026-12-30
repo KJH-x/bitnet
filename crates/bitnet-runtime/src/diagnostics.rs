@@ -182,6 +182,9 @@ pub async fn collect_with_probe_settings(
     } else {
         read_controller_chains(&native.controllers).await
     };
+    // A failed address lookup may leave no IPv6 route to identify the
+    // interface. Match both GUID and index against fresh host evidence.
+    let selected = selected.or_else(|| native.ipv6.active_target(&snapshot));
     let resampled =
         if let Some(index) = ipv6::pending_address_check(&native.ipv6, &fresh, selected.as_ref()) {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -471,7 +474,11 @@ async fn campus_icmp(english: bool) -> Rows {
 #[cfg(windows)]
 fn native_evidence(destinations: &[IpAddr], adapter_index: Option<u32>) -> NativeEvidence {
     use base64::Engine as _;
-    let collector = include_str!("diagnostics_windows.ps1");
+    let collector = concat!(
+        include_str!("ipv6_eligibility.ps1"),
+        "\n",
+        include_str!("diagnostics_windows.ps1")
+    );
     let destinations = destinations
         .iter()
         .map(|ip| format!("'{ip}'"))

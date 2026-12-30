@@ -63,9 +63,9 @@ impl Role {
         (Self::Tray, "bitnet-tray.exe"),
         (Self::Tui, "bitnet-tui.exe"),
         (Self::Web, "bitnet-web.exe"),
-        (Self::Engine, "bitengine.exe"),
-        (Self::Cli, "bitctl.exe"),
-        (Self::Maintenance, "bitmaint.exe"),
+        (Self::Engine, "bitnet-engine.exe"),
+        (Self::Cli, "bitnet-cli.exe"),
+        (Self::Maintenance, "bitnet-maint.exe"),
     ];
 
     fn from_image(image: &str) -> Option<Self> {

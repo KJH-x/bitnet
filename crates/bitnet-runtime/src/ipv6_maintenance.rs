@@ -57,7 +57,7 @@ mod windows {
         MaintenanceResult, Plan, Staging,
     };
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    use bitnet_core::{ErrorCode, Scope};
+    use bitnet_core::{ErrorCode, NetworkInterface, Scope};
     use serde::{Deserialize, Serialize};
     use serde_json::json;
     use std::{
@@ -335,23 +335,86 @@ mod windows {
         }
     }
 
+    fn adapter_allows(action: &MaintenanceAction, adapters: &[NetworkInterface]) -> bool {
+        let Some(target) = action.ipv6_target() else {
+            return false;
+        };
+        let mut candidates = adapters.iter().filter(|row| row.index == target.index);
+        let Some(adapter) = candidates.next() else {
+            return false;
+        };
+        if candidates.next().is_some()
+            || InterfaceTarget::from_interface(adapter).as_ref().ok() != Some(target)
+            || !adapter.ipv6_operable()
+        {
+            return false;
+        }
+        if matches!(action, MaintenanceAction::EnableIpv6 { .. }) {
+            return adapter.ipv6_enabled == Some(false);
+        }
+        if adapter.ipv6_enabled != Some(true) {
+            return false;
+        }
+        match action {
+            MaintenanceAction::RenewDhcpv6 { .. } => {
+                // Without a lease IP Helper may have no DHCPv6 server to report.
+                // Let Get-NetIPInterface verify DHCP + Managed under the lock
+                // only when no global address supplies stronger evidence.
+                adapter.ipv6_update().dhcp
+                    || (adapter.ipv6_config.dhcp.is_none()
+                        && adapter.ipv6_config.managed == Some(true)
+                        && !adapter
+                            .ipv6
+                            .iter()
+                            .copied()
+                            .any(bitnet_core::is_public_ipv6)
+                        && !adapter.ipv6_details.iter().any(|row| row.is_global()))
+            }
+            MaintenanceAction::RefreshSlaac { .. } => adapter.ipv6_update().slaac,
+            MaintenanceAction::DisableIpv6 { .. }
+            | MaintenanceAction::ResetIpv6 { .. }
+            | MaintenanceAction::RestartIpv6Adapter { .. } => true,
+            _ => false,
+        }
+    }
+
+    fn adapter_changed() -> AppError {
+        err(
+            ErrorCode::InvalidInput,
+            "The selected Windows adapter changed or no longer meets the repair conditions",
+        )
+    }
+
+    fn adapter_plan(
+        action: &MaintenanceAction,
+        interface: &InterfaceTarget,
+    ) -> Result<Plan, AppError> {
+        let script = format!(
+            "$interfaceGuid = '{}'\n$interfaceIndex = {}\n$action = '{}'\n{}\n{}",
+            interface.guid,
+            interface.index,
+            action_name(action),
+            include_str!("ipv6_eligibility.ps1"),
+            include_str!("ipv6_binding.ps1"),
+        );
+        powershell(&script, 120)
+    }
+
     async fn adapter_action(
         action: &MaintenanceAction,
         interface: &InterfaceTarget,
     ) -> Result<MaintenanceResult, AppError> {
-        let script = format!(
-            "$interfaceGuid = '{}'\n$interfaceIndex = {}\n$action = '{}'\n{}",
-            interface.guid,
-            interface.index,
-            action_name(action),
-            include_str!("ipv6_binding.ps1"),
-        );
-        match run_exit_code(powershell(&script, 120)?).await? {
+        // Authorization can outlive the original snapshot. Read the native
+        // inventory again as admin, then recheck under the per-adapter lock.
+        let adapters = tokio::task::spawn_blocking(bitnet_platform::network::interfaces)
+            .await
+            .map_err(|_| err(ErrorCode::Unavailable, "Could not verify Windows adapters"))??;
+        if !adapter_allows(action, &adapters) {
+            return Err(adapter_changed());
+        }
+        match run_exit_code(adapter_plan(action, interface)?).await? {
             0 => operation_result(action),
-            2 => Err(err(
-                ErrorCode::InvalidInput,
-                "The selected Windows adapter changed or no longer meets the repair conditions",
-            )),
+            2 => Err(adapter_changed()),
             3 => Err(err(ErrorCode::Busy, "Another IPv6 operation is running")),
             _ => Err(err(
                 ErrorCode::Unavailable,
@@ -373,9 +436,13 @@ mod windows {
 
     fn operation_result(action: &MaintenanceAction) -> Result<MaintenanceResult, AppError> {
         let (message, mut details) = match action {
-            MaintenanceAction::RenewIpv6 { .. } | MaintenanceAction::RenewDhcpv6 { .. } => (
-                "Windows completed IPv6 renewal on the selected adapter",
-                json!({"ipv6_renewed": true}),
+            MaintenanceAction::RenewDhcpv6 { .. } => (
+                "Windows requested a DHCPv6 lease on the selected adapter",
+                json!({"dhcpv6_renew_requested": true}),
+            ),
+            MaintenanceAction::RefreshSlaac { .. } => (
+                "Windows reset the IPv6 binding to refresh SLAAC on the selected adapter",
+                json!({"slaac_refresh_requested": true}),
             ),
             MaintenanceAction::RestartIpv6Adapter { .. } => (
                 "Windows restarted the selected adapter",
@@ -558,9 +625,157 @@ mod windows {
         }
 
         #[test]
+        fn encoded_adapter_plan_fits_the_windows_command_line() {
+            let interface =
+                InterfaceTarget::parse("e47d5e9c-1234-4321-abcd-1234567890ab@4294967295").unwrap();
+            let action = MaintenanceAction::RestartIpv6Adapter {
+                interface: interface.clone(),
+            };
+            let plan = adapter_plan(&action, &interface).unwrap();
+            // Count UTF-16 units including space, quotes and the final NUL.
+            let length = plan.program.as_os_str().encode_wide().count()
+                + 3
+                + plan
+                    .args
+                    .iter()
+                    .map(|arg| arg.encode_wide().count() + 3)
+                    .sum::<usize>();
+            assert!(length <= 32767, "PowerShell command length {length}");
+        }
+
+        #[test]
+        fn adapter_updates_recheck_identity_binding_role_and_address_origin() {
+            use bitnet_core::{
+                Ipv6AddressInfo, Ipv6AddressState, Ipv6Lifetime, Ipv6MaintenanceRole, Ipv6Origin,
+            };
+            let mut row: NetworkInterface = serde_json::from_value(json!({
+                "id": "{E47D5E9C-1234-4321-ABCD-1234567890AB}", "index": 18, "name": "test",
+                "ipv4": [], "up": true, "wireless": false, "virtual_adapter": false,
+                "ipv6_enabled": true
+            }))
+            .unwrap();
+            row.ipv6_maintenance = Ipv6MaintenanceRole::Connected;
+            row.ipv6_config.dhcp = Some(true);
+            row.ipv6_config.managed = Some(true);
+            row.ipv6_config.router_discovery = Some(true);
+            let mut address = Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap());
+            address.state = Ipv6AddressState::Deprecated;
+            address.valid_lifetime = Ipv6Lifetime::Seconds(3600);
+            address.prefix_origin = Ipv6Origin::RouterAdvertisement;
+            row.ipv6_details.push(address);
+            let interface = InterfaceTarget::from_interface(&row).unwrap();
+            let dhcp = MaintenanceAction::RenewDhcpv6 {
+                interface: interface.clone(),
+            };
+            let slaac = MaintenanceAction::RefreshSlaac {
+                interface: interface.clone(),
+            };
+            let enable = MaintenanceAction::EnableIpv6 { interface };
+            let allowed =
+                |action, row: &NetworkInterface| adapter_allows(action, std::slice::from_ref(row));
+            assert!(allowed(&slaac, &row));
+            assert!(!allowed(&dhcp, &row));
+            row.ipv6_config.dhcp = None;
+            assert!(!allowed(&dhcp, &row));
+            let mut empty = row.clone();
+            empty.ipv6_details.clear();
+            assert!(allowed(&dhcp, &empty));
+            empty.ipv6_config.managed = Some(false);
+            assert!(!allowed(&dhcp, &empty));
+            row.ipv6_details[0].prefix_origin = Ipv6Origin::Dhcp;
+            assert!(allowed(&dhcp, &row));
+            assert!(!allowed(&slaac, &row));
+            assert!(!adapter_allows(&dhcp, &[row.clone(), row.clone()]));
+            row.ipv6_maintenance = Ipv6MaintenanceRole::HostOnly;
+            assert!(!allowed(&dhcp, &row));
+            row.ipv6_maintenance = Ipv6MaintenanceRole::Connected;
+            row.ipv6_enabled = Some(false);
+            assert!(!allowed(&dhcp, &row));
+            assert!(allowed(&enable, &row));
+            row.index += 1;
+            assert!(!allowed(&enable, &row));
+            row.index -= 1;
+            row.id = "e47d5e9c-1234-4321-abcd-1234567890ac".into();
+            assert!(!allowed(&enable, &row));
+        }
+
+        #[tokio::test]
+        async fn windows_adapter_policy_uses_only_matching_host_paths_and_sources() {
+            // Evaluate only the pure policy functions with local fixture objects.
+            // Never load the module that dispatches network changes.
+            let script = concat!(
+                include_str!("ipv6_eligibility.ps1"),
+                r#"
+$ErrorActionPreference = 'Stop'
+$nic = @{ ifIndex = 18; HardwareInterface = $true; InterfaceType = 6; Status = 'Up'; MediaConnectionState = 'Connected' }
+$ra = @{ InterfaceIndex = 18; IPAddress = '2001:da8::1'; AddressFamily = 'IPv6'; AddressState = 'Deprecated'
+         ValidLifetime = [TimeSpan]::FromHours(1); PrefixOrigin = 'RouterAdvertisement' }
+$v4 = @{ InterfaceIndex = 18; IPAddress = '169.254.0.1'; AddressFamily = 'IPv4'; AddressState = 'Preferred'
+         ValidLifetime = [TimeSpan]::FromHours(1) }
+$route = @{ InterfaceIndex = 18; DestinationPrefix = '::/0'; ValidLifetime = [TimeSpan]::FromHours(1) }
+if (!(Test-Ipv6Adapter $nic $false $true @($ra) @())) { exit 11 }
+if (Test-Ipv6Adapter $nic $true $true @($v4) @()) { exit 12 }
+if (Test-Ipv6Adapter $nic $false $false @($ra) @($route)) { exit 13 }
+if (Test-Ipv6Adapter $nic $null $null @($ra) @($route)) { exit 18 }
+if (!(Test-Ipv6Adapter $nic $null $true @($ra) @())) { exit 19 }
+$nic.MediaConnectionState = 'Disconnected'
+if (Test-Ipv6Adapter $nic $true $true @($ra) @($route)) { exit 14 }
+$nic.MediaConnectionState = 'Connected'
+$nic.HardwareInterface = $false
+$nic.InterfaceDescription = 'Hyper-V Virtual Ethernet Adapter #9'
+if (Test-Ipv6Adapter $nic $true $true @($ra) @()) { exit 15 }
+if (!(Test-Ipv6Adapter $nic $true $true @($ra) @($route))) { exit 16 }
+$route.InterfaceIndex = 19
+if (Test-Ipv6Adapter $nic $true $true @($ra) @($route)) { exit 17 }
+$config = @{ InterfaceIndex = 18; Dhcp = 'Enabled'; ManagedAddressConfiguration = 'Enabled'; RouterDiscovery = 'Enabled' }
+$dhcp = $ra.Clone()
+$dhcp.PrefixOrigin = 'Dhcp'
+$static = $ra.Clone()
+$static.PrefixOrigin = 'Manual'
+function Check-Methods($rows, $renew, $refresh, $code) {
+    if ((Test-Ipv6Update 'ipv6-renew-dhcp' $config $rows) -ne $renew -or
+        (Test-Ipv6Update 'ipv6-refresh-slaac' $config $rows) -ne $refresh) { exit $code }
+}
+Check-Methods @($ra) $false $true 20
+Check-Methods @($dhcp) $true $false 21
+Check-Methods @($ra,$dhcp) $true $true 22
+Check-Methods @($static) $false $false 23
+Check-Methods @() $true $false 24
+$config.Dhcp = 'Disabled'
+Check-Methods @($dhcp) $false $false 28
+$config.Dhcp = 'Enabled'
+$config.ManagedAddressConfiguration = 'Disabled'
+Check-Methods @() $false $true 25
+$dhcp.InterfaceIndex = 99
+Check-Methods @($dhcp,$ra) $false $true 26
+$config.RouterDiscovery = 'Disabled'
+Check-Methods @($ra) $false $false 27
+"#
+            );
+            assert_eq!(
+                run_exit_code(powershell(script, 15).unwrap())
+                    .await
+                    .unwrap(),
+                0
+            );
+        }
+
+        #[test]
         fn helper_results_describe_only_completed_operations() {
             let target =
                 InterfaceTarget::parse("{E47D5E9C-1234-4321-ABCD-1234567890AB}@18").unwrap();
+            let renewal = MaintenanceAction::RenewDhcpv6 {
+                interface: target.clone(),
+            };
+            let refresh = MaintenanceAction::RefreshSlaac {
+                interface: target.clone(),
+            };
+            let result = elevated_result(&renewal, 0).unwrap();
+            assert_eq!(result.details["dhcpv6_renew_requested"], true);
+            assert!(result.details.get("slaac_refresh_requested").is_none());
+            let result = elevated_result(&refresh, 0).unwrap();
+            assert_eq!(result.details["slaac_refresh_requested"], true);
+            assert!(result.details.get("dhcpv6_renew_requested").is_none());
             let action = MaintenanceAction::RestartIpv6Adapter { interface: target };
             let result = elevated_result(&action, 0).unwrap();
             assert_eq!(result.details["adapter_restarted"], true);

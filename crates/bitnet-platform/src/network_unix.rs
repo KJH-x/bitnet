@@ -62,6 +62,8 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
                 ipv6_details: Vec::new(),
                 ipv4_mode: None,
                 ipv6_enabled: None,
+                ipv6_config: Default::default(),
+                ipv6_maintenance: Default::default(),
             });
             if !a.ifa_addr.is_null() {
                 match (*a.ifa_addr).sa_family as i32 {

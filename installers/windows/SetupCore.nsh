@@ -47,7 +47,7 @@ LangString CoreMsiUnknown ${LANG_SIMPCHINESE} "读取 Windows 安装状态失败
 ; Retry only this probe. Never replay an installation on a late MSI error.
 Function CoreCheckInstaller
   check_installer:
-  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-msi-ready'
+  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitnet-maint.exe" --scope user --action setup-msi-ready'
   Call CoreCommandResult
   ${If} $CoreExit == 0
     Return
@@ -74,14 +74,14 @@ Function CoreProbe
   InitPluginsDir
   ClearErrors
   SetOutPath "$PLUGINSDIR"
-  File /oname=bitmaint.exe "${SETUP_MAINT}"
+  File /oname=bitnet-maint.exe "${SETUP_MAINT}"
   ${If} ${Errors}
     StrCpy $CoreExit 1
     StrCpy $CoreError "$(CoreExtractFailed)"
     Return
   ${EndIf}
 
-  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-probe --line --prepare-approval'
+  nsExec::ExecToStack /MBCS /TIMEOUT=10000 '"$PLUGINSDIR\bitnet-maint.exe" --scope user --action setup-probe --line --prepare-approval'
   Call CoreCommandResult
   ${If} $CoreError != ""
     Return
@@ -279,7 +279,7 @@ Function CoreInstall
   ${IfNot} ${Silent}
     StrCpy $0 "$0 --interactive"
   ${EndIf}
-  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-install $0 --nsis'
+  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitnet-maint.exe" --scope user --action setup-install $0 --nsis'
   Call CoreCommandResult
   ${If} $CoreExit == 0
     Call CoreReadWarnings
@@ -303,7 +303,7 @@ Function CoreFinish
   ${IfNot} ${Silent}
     StrCpy $0 "$0 --interactive"
   ${EndIf}
-  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-finish $0 --nsis'
+  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitnet-maint.exe" --scope user --action setup-finish $0 --nsis'
   Call CoreCommandResult
   ; The finish actions are committed. Never retry the MSI for a desktop failure.
   ${If} $CoreExit == 0

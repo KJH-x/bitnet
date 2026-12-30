@@ -27,38 +27,38 @@
 Windows 将服务运行和开机启动分别管理。停止服务保留当前开机启动设置。旧版本停用的服务在手动启动时恢复为按需启动，可另行启用开机启动。
 
 ```
-bitmaint --scope system --action service-install --interactive
-bitmaint --scope system --action service-start --interactive
-bitmaint --scope system --action service-stop --interactive
-bitmaint --scope system --action autostart-on --interactive
-bitmaint --scope system --action autostart-off --interactive
-bitmaint --scope system --action service-remove --interactive [--purge]
-bitmaint --scope system --action repair --interactive
-bitmaint --scope user --action check-update
-bitmaint --scope user --action install-update --interactive
-bitmaint --scope user --action rollback-update --interactive
-bitmaint --scope user --action autostart-on
-bitmaint --scope user --action autostart-off
-bitmaint --scope user --action gui-autostart-on
-bitmaint --scope user --action gui-autostart-off
+bitnet-maint --scope system --action service-install --interactive
+bitnet-maint --scope system --action service-start --interactive
+bitnet-maint --scope system --action service-stop --interactive
+bitnet-maint --scope system --action autostart-on --interactive
+bitnet-maint --scope system --action autostart-off --interactive
+bitnet-maint --scope system --action service-remove --interactive [--purge]
+bitnet-maint --scope system --action repair --interactive
+bitnet-maint --scope user --action check-update
+bitnet-maint --scope user --action install-update --interactive
+bitnet-maint --scope user --action rollback-update --interactive
+bitnet-maint --scope user --action autostart-on
+bitnet-maint --scope user --action autostart-off
+bitnet-maint --scope user --action gui-autostart-on
+bitnet-maint --scope user --action gui-autostart-off
 ```
 
 `--interactive` 允许本次操作请求系统授权；不传时权限不足直接失败。`--elevated` 仅供授权后的固定 helper 使用，要求真实管理员身份。GUI 启动项与个人认证引擎启动项独立，系统服务不依赖 GUI 进程。命令输出 JSON，成功退出码为 0，需要重启为 3010，失败使用共享错误码。
 
-Windows 每次系统维护分别请求 UAC，不创建可执行任意操作的常驻高权限端点。MSI 启动使用系统目录中的 `msiexec.exe`。Linux 使用固定 `/usr/bin/pkexec` 和 `/usr/libexec/bitnet/bitmaint`；macOS 使用固定 `/usr/bin/osascript` 授权调用 `/Library/PrivilegedHelperTools/top.nsapi.bitnet.maint`。AppleScript 内只包含固定 helper 路径、封闭动作名、scope 和可选 purge 标记，没有用户输入的脚本内容。Unix helper 与全部父目录必须 root 持有且不可被 group/other 写入。
+Windows 每次系统维护分别请求 UAC，不创建可执行任意操作的常驻高权限端点。MSI 启动使用系统目录中的 `msiexec.exe`。Linux 使用固定 `/usr/bin/pkexec` 和 `/usr/libexec/bitnet/bitnet-maint`；macOS 使用固定 `/usr/bin/osascript` 授权调用 `/Library/PrivilegedHelperTools/top.nsapi.bitnet.maint`。AppleScript 内只包含固定 helper 路径、封闭动作名、scope 和可选 purge 标记，没有用户输入的脚本内容。Unix helper 与全部父目录必须 root 持有且不可被 group/other 写入。
 
 Windows“停止后台”先禁用服务再停止，因此也阻止 SCM 已排队的故障恢复重启，并持续保持关闭；“启动后台”恢复自动启动再启动。只需暂停自动认证时使用认证页 Pause。停止后台、退出 GUI、暂停认证是三个不同操作。
 
 ## Windows 安装器交接
 
-`BitNetSetup-*.exe` 只负责页面、文件释放与顺序编排，自身不做提权动作；需要写系统状态的操作全部经 `bitmaint` 的闭口动作执行：
+`BitNetSetup-*.exe` 只负责页面、文件释放与顺序编排，自身不做提权动作；需要写系统状态的操作全部经 `bitnet-maint` 的闭口动作执行：
 
 ```text
-bitmaint --scope user --action setup-probe [--json|--line [--prepare-approval]]
-bitmaint --scope user --action setup-msi-ready
-bitmaint --scope user --action setup-install --mode user|service [--consent <探测修订>]
-bitmaint --scope user --action setup-remove --mode user|service --consent <探测修订> --interactive
-bitmaint --scope user --action setup-finish --mode user|service --desktop 0|1 --launch 0|1 --autostart 0|1 --start-service 0|1 [--upgrade]
+bitnet-maint --scope user --action setup-probe [--json|--line [--prepare-approval]]
+bitnet-maint --scope user --action setup-msi-ready
+bitnet-maint --scope user --action setup-install --mode user|service [--consent <探测修订>]
+bitnet-maint --scope user --action setup-remove --mode user|service --consent <探测修订> --interactive
+bitnet-maint --scope user --action setup-finish --mode user|service --desktop 0|1 --launch 0|1 --autostart 0|1 --start-service 0|1 [--upgrade]
 ```
 
 - `setup-probe` 只读，不需要管理员：返回 `schema_version`、已装版本、组件清单、按角色识别的运行实例和服务状态。`--line` 给安装器单行 `key=value`，`--json` 给结构化结果。安装引导使用 `--line --prepare-approval`，在解包目录保存绑定确认摘要的进程清单。
@@ -85,7 +85,7 @@ bitmaint --scope user --action setup-finish --mode user|service --desktop 0|1 --
 
 [执行互斥量](https://learn.microsoft.com/en-us/windows/win32/msi/-msiexecute-mutex) 反映检查时刻。执行阶段返回 1618 时，跳过被拒绝步骤的包回退，按已执行步骤恢复。已停止的原后台单独恢复。其他 MSI 执行失败按可能写入处理。恢复成功后保留原始失败原因，恢复未完成时提示首个失败步骤并保留暂存目录。
 
-每条由 `bitmaint` 启动的 MSI 命令单独写 `/L*v` 日志。文件名含毫秒时间戳、进程 ID、序号、组件与动作。提权任务写 `%ProgramData%\BitNetMaintenance\logs`，个人任务写 `%LOCALAPPDATA%\BitNet\maintenance\logs`。`recovery-<时间戳>-<进程号>.json` 记录触发错误、恢复结果、保留目录及各步骤结果。`setup-<时间戳>-<进程号>.jsonl` 记录安装阶段、服务状态、进程、版本和错误。普通维护的提权子进程用退出码高位 `0x4d53` 标识 MSI 失败，低 16 位保留错误码。Setup 单独区分预检拒绝、执行阶段 1618 和完成警告，错误文本仅用于显示。
+每条由 `bitnet-maint` 启动的 MSI 命令单独写 `/L*v` 日志。文件名含毫秒时间戳、进程 ID、序号、组件与动作。提权任务写 `%ProgramData%\BitNetMaintenance\logs`，个人任务写 `%LOCALAPPDATA%\BitNet\maintenance\logs`。`recovery-<时间戳>-<进程号>.json` 记录触发错误、恢复结果、保留目录及各步骤结果。`setup-<时间戳>-<进程号>.jsonl` 记录安装阶段、服务状态、进程、版本和错误。普通维护的提权子进程用退出码高位 `0x4d53` 标识 MSI 失败，低 16 位保留错误码。Setup 单独区分预检拒绝、执行阶段 1618 和完成警告，错误文本仅用于显示。
 
 ### Windows Setup 中断恢复
 
@@ -102,7 +102,7 @@ GUI 与托盘的退出请求和安装事务共用一个 Tokio 运行时。进程
 Client MSI 将以下资源一起安装到当前用户的程序目录：
 
 ```
-bitmaint.exe
+bitnet-maint.exe
 packages/Service.msi
 packages/Service.msi.minisig
 ```
@@ -116,6 +116,20 @@ Service MSI 的固定 UpgradeCode 为 `{7FBA8135-7341-4F91-A39E-615190032EA2}`�
 授权 helper 再次验签，将 MSI 与签名复制到系统 Known Folder 下 `BitNetMaintenance` 的受保护暂存目录，并重新验证暂存内容后才调用安装器。系统暂存目录只授予 SYSTEM 与 Administrators 完整权限，并核验已有目录所有者；拒绝 reparse point、符号链接、相对路径和路径穿越。每个暂存文件独占新建，有限额，并在安装完成后清理。ServiceInstall/Repair 在 MSI 成功后通过原生 ChangeServiceConfig2W 再次配置失败后重启策略（5/10/30 秒，86400 秒重置，包含非崩溃错误退出），避免仅依赖 Windows Installer failure-action 表。启动和停止动作等待服务状态确认；MSI 报告成功但服务未就绪不会被当作成功。
 
 初次分发的 Setup/Client MSI 本身仍需要用户通过可信渠道取得，并在需要时使用独立可信的 Minisign 工具和单独核对的项目公钥验证。程序自带的公钥不能替代首次下载的信任来源。Windows SmartScreen 与 macOS Gatekeeper 的系统信誉/允许步骤不由项目签名取代。
+
+## Windows IPv6 操作
+
+网卡操作使用 `bitnet-maint --scope system --action <动作> --interface <GUID@index> --interactive`。调用者须传入当前 Windows 网卡的 GUID 和非零索引。批处理使用明确的动作，按接口分别确认。
+
+| 动作 | 执行语义 |
+| --- | --- |
+| `ipv6-renew-dhcp` | 仅向确认有 DHCPv6 来源或具备相应配置的目标执行定向 `ipconfig /renew6`。绑定保持开启 |
+| `ipv6-refresh-slaac` | 针对 SLAAC 重新初始化 IPv6 绑定，触发路由发现。连接短暂中断 |
+| `ipv6-reset` | 显式关闭并重新开启目标 IPv6 绑定，适用于重取地址和路由 |
+| `ipv6-enable`、`ipv6-disable` | 更改目标绑定，结果持续到再次更改 |
+| `ipv6-restart-adapter` | 重启网卡，同时影响所有协议 |
+
+v0.3.7 的 `ipv6-renew` 已移除，调用脚本须根据地址来源选择动作。助手成功表示命令已执行，公网连通性由后续探测确认。系统级 DNS 缓存清理和协议栈重置另行确认。
 
 ## Linux 与 macOS 系统维护
 
@@ -174,11 +188,15 @@ minisign -S -s <private-key-file> -m latest.json -x latest.json.minisig2
 
 manifest 上限 256 KiB、签名 8 KiB、包 512 MiB、下载限速 6 MiB/s；元数据请求超时 20 秒，包请求 300 秒。失败不执行安装器，不报告安装成功。测试使用项目内合成包、测试密钥和暂存目录，不运行 UAC、真实安装器、宿主启动项或校园认证。
 
+## 单文件版更新
+
+开发分支的 [Windows 便捷模式](../INSTALL.md#windows-便捷模式)采用 `DesktopUpdatePath::ReleaseDownloads`。GUI 和常驻托盘即使读到已启用自动安装的共享设置，也只检查并提示版本。更新页提供检查和复制下载地址，用户校验并替换单文件 EXE。保存和导入其他设置时保留完整客户端的启动、隐藏和自动安装偏好。下文的签名安装策略适用于具备安装条件的客户端。
+
 ## GUI 自动检查策略
 
 `runtime::update_policy` 由个人 GUI 的现有定时器驱动。启动延迟 30 秒，成功后间隔 24 小时，失败后退避 1 小时；任务运行中不会重复派发。签名网络检查作为独立异步 GUI 任务运行，不进入认证循环或 Status 处理。关闭 `check_updates` 不派发检查；缺少编译 feed/key 时直接返回 `Unconfigured`，没有网络或安装器操作。已验证的相同/较旧 manifest 在被动检查中返回 `NoUpdate`；真正安装入口始终要求更高的稳定版本。
 
-`auto_update` 只允许 Windows 当前个人模式、且系统服务尚未注册时，启动独立的 `bitmaint --scope user --action install-update`，不带交互提权参数。独立 updater 重新下载并验证签名和包，并使用当前用户 MSI 安装。返回 `InstallerStarted` 只表示独立进程已启动，不表示安装完成。系统服务模式无论设置如何都只提示有新版本，必须由用户主动点击更新并单次授权。Linux/macOS 的 DEB/PKG 更新影响系统，因此自动检查也只提示，等待用户主动授权安装。
+`auto_update` 只允许 Windows 当前个人模式、且系统服务尚未注册时，启动独立的 `bitnet-maint --scope user --action install-update`，不带交互提权参数。独立 updater 重新下载并验证签名和包，并使用当前用户 MSI 安装。返回 `InstallerStarted` 只表示独立进程已启动，不表示安装完成。系统服务模式无论设置如何都只提示有新版本，必须由用户主动点击更新并单次授权。Linux/macOS 的 DEB/PKG 更新影响系统，因此自动检查也只提示，等待用户主动授权安装。
 
 ## 显式恢复上一已验证版本
 
@@ -196,7 +214,7 @@ Windows MSI 默认仍拒绝较旧产品：安装表检测已安装高版本，�
 
 ## 本地验证记录（2026-10-27）
 
-| 环境 | 维护/签名/缓存/HTTP loopback | 更新策略 | bitmaint 参数 | Clippy |
+| 环境 | 维护/签名/缓存/HTTP loopback | 更新策略 | bitnet-maint 参数 | Clippy |
 | --- | --- | --- | --- | --- |
 | Windows x86_64 MSVC | 26 通过 | 4 通过 | 1 通过 | runtime `--all-targets --no-deps -- -D warnings` 通过 |
 | Ubuntu 24.04 / WSL x86_64 | 25 通过 | 4 通过 | 1 通过 | 同上，通过 |

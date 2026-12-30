@@ -37,25 +37,22 @@ function Get-TargetAdapter {
 }
 
 function Get-QualifiedAdapter {
-    $adapter = Get-TargetAdapter
-    $binding = Get-TargetBinding
-    $prefix = '{{{0}}}::' -f $interfaceGuid
+    $v4Id = '{{{0}}}::ms_tcpip' -f $interfaceGuid
     $bindings = @(Get-NetAdapterBinding -IncludeHidden -AllBindings | Where-Object {
-        ([string]$_.InstanceID).StartsWith($prefix, [StringComparison]::OrdinalIgnoreCase)
+        $_.InstanceID -in @($v4Id, $bindingId)
     })
-    $ipv4 = @($bindings | Where-Object { $_.ComponentID -eq 'ms_tcpip' -and $_.Enabled }).Count -gt 0
-    $uplink = @($bindings | Where-Object { $_.ComponentID -eq 'vms_pp' -and $_.Enabled }).Count -gt 0
-    if ($adapter.HardwareInterface -and $adapter.InterfaceType -in @(6, 71) -and
-        (!$uplink -or $ipv4 -or $binding.Enabled)) {
-        return $adapter
+    $ipv4 = @($bindings | Where-Object { $_.InstanceID -eq $v4Id -and $_.Enabled }).Count -eq 1
+    $ipv6 = @($bindings | Where-Object InstanceID -eq $bindingId)
+    if ($ipv6.Count -ne 1 -or $ipv6[0].Enabled -ne ($action -ne 'ipv6-enable')) { exit 2 }
+    $addresses = @(Get-NetIPAddress -PolicyStore ActiveStore | Where-Object InterfaceIndex -eq $interfaceIndex)
+    $routes = @(Get-NetRoute -PolicyStore ActiveStore | Where-Object InterfaceIndex -eq $interfaceIndex)
+    if ($action -in @('ipv6-renew-dhcp', 'ipv6-refresh-slaac')) {
+        $config = @(Get-NetIPInterface -AddressFamily IPv6 | Where-Object InterfaceIndex -eq $interfaceIndex)
+        if ($config.Count -ne 1 -or !(Test-Ipv6Update $action $config[0] $addresses)) { exit 2 }
     }
-    # Require the Windows Hyper-V management miniport and a host IP binding.
-    if ($adapter.Virtual -and $adapter.InterfaceType -eq 6 -and
-        $adapter.InterfaceDescription -like 'Hyper-V Virtual Ethernet Adapter*' -and
-        ($ipv4 -or $binding.Enabled)) {
-        return $adapter
-    }
-    exit 2
+    $adapter = Get-TargetAdapter
+    if (!(Test-Ipv6Adapter $adapter $ipv4 $ipv6[0].Enabled $addresses $routes)) { exit 2 }
+    return $adapter
 }
 
 function Get-LiteralAlias($adapter) {
@@ -68,24 +65,9 @@ function Get-LiteralAlias($adapter) {
 }
 
 function Invoke-Renew([string]$alias) {
-    if ((Get-QualifiedAdapter).Name -cne $alias) { exit 2 }
+    if ((Get-TargetAdapter).Name -cne $alias) { exit 2 }
     & ([IO.Path]::Combine($PSHOME, '..', '..', 'ipconfig.exe')) /renew6 $alias | Out-Null
     if ($LASTEXITCODE -ne 0) { exit 1 }
-}
-
-function Test-Dhcpv6 {
-    $identities = @(Get-NetIPInterface -AddressFamily IPv6 -ErrorAction Stop |
-        Where-Object InterfaceIndex -eq $interfaceIndex)
-    if ($identities.Count -ne 1 -or $identities[0].Dhcp -ne 'Enabled') {
-        return $false
-    }
-    if ($identities[0].ManagedAddressConfiguration -eq 'Enabled') {
-        return $true
-    }
-    return @(Get-NetIPAddress -AddressFamily IPv6 -ErrorAction Stop | Where-Object {
-        $_.InterfaceIndex -eq $interfaceIndex -and
-            ($_.PrefixOrigin -eq 'Dhcp' -or $_.SuffixOrigin -eq 'Dhcp')
-    }).Count -gt 0
 }
 
 try {
@@ -105,26 +87,17 @@ try {
         switch ($action) {
             'ipv6-enable'  { Set-TargetBinding $true }
             'ipv6-disable' { Set-TargetBinding $false }
-            { $_ -eq 'ipv6-reset' -or $_ -eq 'ipv6-renew' } {
-                if ($action -eq 'ipv6-renew') {
-                    if ($adapter.Status -ne 'Up' -or !(Get-TargetBinding).Enabled) { exit 2 }
-                    $alias = Get-LiteralAlias $adapter
-                }
+            { $_ -eq 'ipv6-reset' -or $_ -eq 'ipv6-refresh-slaac' } {
                 try {
                     Set-TargetBinding $false
                 } finally {
                     Set-TargetBinding $true
                 }
-                if ($action -eq 'ipv6-renew') {
-                    Invoke-Renew $alias
-                }
             }
             'ipv6-renew-dhcp' {
-                if ($adapter.Status -ne 'Up' -or !(Get-TargetBinding).Enabled -or !(Test-Dhcpv6)) { exit 2 }
                 Invoke-Renew (Get-LiteralAlias $adapter)
             }
             'ipv6-restart-adapter' {
-                if ($adapter.Status -ne 'Up') { exit 2 }
                 try {
                     Restart-NetAdapter -InputObject $adapter -Confirm:$false
                 } finally {

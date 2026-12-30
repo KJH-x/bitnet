@@ -211,6 +211,7 @@ impl StatusView {
 
 pub(super) struct App {
     pub requested_scope: Scope,
+    pub portable: bool,
     pub snapshot: Option<Snapshot>,
     pub management: Management,
     pub status: Option<StatusView>,
@@ -232,6 +233,7 @@ impl App {
     pub(super) fn new(requested_scope: Scope) -> Self {
         Self {
             requested_scope,
+            portable: bitnet_runtime::client::is_portable(),
             snapshot: None,
             management: Management::default(),
             status: None,
@@ -362,11 +364,19 @@ impl App {
                     .iter()
                     .position(|page| *page == self.page)
                     .unwrap_or(0);
+                let step = if key.code == KeyCode::BackTab {
+                    Page::ALL.len() - 1
+                } else {
+                    1
+                };
+                let mut next = (index + step) % Page::ALL.len();
+                if self.portable && Page::ALL[next] == Page::Service {
+                    next = (next + step) % Page::ALL.len();
+                }
                 self.page = match key.code {
                     KeyCode::Char('h') if self.page == Page::History => Page::Status,
                     KeyCode::Char('h') => Page::History,
-                    KeyCode::BackTab => Page::ALL[(index + Page::ALL.len() - 1) % Page::ALL.len()],
-                    _ => Page::ALL[(index + 1) % Page::ALL.len()],
+                    _ => Page::ALL[next],
                 };
                 self.management.cursor = 0;
                 self.notice = None;
@@ -577,7 +587,7 @@ impl App {
             Err(error) => {
                 let message =
                     if request == Request::Login && error.code == ErrorCode::ConfirmationRequired {
-                        "当前网络尚未确认。请用 GUI 或 bitctl 确认网络后再登录。".to_owned()
+                        "当前网络尚未确认。请用 GUI 或 bitnet-cli 确认网络后再登录。".to_owned()
                     } else {
                         error.message
                     };
@@ -727,6 +737,27 @@ fn health(value: &Health) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_tabs_skip_service_in_both_directions_and_keep_other_actions() {
+        let mut app = App::new(Scope::System);
+        app.snapshot = Some(Snapshot::new(Scope::System));
+        app.portable = true;
+        app.page = Page::Networks;
+        app.key(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE), false);
+        assert!(app.page == Page::Settings);
+        let entries = management::entries(&app);
+        assert!(entries.iter().any(|e| e.label == "检查可用更新"));
+        assert!(!entries
+            .iter()
+            .any(|e| e.label.contains("自动安装") || e.label.contains("恢复上一已验证版本")));
+        app.key(KeyEvent::new(KeyCode::BackTab, KeyModifiers::SHIFT), false);
+        assert!(app.page == Page::Networks);
+        app.page = Page::Service;
+        assert!(management::entries(&app).is_empty());
+        app.portable = false;
+        assert!(!management::entries(&app).is_empty());
+    }
 
     #[test]
     fn address_masking_covers_status_and_log_text_before_truncation() {

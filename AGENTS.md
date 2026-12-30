@@ -1,5 +1,11 @@
 # BitNet implementation
 
+## Product direction and change records
+
+- Optimize for current user tasks and the most practical design. Do not maintain legacy interaction patterns, command aliases, mixed-version operation or data migration solely for backward compatibility. Protect existing files and credentials from unintended changes.
+- Document every change in the affected guides and docs/dev/STATUS.md. Record the decision, behavior, user impact and verification status. Flag breaking changes for release notes.
+- The next public release after v0.3.7, including a pre-release, must explicitly state this compatibility policy. Check the Chinese text and actual upgrade steps in [发布兼容性说明](docs/dev/RELEASE.md#兼容性说明) before tagging and on the published page.
+
 ## GitHub Release and Pre-release
 
 - Before pushing a release tag, dispatching or rerunning a publish workflow, or approving publication, follow [GitHub 发布页验收](docs/dev/RELEASE.md#github-发布页验收). Check the workflow at the target commit. Stop before triggering publication if it uploads internal records or uses generated notes in place of the reviewed Chinese description.

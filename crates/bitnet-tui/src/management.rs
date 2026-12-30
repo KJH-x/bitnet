@@ -143,6 +143,9 @@ impl Job {
                 settings.gui_autostart = previous.gui_autostart;
                 settings.user_autostart = previous.user_autostart;
                 settings.start_hidden = previous.start_hidden;
+                if bitnet_runtime::client::is_portable() {
+                    settings.auto_update = previous.auto_update;
+                }
                 client
                     .command(Command::SettingsPut {
                         settings,
@@ -544,7 +547,7 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                         true,
                     ));
                 }
-                if cfg!(windows) && !simulation && adapter.ipv6_enabled.is_some() {
+                if cfg!(windows) && !simulation && adapter.ipv6_operable() {
                     if let Ok(interface) = InterfaceTarget::from_interface(adapter) {
                         let (label, action) = if adapter.ipv6_enabled == Some(true) {
                             (
@@ -563,15 +566,29 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                         };
                         let label = format!("{label} {} IPv6 · 远程连接可能中断", adapter.name);
                         items.push(service_action(&label, action));
-                        if adapter.up && adapter.ipv6_enabled == Some(true) {
+                        let update = adapter.ipv6_update();
+                        if update.dhcp {
                             items.push(service_action(
                                 &format!("续租 {} DHCPv6", adapter.name),
                                 MaintenanceAction::RenewDhcpv6 {
                                     interface: interface.clone(),
                                 },
                             ));
+                        }
+                        if update.slaac {
                             items.push(service_action(
-                                &format!("重启 {} IPv6 · 远程连接可能中断", adapter.name),
+                                &format!(
+                                    "刷新 {} SLAAC · 重置 IPv6 绑定，连接将短暂中断",
+                                    adapter.name
+                                ),
+                                MaintenanceAction::RefreshSlaac {
+                                    interface: interface.clone(),
+                                },
+                            ));
+                        }
+                        if adapter.ipv6_enabled == Some(true) {
+                            items.push(service_action(
+                                &format!("重置 {} IPv6 绑定 · 远程连接可能中断", adapter.name),
                                 MaintenanceAction::ResetIpv6 { interface },
                             ));
                         }
@@ -625,7 +642,7 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                 ));
             }
         }
-        Page::Service if !simulation => {
+        Page::Service if !simulation && !app.portable => {
             let service = &snapshot.service;
             if service.installed {
                 items.push(if service.running {
@@ -723,7 +740,11 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                     false,
                 ));
             }
-            if update_policy::automatic_personal_update_available(scope, snapshot.service.installed)
+            if !app.portable
+                && update_policy::automatic_personal_update_available(
+                    scope,
+                    snapshot.service.installed,
+                )
             {
                 let mut updated = settings.clone();
                 updated.auto_update = !updated.auto_update;
@@ -797,7 +818,9 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
             ));
             if !simulation {
                 items.push(entry("检查可用更新".into(), Work::CheckUpdate, false));
-                if update_policy::desktop_update_path() == DesktopUpdatePath::SignedInstaller {
+                if !app.portable
+                    && update_policy::desktop_update_path() == DesktopUpdatePath::SignedInstaller
+                {
                     if let Some(update) = &app.management.update {
                         items.push(entry(
                             format!("安装 {}", update.version),

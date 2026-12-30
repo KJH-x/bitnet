@@ -307,21 +307,31 @@ impl App {
             )
         };
         let action = setting(SettingsTab::Updates);
-        let flags = row![
-            checkbox(s.settings.automatic)
-                .label(self.t("自动认证", "Auto sign-in"))
-                .text_size(12)
-                .size(14)
-                .on_toggle_maybe(enabled.then_some(Message::AutomaticChanged)),
-            checkbox(s.settings.gui_autostart)
-                .label(self.t("登录时启动", "Start at sign-in"))
-                .text_size(12)
-                .size(14)
-                .on_toggle_maybe(
-                    enabled.then_some(|v| Message::FlagChanged(SettingFlag::GuiAutostart, v))
-                )
-        ]
+        let mut flags = row![checkbox(s.settings.automatic)
+            .label(self.t("自动认证", "Auto sign-in"))
+            .text_size(12)
+            .size(14)
+            .on_toggle_maybe(enabled.then_some(Message::AutomaticChanged))]
         .spacing(8);
+        if !self.portable {
+            flags = flags.push(
+                checkbox(s.settings.gui_autostart)
+                    .label(self.t("登录时启动", "Start at sign-in"))
+                    .text_size(12)
+                    .size(14)
+                    .on_toggle_maybe(
+                        enabled.then_some(|v| Message::FlagChanged(SettingFlag::GuiAutostart, v)),
+                    ),
+            );
+        }
+        let mut engine = row![label(status, 12., design::success).width(Length::Fill)]
+            .align_y(alignment::Vertical::Center);
+        if !self.portable {
+            engine = engine.push(quick(
+                self.t("后台服务", "Service"),
+                Some(open(Page::Service)),
+            ));
+        }
         let export = |target| {
             (!self.busy && self.snapshot_current && !self.settings_actions.export_pending)
                 .then_some(Message::SettingsAction(SettingsAction::Export(target)))
@@ -344,15 +354,7 @@ impl App {
                 )
                 .width(Length::Fill)
                 .padding(row_padding),
-                container(
-                    row![
-                        label(status, 12., design::success).width(Length::Fill),
-                        quick(self.t("后台服务", "Service"), Some(open(Page::Service)))
-                    ]
-                    .align_y(alignment::Vertical::Center)
-                )
-                .width(Length::Fill)
-                .padding(row_padding),
+                container(engine).width(Length::Fill).padding(row_padding),
                 button(
                     container(
                         row![
@@ -402,7 +404,16 @@ impl App {
         });
         container(column![
             panel_header(
-                label(self.t("客户端", "Client"), 14., design::text).into(),
+                label(
+                    if self.portable {
+                        self.t("便捷模式", "Portable")
+                    } else {
+                        self.t("客户端", "Client")
+                    },
+                    14.,
+                    design::text
+                )
+                .into(),
                 true
             ),
             Self::rule(false),

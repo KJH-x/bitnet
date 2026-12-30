@@ -182,6 +182,20 @@ impl App {
             );
         }
 
+        let notifications = checkbox(self.draft.settings.notify_errors)
+            .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
+            .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value));
+        let left = column![
+            self.group(self.t("界面", "Appearance"), interface.into()),
+            self.group(self.t("校园网登录", "Campus sign-in"), behaviour.into()),
+            self.group(self.t("通知", "Notifications"), notifications.into())
+        ]
+        .spacing(6)
+        .width(Length::Fill);
+        if self.portable {
+            return left.into();
+        }
+
         let service = self.observed_service();
         let installed = service.is_some_and(|status| status.installed && status.detail.is_none());
         let enabled = service.is_some_and(|status| status.enabled);
@@ -288,16 +302,6 @@ impl App {
                 "Install the system service first.",
             )));
         }
-        let notifications = checkbox(self.draft.settings.notify_errors)
-            .label(self.t("需要处理时才通知", "Notify when an error needs attention"))
-            .on_toggle(|value| Message::FlagChanged(SettingFlag::NotifyErrors, value));
-        let left = column![
-            self.group(self.t("界面", "Appearance"), interface.into()),
-            self.group(self.t("校园网登录", "Campus sign-in"), behaviour.into()),
-            self.group(self.t("通知", "Notifications"), notifications.into())
-        ]
-        .spacing(6)
-        .width(Length::Fill);
         let right = column![
             self.group(self.t("桌面客户端", "Desktop startup"), startup.into()),
             self.group(self.t("系统后台", "System service"), background.into())
@@ -734,11 +738,12 @@ impl App {
         let engine = self.snapshot.as_ref();
         let available = self.settings_actions.update_release.as_deref();
         let update_path = update_policy::desktop_update_path();
-        let can_auto_install = update_policy::automatic_personal_update_available(
-            self.update_scope(),
-            self.observed_service()
-                .is_none_or(|service| service.installed),
-        );
+        let can_auto_install = !self.portable
+            && update_policy::automatic_personal_update_available(
+                self.update_scope(),
+                self.observed_service()
+                    .is_none_or(|service| service.installed),
+            );
         let mut stripe = zebra();
         macro_rules! stripe {
             ($k:expr,$v:expr $(,)?) => {
@@ -774,6 +779,10 @@ impl App {
             }
         }
         let guidance = match update_path {
+            _ if self.portable => Some(self.t(
+                "便捷模式下，下载新版 Portable EXE 后退出托盘并替换原文件。",
+                "To update, download the new Portable EXE, exit BitNet from the tray and replace the old file.",
+            )),
             DesktopUpdatePath::SignedInstaller if can_auto_install => None,
             DesktopUpdatePath::SignedInstaller => Some(self.t(
                 "安装已验证更新时需要系统授权。",
@@ -837,7 +846,7 @@ impl App {
         let available = self.settings_actions.update_release.as_deref();
         let update_path = update_policy::desktop_update_path();
         let (label, action) = match available {
-            Some(_) if update_path == DesktopUpdatePath::SignedInstaller => (
+            Some(_) if !self.portable && update_path == DesktopUpdatePath::SignedInstaller => (
                 self.t("安装更新", "Install update"),
                 Message::SettingsAction(Action::OpenInstaller),
             ),

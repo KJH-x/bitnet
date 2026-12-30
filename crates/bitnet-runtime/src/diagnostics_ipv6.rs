@@ -1,6 +1,9 @@
 use super::{t, Rows, PROBE_TIMEOUT};
 use crate::{health_probe, maintenance::InterfaceTarget};
-use bitnet_core::{is_public_ipv6, DnsProbeResult, HealthStatus, Settings, DNS_FREE_IPV6_TARGET};
+use bitnet_core::{
+    DnsProbeResult, HealthStatus, Ipv6AddressInfo, Ipv6AddressState, Ipv6Config, Ipv6Lifetime,
+    Ipv6Origin, Ipv6Update, Settings, DNS_FREE_IPV6_TARGET,
+};
 use serde::Deserialize;
 use std::{
     net::{IpAddr, Ipv6Addr, SocketAddr},
@@ -32,6 +35,7 @@ impl Ipv6Outcome {
 pub enum Ipv6RepairKind {
     Enable,
     RenewDhcp,
+    RefreshSlaac,
     ResetBinding,
     RestartAdapter,
     FlushDns,
@@ -65,6 +69,27 @@ pub(super) struct NativeIpv6 {
     pub addresses: Vec<NativeAddress>,
     pub routes: Vec<NativeRoute>,
     pub disabled_components: Option<u32>,
+}
+
+impl NativeIpv6 {
+    pub(super) fn active_target(
+        &self,
+        snapshot: &bitnet_core::Snapshot,
+    ) -> Option<InterfaceTarget> {
+        if self.routes.iter().any(|route| {
+            route.index.is_some() && route.destination.is_some_and(|address| address.is_ipv6())
+        }) {
+            return None;
+        }
+        let bound = snapshot.active_binding.as_ref()?;
+        let target =
+            InterfaceTarget::parse(&format!("{}@{}", bound.interface_id, bound.interface_index))
+                .ok()?;
+        self.adapters
+            .iter()
+            .filter_map(NativeAdapter::target)
+            .find(|t| *t == target)
+    }
 }
 
 #[cfg(unix)]
@@ -157,6 +182,21 @@ pub(super) struct NativeAdapter {
 }
 
 impl NativeAdapter {
+    fn config(&self) -> Ipv6Config {
+        fn enabled(value: &str) -> Option<bool> {
+            match value.to_ascii_lowercase().as_str() {
+                "enabled" => Some(true),
+                "disabled" => Some(false),
+                _ => None,
+            }
+        }
+        Ipv6Config {
+            dhcp: enabled(&self.dhcp),
+            managed: enabled(&self.managed_address),
+            router_discovery: enabled(&self.router_discovery),
+        }
+    }
+
     fn target(&self) -> Option<InterfaceTarget> {
         if !self.link_up || !self.repair_eligible || self.binding.is_none() {
             return None;
@@ -179,16 +219,52 @@ pub(super) struct NativeAddress {
 }
 
 impl NativeAddress {
-    fn can_be_source(&self) -> bool {
-        self.state.eq_ignore_ascii_case("Preferred")
-            && self.skip_as_source != Some(true)
-            && self.address.is_some_and(is_public_ipv6)
+    fn info(&self) -> Option<Ipv6AddressInfo> {
+        fn origin(value: &str) -> Ipv6Origin {
+            match value.to_ascii_lowercase().as_str() {
+                "dhcp" => Ipv6Origin::Dhcp,
+                "routeradvertisement" => Ipv6Origin::RouterAdvertisement,
+                "manual" => Ipv6Origin::Manual,
+                _ => Ipv6Origin::Unknown,
+            }
+        }
+        fn lifetime(value: &str) -> Ipv6Lifetime {
+            match value {
+                "00:00:00" | "0 s" => Ipv6Lifetime::Seconds(0),
+                _ => Ipv6Lifetime::Unknown,
+            }
+        }
+        let mut info = Ipv6AddressInfo::unknown(self.address?);
+        info.state = match self.state.to_ascii_lowercase().as_str() {
+            "preferred" => Ipv6AddressState::Preferred,
+            "deprecated" => Ipv6AddressState::Deprecated,
+            _ => Ipv6AddressState::Unknown,
+        };
+        info.prefix_origin = origin(&self.prefix_origin);
+        info.suffix_origin = origin(&self.suffix_origin);
+        info.preferred_lifetime = lifetime(&self.preferred_lifetime);
+        info.valid_lifetime = lifetime(&self.valid_lifetime);
+        Some(info)
     }
 
-    fn is_dhcp(&self) -> bool {
-        self.prefix_origin.eq_ignore_ascii_case("Dhcp")
-            || self.suffix_origin.eq_ignore_ascii_case("Dhcp")
+    fn can_be_source(&self) -> bool {
+        self.skip_as_source != Some(true)
+            && self
+                .info()
+                .is_some_and(|a| a.is_global() && a.is_preferred())
     }
+}
+
+/// A healthy address of the same origin supersedes a retiring address.
+/// Never infer the origin of an existing manual or unclassified address.
+fn address_updates(adapter: &NativeAdapter, addresses: &[&NativeAddress]) -> Ipv6Update {
+    let facts: Vec<_> = addresses.iter().filter_map(|a| a.info()).collect();
+    let mut update = adapter.config().updates(&facts, false);
+    for address in facts.iter().filter(|a| a.is_global() && a.is_preferred()) {
+        update.dhcp &= !address.is_dhcp();
+        update.slaac &= !address.is_slaac();
+    }
+    update
 }
 
 #[derive(Default, Deserialize)]
@@ -305,7 +381,7 @@ pub fn ipv6_probe_label(probe: &bitnet_core::Ipv6ProbeObservation, english: bool
     let label = |zh, en| t(english, zh, en);
     if let Some(failure) = probe.failure {
         return match failure.category {
-            Failure::LookupFailed => label("域名解析失败", "DNS failure"),
+            Failure::LookupFailed => label("系统未返回地址", "No address returned"),
             Failure::NoDestination => label("检测地址不可用", "No usable address"),
             Failure::ClientSetup => label("请求初始化失败", "Client setup failed"),
             Failure::Timeout => match failure.stage {
@@ -342,7 +418,7 @@ pub fn ipv6_probe_label(probe: &bitnet_core::Ipv6ProbeObservation, english: bool
     } else if probe.reported_ipv4 || probe.dual_stack_reported_ipv4() {
         label("站点回显 IPv4", "Site reported IPv4")
     } else if is_dns_failure(probe.dns_result) {
-        label("域名解析失败", "DNS failure")
+        label("系统未返回地址", "No address returned")
     } else if probe.non_public_target {
         label("检测地址不可用", "Probe address unavailable")
     } else if probe.timed_out || probe.outcome == Some(ProbeOutcome::Timeout) {
@@ -552,6 +628,13 @@ pub(super) fn assess(
                 adapter.index == index && adapter.link_up && !adapter.repair_eligible
             })
         });
+    let addresses: Vec<_> = native
+        .addresses
+        .iter()
+        .filter(|address| adapter.is_some_and(|a| a.index == address.index))
+        .collect();
+    let usable = addresses.iter().any(|address| address.can_be_source());
+    let address_problem = adapter.is_some_and(|a| a.binding == Some(false) || !usable);
     let (outcome, summary, recommendation) = if recovered {
         (
             Ipv6Outcome::Normal,
@@ -567,7 +650,7 @@ pub(super) fn assess(
             label("尚无 IPv6 探测结果", "No IPv6 probe has run."),
             None,
         )
-    } else if (reference.connected || reference.https) && repeated_dns_failure {
+    } else if !address_problem && (reference.connected || reference.https) && repeated_dns_failure {
         (
             Ipv6Outcome::Failed,
             label(
@@ -576,7 +659,7 @@ pub(super) fn assess(
             ),
             Some(Ipv6RepairKind::FlushDns),
         )
-    } else if reference.https {
+    } else if !address_problem && reference.https {
         (
             Ipv6Outcome::Inconclusive,
             label(
@@ -593,12 +676,7 @@ pub(super) fn assess(
     } else if relay_route {
         (Ipv6Outcome::Inconclusive, label("部分 IPv6 目标经过隧道或其他虚拟接口，请检查其选路和代理配置", "Some targets use a tunnel or another virtual interface. Review its route and proxy configuration."), None)
     } else if let Some(adapter) = adapter {
-        let addresses: Vec<_> = native
-            .addresses
-            .iter()
-            .filter(|address| address.index == adapter.index)
-            .collect();
-        let usable = addresses.iter().any(|address| address.can_be_source());
+        let update = address_updates(adapter, &addresses);
         let duplicate = !usable
             && addresses
                 .iter()
@@ -656,21 +734,21 @@ pub(super) fn assess(
                     None,
                 )
             }
-        } else if !usable
-            && adapter.dhcp.eq_ignore_ascii_case("Enabled")
-            && (adapter.managed_address.eq_ignore_ascii_case("Enabled")
-                || addresses.iter().any(|address| address.is_dhcp()))
-        {
-            (
-                Ipv6Outcome::Failed,
-                label(
-                    "未找到可用的 DHCPv6 地址",
-                    "No usable DHCPv6 address was found.",
-                ),
-                Some(Ipv6RepairKind::RenewDhcp),
-            )
-        } else if !usable && !adapter.router_discovery.eq_ignore_ascii_case("Disabled") {
-            (Ipv6Outcome::Failed, label("网卡未获得可用于公网的 IPv6 地址，请重新获取地址和路由", "The adapter has no suitable public IPv6 address. Refresh its addresses and routes."), Some(Ipv6RepairKind::ResetBinding))
+        } else if update.dhcp {
+            (Ipv6Outcome::Failed, label(
+                "没有可用的首选 DHCPv6 地址。续租后若仍不可用，请检查上游 DHCPv6 租期。",
+                "No preferred DHCPv6 address. If renewal fails to restore it, check the upstream lease lifetime.",
+            ), Some(Ipv6RepairKind::RenewDhcp))
+        } else if update.slaac {
+            (Ipv6Outcome::Failed, label(
+                "没有可用的首选 SLAAC 地址。刷新后若仍不可用，请检查路由通告和前缀有效期。",
+                "No preferred SLAAC address. If refreshing fails, check router advertisements and prefix lifetimes.",
+            ), Some(Ipv6RepairKind::RefreshSlaac))
+        } else if !usable {
+            (Ipv6Outcome::Failed, label(
+                "所选网卡没有可用的首选公网 IPv6 地址，请核对地址配置和有效期。",
+                "No usable preferred public IPv6 address on this adapter. Check its configuration and lifetimes.",
+            ), None)
         } else {
             result.local_stack_suspected = usable
                 && matches!(reference.error, Some(10047 | 10049))
@@ -715,7 +793,8 @@ pub(super) fn assess(
     };
     result.outcome = outcome;
     result.summary = summary.into();
-    result.recommendation = recommendation;
+    result.recommendation =
+        recommendation.filter(|kind| result.target.is_some() || *kind == Ipv6RepairKind::FlushDns);
     if let Some(adapter) = adapter {
         let binding = match adapter.binding {
             Some(true) => label("IPv6 已启用", "IPv6 enabled"),
@@ -1032,6 +1111,115 @@ mod tests {
             true,
         );
         assert_eq!(report.recommendation, Some(Ipv6RepairKind::Enable));
+    }
+
+    fn global(state: &str, origin: &str) -> NativeAddress {
+        NativeAddress {
+            index: 15,
+            address: "2001:da8::1".parse().ok(),
+            state: state.into(),
+            prefix_origin: origin.into(),
+            valid_lifetime: "00:30:00".into(),
+            ..NativeAddress::default()
+        }
+    }
+
+    fn diagnose(addresses: Vec<NativeAddress>, dns: bool) -> Ipv6Assessment {
+        let mut native = evidence(true, None, false);
+        native.adapters[0].managed_address = "Enabled".into();
+        native.adapters[0].router_discovery = "Enabled".into();
+        native.addresses = addresses;
+        let reference = ReferenceProbe {
+            connected: dns,
+            https: dns,
+            ..ReferenceProbe::default()
+        };
+        assess(
+            &native,
+            observed(None),
+            native.adapters[0].target().as_ref(),
+            None,
+            &reference,
+            dns,
+            true,
+        )
+    }
+
+    #[test]
+    fn missing_preferred_address_precedes_repeated_lookup_failures() {
+        let mut lease = global("Deprecated", "Other");
+        lease.suffix_origin = "Dhcp".into();
+        let report = diagnose(vec![lease], true);
+        assert_eq!(report.recommendation, Some(Ipv6RepairKind::RenewDhcp));
+        assert!(report.summary.contains("DHCPv6"));
+        let mut stale = global("Preferred", "RouterAdvertisement");
+        stale.preferred_lifetime = "00:00:00".into();
+        assert_eq!(
+            diagnose(vec![stale], true).recommendation,
+            Some(Ipv6RepairKind::RefreshSlaac)
+        );
+        assert_eq!(
+            diagnose(vec![global("Preferred", "Dhcp")], true).recommendation,
+            Some(Ipv6RepairKind::FlushDns)
+        );
+    }
+
+    #[test]
+    fn mixed_address_repair_targets_only_the_failing_origin() {
+        for (stale, good, expected) in [
+            (
+                "Dhcp",
+                "RouterAdvertisement",
+                Some(Ipv6RepairKind::RenewDhcp),
+            ),
+            (
+                "RouterAdvertisement",
+                "Dhcp",
+                Some(Ipv6RepairKind::RefreshSlaac),
+            ),
+            ("RouterAdvertisement", "RouterAdvertisement", None),
+        ] {
+            let mut good = global("Preferred", good);
+            good.address = "2001:da8::2".parse().ok();
+            assert_eq!(
+                diagnose(vec![global("Deprecated", stale), good], false).recommendation,
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn managed_fallback_needs_no_public_address() {
+        assert_eq!(
+            diagnose(vec![], false).recommendation,
+            Some(Ipv6RepairKind::RenewDhcp)
+        );
+        for origin in ["Manual", "Other"] {
+            assert_eq!(
+                diagnose(vec![global("Deprecated", origin)], false).recommendation,
+                None
+            );
+        }
+        let mut expired = global("Deprecated", "Dhcp");
+        expired.valid_lifetime = "00:00:00".into();
+        assert_eq!(diagnose(vec![expired], false).recommendation, None);
+    }
+
+    #[test]
+    fn route_fallback_needs_a_current_guid_and_index() {
+        let mut native = evidence(true, None, false);
+        let mut snapshot = bitnet_core::Snapshot::new(bitnet_core::Scope::User);
+        snapshot.active_binding = Some(bitnet_core::NetworkBinding {
+            interface_id: native.adapters[0].guid.clone(),
+            interface_index: 15,
+            source_ip: "192.0.2.1".parse().unwrap(),
+        });
+        assert!(native.active_target(&snapshot).is_some());
+        native.routes[0].index = Some(16);
+        assert!(native.active_target(&snapshot).is_none());
+        native.routes.clear();
+        native.adapters[0].index = 17;
+        assert!(native.active_target(&snapshot).is_none());
     }
 
     #[test]

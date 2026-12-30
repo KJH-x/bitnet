@@ -4,6 +4,8 @@
 
 开发分支的[自动切换](FRONTENDS.md#按网关用量自动切换账号)由 Full 桌面界面配置，个人与系统后台共用判断逻辑。Windows x64 已覆盖后台模拟和客户端回归。Linux、macOS 与 Windows 其他架构的分支构建、混合版本实机与真实网关另行验收。
 
+开发分支的[便捷模式](../INSTALL.md#windows-便捷模式)适用于 Windows x64、x86 和 ARM64 的 Portable EXE。完整 ZIP、MSI、Setup、Linux 归档与 AppImage、macOS 包均沿用各自的运行方式。Windows x64 隔离启动器和界面模拟已验证，三种架构的发行包实机验证见[验收范围](STATUS.md)。
+
 ## 0.3.7 实现与验收范围
 
 | 项目 | 已实施 | 待验证或补齐 |
@@ -13,7 +15,7 @@
 | 浏览器探测 | Windows、Linux 和 macOS 读取 Chrome、Edge、Chromium 与 Firefox 的本地输入和系统配置。macOS 提供 Safari 应用与进程检查 | 各平台实际浏览器版本、发行渠道、部署策略、当前档案匹配与请求路径待实机验证 |
 | 安装器 | Windows 有独立 Setup：预检（`setup-probe`）、新装模式页与只读组件页、升级/修复确认页、MSI 事务检查、进程确认页、完成页；安装与完成经 `setup-install`/`setup-finish` 执行，`/uninstall` 支持一次授权移除配套服务和客户端，跨版本升级规整旧配置并保留回退副本 | 首装、升级、修复、联合卸载、取消授权、跨会话关闭和发起桌面恢复与回退仍需一次性 Windows 虚拟机 |
 | 网卡与诊断 | Linux 用 rtnetlink 读取 IPv6 DAD、生命周期、临时标记和认证目标真实选路，用 nl80211 和链路类型识别无线与隧道。macOS 接入原生 IPv6 地址查询、CoreWLAN 和每接口 DNS。Unix 可在后台离线时收集只读报告 | 物理校园 Wi-Fi、macOS 的 SSID 位置权限与系统后台读取、无法确定的地址来源。Linux 增加了 systemd-resolved DNS 缓存修复入口，续租、重绑与 macOS 定向修复仍待补 |
-| 托盘 | Windows 托盘进程统一启动 GUI，关闭窗口只隐藏；Linux 检查 SNI host 实际就绪，宿主消失时恢复主窗口，watcher 重启后重新登记。激活监听在退出前提交已受理的回复 | Dock64 原环境、macOS 原生菜单栏与常驻/隐藏生命周期 |
+| 托盘 | Windows 托盘管理 GUI，成功隐藏后销毁界面进程。Linux 检查 SNI host 实际就绪，宿主消失时恢复主窗口，watcher 重启后重新登记。激活监听在退出前提交已受理的回复 | Dock64 原环境、macOS 原生菜单栏与常驻/隐藏生命周期 |
 | 后台服务 | Windows 停止信号唤醒引擎，退出阶段记录耗时与线程 CPU 时间。Linux 与 macOS 分开读取安装、运行和开机启用状态。DEB 升级采用 `try-restart`。Unix 已安装系统助手的交互式启动有个人后台交接和失败恢复 | macOS 首次由 Installer 异步完成，结束后需核对实际后台与账户。Linux / macOS 隔离虚拟机仍需验收安装、切换、授权取消和升级保留 |
 | 更新 | 根据当前安装形态选择应用内签名安装或发行入口，GUI 与 TUI 只在使用条件满足时显示自动安装选项 | 已签名 DEB 和 PKG 的升级、授权取消、回退仍需原生安装测试 |
 | 构建与发布 | CI 使用 Rust 1.98.1 和 `--locked`。Windows 在 x64、WoW64 x86 和原生 ARM64 上执行引擎与 CLI 模拟检查。Linux 与 macOS 均覆盖两种 Full 架构 | 各平台真实安装、升级及回退。自动更新清单的托管和部署独立验收 |
@@ -29,7 +31,7 @@
 | 无线识别 | WLAN API 提供 SSID，网络规则和信任使用该字段 | SSID 走 Wireless Extensions ioctl。驱动或设备没有该接口时信息为空 | 无线标志固定为 false，SSID 为空。BIT-mobile、按 SSID 匹配的规则和网络信任缺字段 |
 | 本机 IPv6 | 逐地址提供 DAD 状态、来源、生命周期和临时标志。0.2.4 接受常规与临时首选地址并存 | 通用清单提供地址与前缀。DAD 状态和来源为 Unknown，首页即使有公网地址仍可能显示待定 | 与 Linux 同一信息缺口 |
 | 公网检测与诊断 | HTTP 回显、固定 IPv6 直连、实际选路、DNS、接口信息和修复前后复测 | HTTP 探针共享。诊断的接口与路径证据依赖 `ip`、`ss` 等工具，GUI 在后台离线时禁用诊断 | HTTP 探针共享。使用部分系统命令采集，GUI 在后台离线时禁用诊断 |
-| IPv6 修复 | GUI 有启用、DHCPv6 续租、重绑、网卡重启、DNS 清理和条件式协议栈重置 | GUI 定向修复仅 Windows 开放。可迁移的目标是等效恢复与复测，系统命令按平台设计 | 同左 |
+| IPv6 修复 | 主机接口按链路、绑定及路由筛选。GUI 有启用、DHCPv6 续租、SLAAC 刷新、重绑、网卡重启、DNS 清理和条件式协议栈重置 | GUI 定向修复仅 Windows 开放。可迁移的目标是等效恢复与复测，系统命令按平台设计 | 同左 |
 | 服务安装和切换 | 三个 MSI：per-user `Client`、per-machine `ClientMachine`、per-machine `Service`；Setup 按安装模式（`/MODE` 取 `user` 或 `service`）选择，安装、启动、停止及个人后台交接有独立处理 | Full DEB 最低 systemd 249。legacy-system 开发 DEB 最低 237，使用双路径凭据交付。GUI 通过 `pkexec` 调用固定的系统助手。[凭据交付](CREDENTIAL-DELIVERY.md) | PKG 带 launchd 和特权助手。首次启用通过 Installer 交互完成，调用方收到的是已打开安装器。系统范围和个人范围交接待原生验证 |
 | 后台运行与开机启动 | 运行与开机启动分开查询，停止会把启动类型改为手动 | systemd 可分开查询，手动停止保留启用状态。DEB 初装启用并启动服务，升级沿用已配置的开机启动状态，仅重启已运行的服务。真实发行包的升级状态待验收 | 当前使用 `launchctl print` 推断 `enabled`，混淆了加载状态和开机设置。服务已安装但被 bootout 时，GUI 可能仍将其当作首选系统后台 |
 | 凭据 | DPAPI 和独立的 Windows 服务身份 | 桌面依赖 Secret Service 与 `secret-tool`，系统依赖 systemd 的 LoadCredential。轻量环境缺会话密钥环时，账户保存能力受限 | 使用 Keychain 与系统 broker。Finder 初次运行、跨包升级后账户可用性及签名身份仍待原生验证 |
@@ -60,7 +62,7 @@
 | 自动认证与断线重连 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
 | 网络信任与规则 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
 | 诊断 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
-| CLI（`bitctl`） | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
+| CLI（`bitnet-cli`） | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
 | TUI | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
 | Web 日志查看器 | ✅ | 🆗 | 🆗 | ✅ | ✅ | 🆗 | 🆗 | 🆗 | ⚠️ |
 | 原生 GUI | ✅ | 🆗 | 🆗 | ✅ | ❌ | 🆗 | ❌ | 🆗 | ⚠️ |

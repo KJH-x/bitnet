@@ -7,7 +7,7 @@ StartLimitBurst=3
 [Service]
 Type=notify
 ExecStartPre=!/usr/libexec/bitnet/bitnet-credential-helper
-ExecStart=/usr/bin/bitengine --service
+ExecStart=/usr/bin/bitnet-engine --service
 DynamicUser=yes
 StateDirectory=bitnet
 StateDirectoryMode=0700

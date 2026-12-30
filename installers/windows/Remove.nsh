@@ -52,7 +52,7 @@ Function RemoveBitNet
 remove_approved:
   Call CoreCheckInstaller
   !insertmacro CoreCopyRollback "Service.msi"
-  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitmaint.exe" --scope user --action setup-remove --mode $InstallMode --consent $CoreProcessRevision --interactive --nsis'
+  nsExec::ExecToStack /MBCS '"$PLUGINSDIR\bitnet-maint.exe" --scope user --action setup-remove --mode $InstallMode --consent $CoreProcessRevision --interactive --nsis'
   Call CoreCommandResult
   ${If} $CoreExit != 0
     Goto remove_failed

@@ -149,32 +149,70 @@ fn verify_executable_hashes(
     Ok(())
 }
 
+// Only a rollback to a verified pre-rename package or retargeting a
+// standard login item uses the previous engine filename.
+pub(super) const PREVIOUS_ENGINE: &str = "bitengine.exe";
+
+fn required_executables(payload: Payload, previous: bool) -> &'static [&'static str] {
+    const CURRENT: &[&str] = &[
+        "bitnet-engine.exe",
+        "bitnet-maint.exe",
+        "bitnet-gui.exe",
+        "bitnet-tray.exe",
+        "bitnet-cli.exe",
+        "bitnet-tui.exe",
+        "bitnet-web.exe",
+    ];
+    const PREVIOUS: &[&str] = &[
+        PREVIOUS_ENGINE,
+        "bitmaint.exe",
+        "bitnet-gui.exe",
+        "bitnet-tray.exe",
+        "bitctl.exe",
+        "bitnet-tui.exe",
+        "bitnet-web.exe",
+    ];
+    let all = if previous { PREVIOUS } else { CURRENT };
+    match payload {
+        Payload::Service => &all[..2],
+        Payload::Personal | Payload::Machine => all,
+    }
+}
+
 impl VerifiedPackage {
     /// The signed MSI defines the expected hash of each executable.
     /// Check its payload after MSI completes, even on a same-version repair.
     pub fn verify_installed_executables(&self, directory: &Path) -> Result<(), AppError> {
-        let required: &[&str] = match self.payload {
-            Payload::Service => &["bitengine.exe", "bitmaint.exe"],
-            Payload::Personal | Payload::Machine => &[
-                "bitengine.exe",
-                "bitmaint.exe",
-                "bitnet-gui.exe",
-                "bitnet-tray.exe",
-                "bitctl.exe",
-                "bitnet-tui.exe",
-                "bitnet-web.exe",
-            ],
-        };
+        self.verify_payload(directory, false)
+    }
+
+    pub fn verify_restored_executables(&self, directory: &Path) -> Result<(), AppError> {
+        self.verify_payload(directory, true)
+    }
+
+    fn verify_payload(&self, directory: &Path, rollback: bool) -> Result<(), AppError> {
         let mut database = MsiHandle(0);
         let path = wide(&self.path);
         if unsafe { MsiOpenDatabaseW(path.as_ptr(), ptr::null(), &mut database.0) } != ERROR_SUCCESS
         {
             return Err(failed("Could not open the verified MSI file table"));
         }
-        if let Some(entries) = msi_optional_value(
+        let entries = msi_optional_value(
             &database,
             "SELECT `Value` FROM `Property` WHERE `Property`='BitNetExecutableHashes'",
-        )? {
+        )?;
+        // A signed rollback source selects one complete allowlist. Never
+        // accept mixed generations, or accept old names on a new install.
+        let previous = rollback
+            && entries.as_ref().is_none_or(|hashes| {
+                hashes.split(',').any(|entry| {
+                    entry
+                        .split_once(':')
+                        .is_some_and(|(file, _)| file == PREVIOUS_ENGINE)
+                })
+            });
+        let required = required_executables(self.payload, previous);
+        if let Some(entries) = entries {
             return verify_executable_hashes(directory, required, &entries);
         }
 
@@ -801,56 +839,91 @@ pub fn update_personal_desktop_preferences(root: &Path, autostart: bool) -> Resu
     crate::client::setup_gui_autostart(autostart)
 }
 
+fn run_value(name: &str) -> Result<Option<String>, AppError> {
+    use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_UNSUPPORTED_TYPE};
+    let key = wide(r"Software\Microsoft\Windows\CurrentVersion\Run");
+    let name = wide(name);
+    let mut data = vec![0u16; 32768];
+    let mut bytes = (data.len() * 2) as u32;
+    let result = unsafe {
+        RegGetValueW(
+            HKEY_CURRENT_USER,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            ptr::null_mut(),
+            data.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    };
+    match result {
+        ERROR_FILE_NOT_FOUND | ERROR_UNSUPPORTED_TYPE => Ok(None),
+        ERROR_SUCCESS if bytes <= 2 => Ok(None),
+        ERROR_SUCCESS if bytes.is_multiple_of(2) => {
+            String::from_utf16(&data[..bytes as usize / 2 - 1])
+                .map(Some)
+                .map_err(|_| failed("Invalid BitNet startup setting"))
+        }
+        _ => Err(failed("Could not read the user's BitNet startup settings")),
+    }
+}
+
+// Accept only the exact command produced by windows_autostart in an MSI
+// installation root. A matching Run value name alone conveys no ownership.
+fn standard_command(command: &str, root: &Path, file: &str, suffix: &str) -> bool {
+    root.join(file).to_str().is_some_and(|path| {
+        command
+            .strip_suffix(suffix)
+            .is_some_and(|exe| exe.eq_ignore_ascii_case(&format!("\"{path}\"")))
+    })
+}
+
+fn write_login_item(root: &Path, name: &str, file: &str, gui: bool) -> Result<(), AppError> {
+    let path = root.join(file);
+    reject_links(&path)?;
+    if !path.is_file() {
+        return Err(failed(
+            "Could not restore an installed BitNet startup executable",
+        ));
+    }
+    windows_autostart(name, &path, gui, true)
+}
+
+/// Only retarget an already enabled, standard command at the same installation.
+pub fn retarget_engine_startup(root: &Path) -> Result<(), AppError> {
+    if run_value("BitNetEngine")?
+        .is_some_and(|command| standard_command(&command, root, PREVIOUS_ENGINE, ""))
+    {
+        write_login_item(root, "BitNetEngine", "bitnet-engine.exe", false)?;
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 pub struct UserStartup {
-    gui: bool,
-    engine: bool,
+    pub(super) gui: bool,
+    pub(super) engine: Option<&'static str>,
 }
 
 impl UserStartup {
-    pub fn read() -> Result<Self, AppError> {
-        let entry = |name| {
-            let key = wide("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-            let name = wide(name);
-            let mut bytes = 0;
-            let result = unsafe {
-                RegGetValueW(
-                    HKEY_CURRENT_USER,
-                    key.as_ptr(),
-                    name.as_ptr(),
-                    RRF_RT_REG_SZ,
-                    ptr::null_mut(),
-                    ptr::null_mut(),
-                    &mut bytes,
-                )
-            };
-            match result {
-                ERROR_SUCCESS => Ok(bytes > 2),
-                windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND => Ok(false),
-                _ => Err(failed("Could not read the user's BitNet startup settings")),
-            }
-        };
-        Ok(Self {
-            gui: entry("BitNetGUI")?,
-            engine: entry("BitNetEngine")?,
-        })
+    pub fn read(root: &Path) -> Result<Self, AppError> {
+        let gui = run_value("BitNetGUI")?
+            .is_some_and(|value| standard_command(&value, root, "bitnet-tray.exe", " --autostart"));
+        let engine = run_value("BitNetEngine")?.and_then(|value| {
+            ["bitnet-engine.exe", PREVIOUS_ENGINE]
+                .into_iter()
+                .find(|file| standard_command(&value, root, file, ""))
+        });
+        Ok(Self { gui, engine })
     }
 
-    pub fn move_to(self, root: &Path) -> Result<(), AppError> {
-        for (name, file, gui, enabled) in [
-            ("BitNetGUI", "bitnet-tray.exe", true, self.gui),
-            ("BitNetEngine", "bitengine.exe", false, self.engine),
-        ] {
-            if enabled {
-                let path = root.join(file);
-                reject_links(&path)?;
-                if !path.is_file() {
-                    return Err(failed(
-                        "Could not restore an installed BitNet startup executable",
-                    ));
-                }
-                windows_autostart(name, &path, gui, true)?;
-            }
+    pub fn move_to(self, root: &Path, rollback: bool) -> Result<(), AppError> {
+        if self.gui {
+            write_login_item(root, "BitNetGUI", "bitnet-tray.exe", true)?;
+        }
+        if let Some(file) = self.engine {
+            let file = if rollback { file } else { "bitnet-engine.exe" };
+            write_login_item(root, "BitNetEngine", file, false)?;
         }
         Ok(())
     }
@@ -1027,6 +1100,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn startup_migration_requires_an_exact_managed_command() {
+        let root = Path::new(r"C:\Program Files\BitNet");
+        let command = format!(r#""{}""#, root.join(PREVIOUS_ENGINE).display());
+        assert!(standard_command(&command, root, PREVIOUS_ENGINE, ""));
+        assert!(standard_command(
+            &command.to_ascii_lowercase(),
+            root,
+            PREVIOUS_ENGINE,
+            ""
+        ));
+        for unrelated in [
+            command.replace("Program Files", "Portable"),
+            command.replace("BitNet", "BitNet-old"),
+            command.replace('"', ""),
+            format!("{command} --service"),
+            format!("{command} --user"),
+            String::new(),
+        ] {
+            assert!(!standard_command(&unrelated, root, PREVIOUS_ENGINE, ""));
+        }
+        assert!(standard_command(
+            r#""C:\Program Files\BitNet\bitnet-tray.exe" --autostart"#,
+            root,
+            "bitnet-tray.exe",
+            " --autostart"
+        ));
+    }
+
+    #[test]
+    fn executable_allowlists_keep_rollback_names_out_of_current_packages() {
+        for payload in [Payload::Service, Payload::Machine, Payload::Personal] {
+            let current = required_executables(payload, false);
+            let previous = required_executables(payload, true);
+            let length = if matches!(payload, Payload::Service) {
+                2
+            } else {
+                7
+            };
+            assert_eq!(current.len(), length);
+            assert_eq!(previous.len(), length);
+            assert!(current.iter().all(|file| file.starts_with("bitnet-")));
+            assert!(previous.contains(&PREVIOUS_ENGINE));
+            assert!(!previous.contains(&"bitnet-engine.exe"));
+            assert_eq!(
+                current
+                    .iter()
+                    .collect::<std::collections::HashSet<_>>()
+                    .len(),
+                length
+            );
+        }
+    }
+
+    #[test]
     fn signed_executable_hashes_require_an_exact_set_and_match_file_contents() {
         let directory = std::env::current_dir().unwrap();
         let (_, hash) = updates::hash_file(&directory.join("Cargo.toml")).unwrap();
@@ -1075,13 +1202,21 @@ mod tests {
             if matches!(payload, Payload::Service) {
                 let stale = directory.join(format!("hash-fixture-{}", std::process::id()));
                 std::fs::create_dir(&stale).unwrap();
-                std::fs::copy(directory.join("bitmaint.exe"), stale.join("bitengine.exe")).unwrap();
-                std::fs::copy(directory.join("bitmaint.exe"), stale.join("bitmaint.exe")).unwrap();
+                std::fs::copy(
+                    directory.join("bitnet-maint.exe"),
+                    stale.join("bitnet-engine.exe"),
+                )
+                .unwrap();
+                std::fs::copy(
+                    directory.join("bitnet-maint.exe"),
+                    stale.join("bitnet-maint.exe"),
+                )
+                .unwrap();
                 let result = package.verify_installed_executables(&stale);
-                std::fs::remove_file(stale.join("bitengine.exe")).unwrap();
-                std::fs::remove_file(stale.join("bitmaint.exe")).unwrap();
+                std::fs::remove_file(stale.join("bitnet-engine.exe")).unwrap();
+                std::fs::remove_file(stale.join("bitnet-maint.exe")).unwrap();
                 std::fs::remove_dir(stale).unwrap();
-                assert!(result.unwrap_err().message.contains("bitengine.exe"));
+                assert!(result.unwrap_err().message.contains("bitnet-engine.exe"));
             }
         }
     }

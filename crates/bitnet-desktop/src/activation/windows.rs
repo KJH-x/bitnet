@@ -144,9 +144,10 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
     match unsafe { WaitForSingleObject(handle.as_raw_handle(), 0) } {
         WAIT_OBJECT_0 | WAIT_ABANDONED => start_server(names, MutexOwner(handle)),
         WAIT_TIMEOUT => {
-            let accepted = runtime()?
-                .block_on(async { timeout(DEADLINE, notify(&names, intent, true)).await? })?;
-            if accepted {
+            let accepted = runtime()?.block_on(async {
+                timeout(DEADLINE, notify(&names, intent, true, &mut None, false)).await?
+            })?;
+            if accepted.accepted() {
                 Ok(Launch::Existing)
             } else {
                 Err(io::ErrorKind::WouldBlock.into())
@@ -156,9 +157,17 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
     }
 }
 
-pub(super) fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
+pub(super) fn exchange(
+    role: Role,
+    intent: Intent,
+    preview: bool,
+    budget: std::time::Duration,
+    peer: &mut Option<u32>,
+    detailed: bool,
+) -> io::Result<super::Reply> {
     let names = Names::current(role, preview)?;
-    runtime()?.block_on(async { timeout(DEADLINE, notify(&names, intent, false)).await? })
+    runtime()?
+        .block_on(async { timeout(budget, notify(&names, intent, false, peer, detailed)).await? })
 }
 
 fn start_server(names: Names, mutex: MutexOwner) -> io::Result<Launch> {
@@ -252,7 +261,13 @@ async fn answer_pipe(
     Ok(())
 }
 
-async fn notify(names: &Names, intent: Intent, retry: bool) -> io::Result<bool> {
+async fn notify(
+    names: &Names,
+    intent: Intent,
+    retry: bool,
+    peer: &mut Option<u32>,
+    detailed: bool,
+) -> io::Result<super::Reply> {
     let mut pipe = loop {
         match ClientOptions::new().open(&names.pipe) {
             Ok(pipe) => break pipe,
@@ -277,11 +292,13 @@ async fn notify(names: &Names, intent: Intent, retry: bool) -> io::Result<bool> 
     {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
+    *peer = Some(pid);
     if intent.foreground() {
         // Best effort: the shell may restrict foreground activation.
         unsafe { AllowSetForegroundWindow(pid) };
     }
-    pipe.write_all(intent.as_line().as_ref()).await?;
+    pipe.write_all(super::request_line(intent, detailed).as_ref())
+        .await?;
     decode_reply(&read_line(&mut pipe).await?, intent, Some(pid))
 }
 

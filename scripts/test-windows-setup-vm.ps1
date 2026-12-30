@@ -44,11 +44,12 @@ param(
     [ValidateSet('visible','tray','none','preserve')][string]$Launch,
     [ValidateSet('Running','Stopped','preserve')][string]$ExpectedService,
     [ValidateSet('Auto','DelayedAuto','Manual','Disabled','preserve')][string]$ExpectedStart,
-    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ExpectedVersion = '0.3.4',
+    [ValidatePattern('^\d+\.\d+\.\d+$')][string]$ExpectedVersion = '0.3.7',
     [ValidateRange(1,3600)][int]$DurationSeconds = 180,
     [int]$SetupExitCode = -1
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/windows-service-path.ps1"
 
 function Save-Observation($Path, $Value) {
     $bytes = [Text.Encoding]::UTF8.GetBytes(($Value | ConvertTo-Json -Depth 9))
@@ -111,21 +112,11 @@ public static class BitNetWindowProbe {
     }
 }
 
-function Get-ServiceState {
-    $svc = Get-CimInstance Win32_Service -Filter "Name='BitNet'" -Property Name,State,StartMode,ProcessId
-    if (-not $svc) { return @{ state = 'Absent'; start = 'Absent'; pid = 0 } }
-    $start = $svc.StartMode
-    if ($start -eq 'Auto') {
-        $key = Get-Item -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\BitNet'
-        if ($key.GetValue('DelayedAutoStart',0) -eq 1) { $start = 'DelayedAuto' }
-    }
-    @{ state = $svc.State; start = $start; pid = $svc.ProcessId }
-}
-
 function Get-SetupSnapshot($Deployment) {
+    $engine = Get-BitNetServiceEngine x64
     $dir = if ($Deployment -eq 'service') { "$env:ProgramFiles\BitNet" } else { "$env:LOCALAPPDATA\Programs\BitNet" }
-    $files = foreach ($file in 'bitmaint.exe','bitnet-tray.exe','bitnet-gui.exe','bitengine.exe','service') {
-        $path = if ($file -eq 'service') { "$env:ProgramFiles\BitNet Service\bitengine.exe" } else { Join-Path $dir $file }
+    $files = foreach ($file in 'bitnet-maint.exe','bitnet-tray.exe','bitnet-gui.exe','bitnet-engine.exe','service') {
+        $path = if ($file -eq 'service') { $engine } else { Join-Path $dir $file }
         if (Test-Path -LiteralPath $path -PathType Leaf) {
             "$file/$((Get-FileHash -LiteralPath $path -Algorithm SHA256).Hash)"
         }
@@ -134,7 +125,7 @@ function Get-SetupSnapshot($Deployment) {
         at = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
         products = @(Get-Products)
         images = @($files)
-        service = Get-ServiceState
+        service = Get-BitNetServiceState $engine
         desktop = @(Get-DesktopClients $dir)
     }
 }
@@ -142,7 +133,7 @@ function Get-SetupSnapshot($Deployment) {
 function Watch-Setup($OutputDir) {
     $stream = [IO.File]::Open((Join-Path $OutputDir 'watch.jsonl'),'CreateNew','Write','Read')
     $writer = [IO.StreamWriter]::new($stream)
-    $names = 'bitengine','bitmaint','msiexec','SrTasks','SearchIndexer','consent'
+    $names = 'bitnet-engine','bitnet-maint','msiexec','SrTasks','SearchIndexer','consent'
     $clock = [Diagnostics.Stopwatch]::StartNew()
     try {
         while ($clock.Elapsed.TotalSeconds -lt $DurationSeconds -and -not (Test-Path "$OutputDir\after.json")) {
@@ -229,6 +220,7 @@ function Test-SetupResult($Plan, $Before, $After, $Evidence, [int]$ExitCode) {
     } else {
         $expected = if ($Plan.mode -eq 'service') { "machine/$version,service/$version" } else { (@("user/$version") + $other) -join ',' }
         if (($After.products -join ',') -ne $expected) { 'MSI version or scope mismatch' }
+        if (-not $personal -and $After.service.imageValid -ne $true) { 'Service ImagePath mismatch' }
         if ($After.images.Count -ne (4 + [int]($Plan.mode -eq 'service') + $otherImages.Count)) { 'Missing or unexpected executable' }
         if ($Plan.scenario -eq 'upgrade' -and ($Before.products -join ',') -eq $expected) { 'Upgrade baseline already at target' }
         if ($Plan.scenario -eq 'repair' -and ($Before.products -join ',') -ne $expected) { 'Repair baseline has another version' }
@@ -256,13 +248,37 @@ function Test-SetupResult($Plan, $Before, $After, $Evidence, [int]$ExitCode) {
 }
 
 function Test-ObservationRules {
+    $engine = 'D:\Program Files (x86)\BitNet Service\bitnet-engine.exe'
+    $good = '"' + $engine + '" --service'
+    if (-not (Test-BitNetServiceCommand $engine $good $good)) { throw 'Valid ImagePath rejected' }
+    foreach ($bad in @($null, '', 123, "$engine --service", ('"' + $engine + ' --service"'),
+                       $good.Substring(1), $good.Replace('" --', ' --'), "$good --extra",
+                       $good.Replace('(x86)', '(x64)'), $good.Replace('bitnet-engine','bitnet-cli'),
+                       $good.Replace('--service','--SERVICE'), $good.Replace('D:\Program Files (x86)','%ProgramFiles(x86)%'))) {
+        if ((Test-BitNetServiceCommand $engine $bad $good) -or
+            (Test-BitNetServiceCommand $engine $good $bad) -or
+            (Test-BitNetServiceCommand $engine $bad $bad)) { throw 'Invalid service command accepted' }
+    }
     $empty = @{ products = @(); images = @(); desktop = @(); service = @{ state = 'Absent'; start = 'Absent' } }
     $plan = @{ scenario = 'install'; mode = 'service'; version = '0.3.4'; service = 'Running'; start = 'Auto'; launch = 'visible' }
     $tray = @{ image = 'bitnet-tray.exe'; pid = 10; owner = $true; installed = $true; elevated = $false }
     $gui = @{ image = 'bitnet-gui.exe'; parent = 10; visible = $true; owner = $true; installed = $true; elevated = $false }
     $ok = @{ products = @('machine/0.3.4','service/0.3.4'); images = @(1..5); desktop = @($tray,$gui)
-             service = @{ state = 'Running'; start = 'Auto'; pid = 20 } }
+             service = @{ state = 'Running'; start = 'Auto'; pid = 20; imageValid = $true } }
     if (Test-SetupResult $plan $empty $ok @() 0) { throw 'Clean install failed' }
+    foreach ($scenario in 'install','upgrade','repair') {
+        $casePlan = $plan.Clone()
+        $casePlan.scenario = $scenario
+        $baseline = $ok.Clone()
+        if ($scenario -eq 'install') { $baseline = $empty }
+        if ($scenario -eq 'upgrade') { $baseline.products = @('machine/0.3.3','service/0.3.3') }
+        if (Test-SetupResult $casePlan $baseline $ok @() 0) { throw "Rejected $scenario" }
+        $invalid = $ok.Clone()
+        $invalid.service = $ok.service.Clone()
+        $invalid.service.imageValid = $false
+        $errors = @(Test-SetupResult $casePlan $baseline $invalid @() 0)
+        if (($errors -join ',') -ne 'Service ImagePath mismatch') { throw "Missed $scenario ImagePath" }
+    }
     foreach ($bad in @(@(),@($tray),@($tray,$tray,$gui))) {
         $mismatch = $ok.Clone()
         $mismatch.desktop = $bad

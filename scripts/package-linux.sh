@@ -73,7 +73,7 @@ done
 bin=$stage/verified
 # With no update feed, LLVM can remove the unreachable update verifier/key entirely.
 if [ -n "${BITNET_UPDATE_FEED:-}" ]; then
-    grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitmaint" >/dev/null || { echo 'Rebuild bitmaint with this public key' >&2; exit 2; }
+    grep -aF "$BITNET_RELEASE_PUBLIC_KEY" "$bin/bitnet-maint" >/dev/null || { echo 'Rebuild bitnet-maint with this public key' >&2; exit 2; }
 fi
 out=$(mktemp -d "$root/dist/.linux-$arch-$profile.XXXXXXXX")
 trap 'rm -rf -- "$out"' EXIT
@@ -109,7 +109,7 @@ if [ "$profile" != lite ]; then
     core_programs=$(python3 "$profile_tool" "$profile" core)
     helper=$(python3 "$profile_tool" "$profile" service-helper)
     for name in $core_programs; do install -m 0755 "$bin/$name" "$core/usr/bin/$name"; done
-    install -m 0755 "$bin/bitmaint" "$bin/$helper" "$core/usr/libexec/bitnet/"
+    install -m 0755 "$bin/bitnet-maint" "$bin/$helper" "$core/usr/libexec/bitnet/"
     install -m 0644 "$root/installers/linux/bitnet.service" "$core/lib/systemd/system/bitnet.service"
     install -m 0644 "$root/installers/linux/bitnet.service" "$core/usr/lib/bitnet/templates/bitnet.service"
     for script in postinst prerm postrm; do install -m 0755 "$root/installers/linux/$script" "$core/DEBIAN/$script"; done

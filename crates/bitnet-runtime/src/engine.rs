@@ -93,7 +93,7 @@ impl Engine {
         let mut snapshot = Snapshot::new(scope);
         snapshot.settings = settings;
         if !simulation {
-            snapshot.service = bitnet_platform::service::status();
+            snapshot.service = crate::system_probe::blocking_status();
         }
         snapshot.capabilities.push("enable_automatic".into());
         snapshot.capabilities.push("verify_account".into());
@@ -398,6 +398,8 @@ impl Engine {
                 ipv6_details: Vec::new(),
                 ipv4_mode: None,
                 ipv6_enabled: None,
+                ipv6_config: Default::default(),
+                ipv6_maintenance: Default::default(),
             }]
         } else {
             bitnet_platform::network::interfaces()?
@@ -609,7 +611,7 @@ impl Engine {
         explicit_login: bool,
     ) -> Result<bool, AppError> {
         if !self.simulation {
-            self.snapshot.service = bitnet_platform::service::status();
+            self.snapshot.service = crate::system_probe::service_status().await;
         }
         self.next_check = now_secs() + self.snapshot.settings.status_interval_secs;
         self.refresh_network().await?;
@@ -3152,6 +3154,8 @@ mod tests {
             ipv6_details: vec![],
             ipv4_mode: None,
             ipv6_enabled: Some(true),
+            ipv6_config: Default::default(),
+            ipv6_maintenance: Default::default(),
         };
         let address = |address: &str, state, temporary| Ipv6AddressInfo {
             state,
@@ -4453,6 +4457,8 @@ mod tests {
             ipv6_details: Vec::new(),
             ipv4_mode: None,
             ipv6_enabled: None,
+            ipv6_config: Default::default(),
+            ipv6_maintenance: Default::default(),
         });
         assert!(!uses_system_authentication(&snapshot));
         snapshot.active_binding = snapshot.interfaces[0].binding();
@@ -4556,6 +4562,8 @@ mod tests {
             ipv6_details: Vec::new(),
             ipv4_mode: None,
             ipv6_enabled: None,
+            ipv6_config: Default::default(),
+            ipv6_maintenance: Default::default(),
         });
         let first = network_fingerprint(&engine.snapshot).unwrap();
         engine.snapshot.interfaces[0].ssid = Some("Home".into());

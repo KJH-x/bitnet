@@ -19,6 +19,9 @@ use windows_sys::Win32::{
     Networking::WinSock::*,
 };
 
+#[path = "network_windows/ipv6.rs"]
+mod ipv6;
+
 unsafe fn ipv4(address: *const SOCKADDR) -> Option<Ipv4Addr> {
     if address.is_null() || (*address).sa_family != AF_INET {
         return None;
@@ -137,11 +140,12 @@ fn dns_mode_distinguishes_configured_families_without_guessing() {
     assert_eq!(static_dns_mode(", ", false), None);
 }
 
+const HARDWARE_INTERFACE: u8 = 1;
+const FILTER_INTERFACE: u8 = 2;
+
 // Without a bound IP protocol, INCLUDE_ALL_INTERFACES also returns NDIS filter drivers.
 // Keep the physical uplink of an external switch, but omit those driver layers.
 fn inventory_adapter(if_type: u32, ip_flags: u32, if_flags: Option<u8>) -> bool {
-    const HARDWARE_INTERFACE: u8 = 1;
-    const FILTER_INTERFACE: u8 = 2;
     ip_flags & (IP_ADAPTER_IPV4_ENABLED | IP_ADAPTER_IPV6_ENABLED) != 0
         || (matches!(if_type, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
             && if_flags.is_some_and(|flags| {
@@ -214,6 +218,7 @@ fn windows_ipv6_address_facts_map_without_guessing() {
         Ipv6Origin::RouterAdvertisement
     );
     assert_eq!(prefix_origin(IpPrefixOriginDhcp), Ipv6Origin::Dhcp);
+    assert_eq!(suffix_origin(IpSuffixOriginDhcp), Ipv6Origin::Dhcp);
     assert_eq!(prefix_origin(IpPrefixOriginUnchanged), Ipv6Origin::Unknown);
     assert_eq!(suffix_origin(IpSuffixOriginRandom), Ipv6Origin::Random);
     assert_eq!(
@@ -257,9 +262,12 @@ struct AdapterEntry {
 
 fn allows_system_route(if_type: u32, description: &str, virtual_adapter: bool) -> bool {
     // A Hyper-V management adapter can be the host's L3 endpoint on an external switch.
-    !virtual_adapter
-        || (if_type == IF_TYPE_ETHERNET_CSMACD
-            && description.starts_with("hyper-v virtual ethernet adapter"))
+    !virtual_adapter || hyper_v_miniport(if_type, description)
+}
+
+fn hyper_v_miniport(if_type: u32, description: &str) -> bool {
+    if_type == IF_TYPE_ETHERNET_CSMACD
+        && description.starts_with("hyper-v virtual ethernet adapter")
 }
 
 #[test]
@@ -318,6 +326,7 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
                 "Native network interface enumeration failed",
             ));
         }
+        let routes = ipv6::DefaultRoutes::read();
         let mut out = Vec::new();
         let mut row = storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
         while !row.is_null() {
@@ -350,17 +359,23 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
             let mut ipv6 = Vec::new();
             let mut ipv6_details = Vec::new();
             let mut dhcp_address = false;
+            let mut host_address = false;
             let mut unicast = a.FirstUnicastAddress;
             while !unicast.is_null() {
                 let u = &*unicast;
-                match socket_ip(u.Address) {
-                    Some(IpAddr::V4(ip)) => {
+                unicast = u.Next;
+                let Some(address) = socket_ip(u.Address) else {
+                    continue;
+                };
+                host_address |= ipv6::host_address(address, u.DadState, u.ValidLifetime, flags);
+                match address {
+                    IpAddr::V4(ip) => {
                         ips.push(ip);
                         dhcp_address |= u.PrefixOrigin == IpPrefixOriginDhcp
                             && !ip.is_unspecified()
                             && !ip.is_link_local();
                     }
-                    Some(IpAddr::V6(ip)) => {
+                    IpAddr::V6(ip) => {
                         ipv6.push(ip);
                         ipv6_details.push(Ipv6AddressInfo {
                             address: ip,
@@ -375,9 +390,7 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
                             scope: Ipv6Scope::of(ip),
                         });
                     }
-                    None => {}
                 }
-                unicast = u.Next;
             }
             ipv6.sort_unstable();
             ipv6.dedup();
@@ -406,8 +419,11 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
             let wireless = a.IfType == IF_TYPE_IEEE80211;
             let ssid = if wireless { wifi_ssid(&a.Luid) } else { None };
             let description = description.to_ascii_lowercase();
-            let virtual_adapter =
-                is_virtual_adapter(a.IfType, &description, if_flags.map(|flags| flags & 1 != 0));
+            let virtual_adapter = is_virtual_adapter(
+                a.IfType,
+                &description,
+                if_flags.map(|flags| flags & HARDWARE_INTERFACE != 0),
+            );
             let alternate_adapter = virtual_adapter
                 || !matches!(a.IfType, IF_TYPE_ETHERNET_CSMACD | IF_TYPE_IEEE80211)
                 || description.contains("bluetooth");
@@ -452,6 +468,17 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
                 ipv6_details,
                 ipv4_mode,
                 ipv6_enabled: Some(flags & IP_ADAPTER_IPV6_ENABLED != 0),
+                ipv6_maintenance: ipv6::maintenance_role(
+                    a,
+                    interface_row.as_ref(),
+                    &description,
+                    flags,
+                    host_address,
+                    routes
+                        .as_ref()
+                        .map(|routes| routes.contains(a.Luid.Value, flags)),
+                ),
+                ipv6_config: ipv6::configuration(&a.Luid, flags, socket_ip(a.Dhcpv6Server)),
             };
             out.push(AdapterEntry {
                 interface,

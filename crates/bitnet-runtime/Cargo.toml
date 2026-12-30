@@ -1,5 +1,6 @@
 [package]
 name = "bitnet-runtime"
+autobins = false
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -40,12 +41,12 @@ windows = { version = "0.62.2", features = ["Win32_System_Com", "Win32_System_Ol
 windows-sys = { workspace = true, features = ["Win32_Globalization", "Win32_Security_Authorization", "Win32_Storage_FileSystem", "Win32_System_Pipes", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_System_Com", "Win32_System_ApplicationInstallationAndServicing", "Win32_System_Diagnostics_ToolHelp", "Win32_System_RemoteDesktop"] }
 
 [[bin]]
-name = "bitengine"
+name = "bitnet-engine"
 path = "src/main.rs"
 
 [[bin]]
-name = "bitmaint"
-path = "src/bin/bitmaint.rs"
+name = "bitnet-maint"
+path = "src/bin/bitnet-maint.rs"
 
 [dev-dependencies]
 blake2 = "0.10"

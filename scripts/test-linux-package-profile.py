@@ -48,7 +48,7 @@ class ProfileTests(unittest.TestCase):
             return PAYLOAD.verify_payload("linux", arch, baseline, self.bin, "lite", snapshot)
 
     def test_lite_cargo_args_have_five_programs_and_no_desktop_roots(self):
-        self.assertEqual(tuple(profile.LITE_APPLICATIONS), ("bitengine", "bitctl", "bitmaint", "bitnet-tui", "bitnet-web"))
+        self.assertEqual(tuple(profile.LITE_APPLICATIONS), ("bitnet-engine", "bitnet-cli", "bitnet-maint", "bitnet-tui", "bitnet-web"))
         self.assertEqual(profile.cargo_packages("lite"), ["bitnet-runtime", "bitnet-cli", "bitnet-tui", "bitnet-web"])
         self.assertEqual(profile.cargo_features("lite"), ["-F", "bitnet-runtime/vendored-openssl"])
         self.assertIn("bitnet-platform", profile.cargo_packages("legacy-system"))
@@ -120,10 +120,10 @@ class ProfileTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "unexpected dynamic library search path"):
             self.inspect_lite(dynamic_extra="\n (RUNPATH) Library runpath: [/tmp]")
         report = self.inspect_lite()
-        self.assertEqual(report["programs"]["bitengine"]["interpreter"], "/lib64/ld-linux-x86-64.so.2")
+        self.assertEqual(report["programs"]["bitnet-engine"]["interpreter"], "/lib64/ld-linux-x86-64.so.2")
 
     def test_appimage_outer_elf_must_be_static(self):
-        file = self.bin / "bitengine"
+        file = self.bin / "bitnet-engine"
         with patch.object(PAYLOAD, "inspect", side_effect=["", "", ""]):
             record = PAYLOAD.elf(file, "amd64", (2, 35, 0), static_runtime=True)
         self.assertIsNone(record["interpreter"])
@@ -154,7 +154,7 @@ class ProfileTests(unittest.TestCase):
         snapshot = self.root / "staged"
         snapshot.mkdir()
         evidence = self.inspect_lite(snapshot=snapshot)
-        (self.bin / "bitengine").write_bytes(b"replaced build output")
+        (self.bin / "bitnet-engine").write_bytes(b"replaced build output")
         for program, record in evidence["programs"].items():
             sha256 = hashlib.sha256((snapshot / program).read_bytes()).hexdigest()
             self.assertEqual(record["unsigned_payload_sha256"], sha256)
@@ -172,7 +172,7 @@ class ProfileTests(unittest.TestCase):
         })
         with self.assertRaisesRegex(ValueError, "notices do not match"):
             profile.release_profile_metadata("lite", evidence, {"profile": "full"})
-        evidence["programs"]["bitengine"]["libraries"].append("libssl.so.3")
+        evidence["programs"]["bitnet-engine"]["libraries"].append("libssl.so.3")
         with self.assertRaisesRegex(ValueError, "dynamic OpenSSL"):
             profile.release_profile_metadata("lite", evidence, notices)
         del evidence["programs"]["bitnet-web"]

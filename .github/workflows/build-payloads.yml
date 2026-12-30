@@ -183,9 +183,19 @@ jobs:
         shell: pwsh
         run: |
           $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/test-windows-setup-vm.ps1 -Phase selftest
           ./scripts/build-windows-actions.ps1 -Arch $env:ARCH
           cargo fmt --all -- --check
           cargo clippy --locked --workspace --all-targets --target $env:RUST_TARGET -- -D warnings
+      # A single NSIS script wraps all three architectures. Also exercise it
+      # when a development run selects just x86 or ARM64.
+      - name: Test Windows Portable launcher in an isolated cache
+        if: matrix.platform == 'windows' && (matrix.arch == 'x64' || inputs.architecture != 'all')
+        shell: pwsh
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          ./scripts/bootstrap-tools.ps1 -NsisOnly
+          python scripts/test-windows-portable.py
       - name: Test Windows x64 and WoW64
         if: matrix.windows_runtime
         shell: pwsh
@@ -238,7 +248,7 @@ jobs:
           ./scripts/bootstrap-tools.ps1
           ./scripts/build-wix-source.ps1 -PlatformToolset v143
           cargo fetch --locked --target $env:RUST_TARGET --target x86_64-pc-windows-msvc
-          ./scripts/package-windows.ps1 -Arch $env:ARCH -Phase Service -OutputDirectory .local/service -SkipBuild -PayloadDir .local/native-payload
+          ./scripts/package-windows.ps1 -Arch $env:ARCH -Phase Service -OutputDirectory .local/service -SkipBuild -PayloadDir .local/native-payload -ServiceTestBaseline
           python scripts/release_artifacts.py stamp --stage service --directory .local/service --target $env:TARGET_ID --version $env:BITNET_VERSION --revision $env:BITNET_REVISION
       - name: Build macOS embedded service
         if: matrix.platform == 'macos' && inputs.mode == 'production'
@@ -257,7 +267,22 @@ jobs:
           $PSNativeCommandUseErrorActionPreference = $true
           ./scripts/bootstrap-tools.ps1
           ./scripts/build-wix-source.ps1 -PlatformToolset v143
-          ./scripts/package-windows.ps1 -Arch $env:ARCH -Development
+          ./scripts/package-windows.ps1 -Arch $env:ARCH -Development -ServiceTestBaseline
+      - name: Verify Windows service install, repair and upgrade
+        if: matrix.windows_runtime && inputs.mode != 'check'
+        shell: pwsh
+        timeout-minutes: 8
+        run: |
+          $dir = if ($env:BUILD_MODE -eq 'production') { '.local/service' } else { "dist/BitNet-$env:BITNET_VERSION-$env:TARGET_ID" }
+          ./scripts/test-windows-service-msi.ps1 -Arch $env:ARCH -Directory $dir
+      # ARM64 packages are built on x64. Exercise them on a separate native runner.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: matrix.id == 'windows-arm64' && inputs.mode != 'check'
+        with:
+          name: windows-arm64-msi-baseline
+          path: target/service-test-arm64/baseline.msi
+          if-no-files-found: error
+          retention-days: 1
       - name: Build macOS development packages
         if: matrix.platform == 'macos' && inputs.mode == 'development'
         shell: bash
@@ -304,6 +329,29 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
           key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+  windows-arm64-service:
+    needs: [targets, payload]
+    if: inputs.mode != 'check' && contains(needs.targets.outputs.matrix, '"windows-arm64"')
+    runs-on: windows-11-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: windows-arm64-msi-baseline
+          path: target/service-test-arm64
+          digest-mismatch: error
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: ${{ inputs.mode == 'production' && 'service-windows-arm64' || 'windows-arm64-development' }}
+          path: .local/service-test
+          digest-mismatch: error
+      - name: Verify ARM64 service install, repair and upgrade
+        shell: pwsh
+        run: ./scripts/test-windows-service-msi.ps1 -Arch arm64 -Directory .local/service-test
 
   windows-arm64-runtime:
     if: inputs.mode != 'development' && (inputs.platform == 'all' || inputs.platform == 'windows') && (inputs.architecture == 'all' || inputs.architecture == 'arm64') && (inputs.profile == 'all' || inputs.profile == 'full')

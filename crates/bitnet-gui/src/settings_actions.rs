@@ -360,6 +360,7 @@ impl App {
         let request = self.settings_actions.next_request();
         self.settings_actions.update_request = Some(request);
         let auto = scheduled
+            && !self.portable
             && self
                 .snapshot
                 .as_ref()
@@ -480,6 +481,9 @@ impl App {
             }
             Action::ReleaseDownloadsOpened(Err(error)) => self.error(error),
             Action::ReleaseDownloadsOpened(Ok(())) => {}
+            Action::OpenInstaller | Action::InstallVerifiedUpdate if self.portable => {
+                return Task::none()
+            }
             Action::OpenInstaller => {
                 if self.busy
                     || self.connecting
@@ -725,7 +729,10 @@ impl App {
     // Keep the owner alive until the modal dialog and any atomic write have finished.
     // Tray quit can arrive while the shell is still creating the dialog.
     #[cfg(windows)]
-    pub(super) fn cancel_export_before_close(&self) -> Option<Task<Message>> {
+    pub(super) fn cancel_export_before_close(
+        &self,
+        attempt: crate::lifecycle::Attempt,
+    ) -> Option<Task<Message>> {
         if !self.settings_actions.saving_file {
             return None;
         }
@@ -735,7 +742,7 @@ impl App {
                 .discard()
                 .chain(Task::perform(
                     async { tokio::time::sleep(std::time::Duration::from_millis(100)).await },
-                    |_| Message::CloseAfterExport,
+                    move |_| Message::Lifecycle(crate::lifecycle::Event::CloseAfterExport(attempt)),
                 )),
         )
     }
@@ -980,11 +987,10 @@ fn tray_quit_keeps_dialog_owner_until_cancellation() {
     assert!(app.request_exit().0);
     let _ = app.close_window_for_exit();
     assert_eq!(app.window, Some(window));
-    assert_eq!(app.desktop_exit, DesktopExit::Capturing);
+    assert_eq!(app.desktop_exit, DesktopExit::Waiting);
     let _ = app.update(Message::SettingsAction(Action::HistoryExportSaved(Ok(
         false,
     ))));
-    let _ = app.update(Message::CloseAfterExport);
     assert!(app.window.is_none());
     assert_eq!(app.desktop_exit, DesktopExit::Exiting);
     assert!(!app.settings_actions.export_pending);

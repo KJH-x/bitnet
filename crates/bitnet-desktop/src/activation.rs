@@ -37,6 +37,7 @@ pub enum Intent {
     Probe,
     Show,
     Toggle,
+    Hide,
     Quit,
     EnableAutomatic,
     #[cfg(windows)]
@@ -57,6 +58,7 @@ impl Intent {
             Self::Probe => b"PING\n",
             Self::Show => b"SHOW\n",
             Self::Toggle => b"TOGGLE\n",
+            Self::Hide => b"HIDE\n",
             Self::Quit => b"QUIT\n",
             Self::EnableAutomatic => b"AUTOMATIC\n",
             #[cfg(windows)]
@@ -86,6 +88,7 @@ impl Intent {
             Self::Probe,
             Self::Show,
             Self::Toggle,
+            Self::Hide,
             Self::Quit,
             Self::EnableAutomatic,
         ]
@@ -103,15 +106,52 @@ impl Intent {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Reply {
+    Accepted,
+    Busy,
+    Waiting,
+    Cancelled,
+    Protected,
+}
+
+impl Reply {
+    pub(crate) fn accepted(self) -> bool {
+        matches!(self, Self::Accepted | Self::Protected)
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Incoming {
     pub intent: Intent,
-    acknowledgement: mpsc::Sender<bool>,
+    acknowledgement: mpsc::Sender<Reply>,
 }
 
 impl Incoming {
     pub fn reply(self, accepted: bool) {
-        let _ = self.acknowledgement.try_send(accepted);
+        self.send(if accepted {
+            Reply::Accepted
+        } else {
+            Reply::Busy
+        });
+    }
+
+    /// Request accepted, but a save or export still owns the window.
+    pub fn waiting(self) {
+        self.send(Reply::Waiting);
+    }
+
+    pub fn cancelled(self) {
+        self.send(Reply::Cancelled);
+    }
+
+    /// Ready with pending edits. Do not force recovery.
+    pub fn protected(self) {
+        self.send(Reply::Protected);
+    }
+
+    fn send(self, reply: Reply) {
+        let _ = self.acknowledgement.try_send(reply);
     }
 }
 
@@ -125,7 +165,30 @@ pub fn acquire(role: Role, notify: Intent, preview: bool) -> io::Result<Launch> 
 }
 
 pub fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
-    native::request(role, intent, preview)
+    native::exchange(role, intent, preview, DEADLINE, &mut None, false).map(Reply::accepted)
+}
+
+pub fn probe_tray(preview: bool) -> io::Result<bool> {
+    exchange(
+        Role::Tray,
+        Intent::Probe,
+        preview,
+        Duration::from_millis(300),
+        &mut None,
+    )
+    .map(Reply::accepted)
+}
+
+/// The kernel-provided peer id is retained even if the response times out.
+pub(crate) fn exchange(
+    role: Role,
+    intent: Intent,
+    preview: bool,
+    budget: Duration,
+    peer: &mut Option<u32>,
+) -> io::Result<Reply> {
+    *peer = None;
+    native::exchange(role, intent, preview, budget, peer, role == Role::Gui)
 }
 
 pub fn activation_retryable(error: &io::Error) -> bool {
@@ -180,6 +243,16 @@ async fn read_line(reader: &mut (impl AsyncRead + Unpin)) -> io::Result<Vec<u8>>
     Err(io::ErrorKind::InvalidData.into())
 }
 
+// Preserve PING/PONG for Setup and launchers while allowing a coordinator
+// to observe unsaved work separately from window readiness.
+fn request_line(intent: Intent, detailed: bool) -> Cow<'static, [u8]> {
+    if detailed && intent == Intent::Probe {
+        Cow::Borrowed(b"STATE\n")
+    } else {
+        intent.as_line()
+    }
+}
+
 fn reply_line(intent: Intent, pid: u32) -> Vec<u8> {
     if intent == Intent::Probe {
         b"PONG\n".to_vec()
@@ -192,7 +265,13 @@ async fn answer(
     stream: &mut (impl AsyncRead + AsyncWrite + Unpin),
     inbox: &mpsc::Sender<Incoming>,
 ) -> io::Result<()> {
-    let intent = Intent::decode(&read_line(stream).await?)?;
+    let line = read_line(stream).await?;
+    let detailed = line == b"STATE\n";
+    let intent = if detailed {
+        Intent::Probe
+    } else {
+        Intent::decode(&line)?
+    };
     let (acknowledgement, mut result) = mpsc::channel(1);
     inbox
         .send(Incoming {
@@ -201,19 +280,25 @@ async fn answer(
         })
         .await
         .map_err(|_| io::ErrorKind::BrokenPipe)?;
-    let accepted = result.recv().await.ok_or(io::ErrorKind::BrokenPipe)?;
-    let response = if accepted {
-        reply_line(intent, std::process::id())
-    } else {
-        b"BUSY\n".to_vec()
+    let response = match result.recv().await.unwrap_or(Reply::Busy) {
+        Reply::Accepted => reply_line(intent, std::process::id()),
+        Reply::Busy => b"BUSY\n".to_vec(),
+        Reply::Waiting => b"WAIT\n".to_vec(),
+        Reply::Cancelled => b"CANCEL\n".to_vec(),
+        Reply::Protected if detailed => b"PROTECTED\n".to_vec(),
+        Reply::Protected => reply_line(Intent::Probe, std::process::id()),
     };
     stream.write_all(&response).await?;
     Ok(())
 }
 
-fn decode_reply(reply: &[u8], intent: Intent, pid: Option<u32>) -> io::Result<bool> {
-    if reply == b"BUSY\n" {
-        return Ok(false);
+fn decode_reply(reply: &[u8], intent: Intent, pid: Option<u32>) -> io::Result<Reply> {
+    match reply {
+        b"BUSY\n" => return Ok(Reply::Busy),
+        b"WAIT\n" => return Ok(Reply::Waiting),
+        b"CANCEL\n" => return Ok(Reply::Cancelled),
+        b"PROTECTED\n" if intent == Intent::Probe => return Ok(Reply::Protected),
+        _ => {}
     }
     let valid = match (intent, pid) {
         (Intent::Probe, _) | (_, Some(_)) => reply == reply_line(intent, pid.unwrap_or(0)),
@@ -224,16 +309,68 @@ fn decode_reply(reply: &[u8], intent: Intent, pid: Option<u32>) -> io::Result<bo
             .is_some_and(|pid| pid != 0),
     };
     if valid {
-        Ok(true)
+        Ok(Reply::Accepted)
     } else {
         Err(io::ErrorKind::InvalidData.into())
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn one_response_even_when_toggle_is_abandoned_or_cloned() {
+        for (command, expected) in [
+            (b"TOGGLE\n".as_slice(), b"BUSY\n".as_slice()),
+            (b"HIDE\n", b"WAIT\n"),
+            (b"STATE\n", b"PROTECTED\n"),
+            (b"PING\n", b"PONG\n"),
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(64);
+            let (tx, mut inbox) = mpsc::channel(1);
+            let serving = async move {
+                answer(&mut server, &tx).await.unwrap();
+            };
+            let send = async {
+                client.write_all(command).await.unwrap();
+                let incoming = inbox.recv().await.unwrap();
+                match incoming.intent {
+                    Intent::Toggle => drop(incoming),
+                    Intent::Hide => {
+                        incoming.clone().waiting();
+                        incoming.reply(true);
+                    }
+                    Intent::Probe => incoming.protected(),
+                    _ => panic!("unexpected activation"),
+                }
+                let mut bytes = Vec::new();
+                client.read_to_end(&mut bytes).await.unwrap();
+                assert_eq!(bytes, expected);
+            };
+            tokio::join!(serving, send);
+        }
+    }
+
+    #[test]
+    fn explicit_hide_and_guarded_states() {
+        assert_eq!(Intent::decode(b"HIDE\n").unwrap(), Intent::Hide);
+        for (line, reply) in [
+            (b"WAIT\n".as_slice(), Reply::Waiting),
+            (b"CANCEL\n", Reply::Cancelled),
+            (b"BUSY\n", Reply::Busy),
+        ] {
+            assert_eq!(decode_reply(line, Intent::Hide, Some(4)).unwrap(), reply);
+            assert!(!reply.accepted());
+        }
+        assert!(decode_reply(b"ACK 4\n", Intent::Hide, Some(3)).is_err());
+        assert!(decode_reply(b"PROTECTED\n", Intent::Probe, Some(4))
+            .unwrap()
+            .accepted());
+        assert!(decode_reply(b"PROTECTED\n", Intent::Hide, Some(4)).is_err());
+    }
+
+    #[cfg(windows)]
     #[test]
     fn startup_activation_preserves_each_flag_and_rejects_other_arguments() {
         for system in [false, true] {

@@ -254,6 +254,33 @@ pub(crate) fn update_ipv6_status(
         Ipv6Status::LinkLocalOnly | Ipv6Status::GlobalUnreachable => Health::Unavailable,
         Ipv6Status::Unknown | Ipv6Status::Disabled => Health::Unknown,
     };
+    // The system resolver may filter IPv6-only answers when every
+    // local global address is deprecated. Preserve per-probe results.
+    if let Some(adapter) = interface.filter(|a| a.up && a.ipv6_enabled == Some(true)) {
+        let mut global = adapter
+            .ipv6_details
+            .iter()
+            .filter(|ip| ip.is_global())
+            .peekable();
+        if !matches!(
+            health.ipv6_status,
+            Ipv6Status::Normal | Ipv6Status::GlobalNotPreferred
+        ) && health.connectivity_ipv6_probes().any(|p| p.attempted > 0)
+            && global.peek().is_some()
+            && global.all(|a| {
+                a.state == bitnet_core::Ipv6AddressState::Deprecated
+                    || a.preferred_lifetime == bitnet_core::Ipv6Lifetime::Seconds(0)
+            })
+            && adapter
+                .ipv6
+                .iter()
+                .filter(|ip| is_public_ipv6(**ip))
+                .all(|ip| adapter.ipv6_details.iter().any(|a| a.address == *ip))
+        {
+            health.ipv6_detail = localized(language, "所选网卡的公网 IPv6 地址均已弃用，请检查地址来源和有效期", "All public IPv6 addresses on this adapter are deprecated. Check their origins and lifetimes.");
+            return;
+        }
+    }
     let (zh, en) = match health.ipv6_status {
         Ipv6Status::Normal if health.public_ipv6.is_some() => (
             "检测站点返回了公网 IPv6 地址",
@@ -982,6 +1009,29 @@ fn elapsed_ms(started: Instant) -> u64 {
 mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn deprecated_global_is_distinct_from_a_resolver_failure() {
+        let mut adapter: NetworkInterface = serde_json::from_value(serde_json::json!({
+            "id":"e", "name":"e", "index":1, "ipv4":[], "up":true, "wireless":false,
+            "virtual_adapter":true, "ipv6_enabled":true, "ipv6":["2001:da8::1"],
+            "ipv6_details":[{"address":"2001:da8::1", "state":"deprecated", "prefix_origin":"dhcp"}]
+        }))
+        .unwrap();
+        let mut health: HealthStatus = serde_json::from_value(serde_json::json!({
+            "internet":"unknown", "dns":"unknown", "ipv6":"unknown", "ipv6_checked_at":100,
+            "ipv6_probes":[{"target":1, "kind":"test_ipv6", "attempted":1, "succeeded":0, "timed_out":false, "elapsed_ms":3}]
+        })).unwrap();
+        update_ipv6_status(&mut health, Some(&adapter), &[], "en");
+        assert!(health
+            .ipv6_detail
+            .as_deref()
+            .unwrap()
+            .contains("deprecated"));
+        adapter.ipv6_details[0].state = bitnet_core::Ipv6AddressState::Preferred;
+        update_ipv6_status(&mut health, Some(&adapter), &[], "en");
+        assert!(!health.ipv6_detail.unwrap().contains("deprecated"));
+    }
 
     async fn http_fixture(
         expect: HealthExpect,

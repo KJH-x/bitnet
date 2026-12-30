@@ -9,10 +9,11 @@ import re
 import stat
 import subprocess
 import tempfile
+import zipfile
 
 
 DESKTOP_PROGRAMS = (
-    "bitengine", "bitctl", "bitmaint", "bitnet-gui", "bitnet-tray", "bitnet-tui", "bitnet-web",
+    "bitnet-engine", "bitnet-cli", "bitnet-maint", "bitnet-gui", "bitnet-tray", "bitnet-tui", "bitnet-web",
 )
 ARCHITECTURES = {"windows": ("x64", "x86", "arm64"), "macos": ("x86_64", "arm64", "aarch64")}
 SOURCE_RECORD = "bitnet-build-source.json"
@@ -72,7 +73,7 @@ def consume(source, digest, limit, target=None):
 def binary_names(platform):
     if platform == "windows":
         return tuple(f"{program}.exe" for program in DESKTOP_PROGRAMS)
-    return (*DESKTOP_PROGRAMS, "bitkeychain")
+    return (*DESKTOP_PROGRAMS, "bitnet-keychain")
 
 
 def native_platform(platform, arch):
@@ -176,11 +177,40 @@ def import_signed(platform, arch, version, phase, source, output, minisign, publ
             (verified / name).rename(output / name)
 
 
+def verify_windows_zip(archive, service):
+    """Only the EXE launcher creates a mode marker. ZIP keeps both signed inputs."""
+    required = {"packages/Service.msi": service,
+                "packages/Service.msi.minisig": service.with_suffix(".msi.minisig")}
+    with zipfile.ZipFile(archive) as z:
+        names = {}
+        for entry in z.infolist():
+            path = entry.filename.replace("\\", "/").casefold()
+            if path == "bitnet.portable" or path in names:
+                raise ValueError(f"Unexpected Windows ZIP entry: {path}")
+            names[path] = entry
+        programs = {name for name in names if name.endswith(".exe")}
+        if programs != set(binary_names("windows")):
+            raise ValueError("Unexpected Windows ZIP executable set")
+        for name, path in required.items():
+            entry = names.get(name.casefold())
+            if entry is None:
+                raise ValueError(f"Missing Windows ZIP input: {name}")
+            expected = measure(path, FILE_LIMIT)
+            digest = hashlib.sha256()
+            with z.open(entry) as stream:
+                size = consume(stream, digest, expected["bytes"])
+            if size != expected["bytes"] or digest.hexdigest() != expected["sha256"]:
+                raise ValueError(f"Changed Windows ZIP input: {name}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     modes = parser.add_subparsers(dest="operation", required=True)
     init = modes.add_parser("init-output")
     init.add_argument("--output", type=Path, required=True)
+    archive = modes.add_parser("verify-windows-zip")
+    archive.add_argument("--archive", type=Path, required=True)
+    archive.add_argument("--service", type=Path, required=True)
     for name in ("stage", "verify", "import-signed"):
         mode = modes.add_parser(name)
         mode.add_argument("--platform", choices=ARCHITECTURES, required=True)
@@ -197,6 +227,8 @@ def main():
     try:
         if args.operation == "init-output":
             init_output(args.output)
+        elif args.operation == "verify-windows-zip":
+            verify_windows_zip(args.archive, args.service)
         elif args.operation == "stage":
             stage_payload(args.platform, args.arch, args.source, args.output)
         elif args.operation == "verify":
@@ -206,7 +238,7 @@ def main():
                 args.platform, args.arch, args.version, args.phase, args.source,
                 args.output, args.minisign, args.public_key,
             )
-    except (OSError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, ValueError, subprocess.CalledProcessError, zipfile.BadZipFile) as error:
         parser.exit(2, f"{error}\n")
 
 

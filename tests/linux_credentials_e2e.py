@@ -23,7 +23,7 @@ def command(arguments, environment, secret=None):
 
 
 def cli(bin_dir, environment, *arguments, secret=None):
-    return command([bin_dir / "bitctl", "--scope", "user", "--json", "--non-interactive",
+    return command([bin_dir / "bitnet-cli", "--scope", "user", "--json", "--non-interactive",
                     *arguments], environment, secret)
 
 
@@ -45,7 +45,7 @@ def reject(result):
 
 @contextmanager
 def engine(bin_dir, environment):
-    executable = bin_dir / "bitengine"
+    executable = bin_dir / "bitnet-engine"
     process = subprocess.Popen([str(executable), "--user"], env=environment,
                                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:

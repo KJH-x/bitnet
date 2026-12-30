@@ -282,7 +282,10 @@ mod native {
         if manager.is_null() {
             return Err(unavailable());
         }
-        let name = "BitNet\0".encode_utf16().collect::<Vec<_>>();
+        let name = bitnet_platform::WINDOWS_SERVICE_NAME
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
         let service = unsafe { OpenServiceW(manager, name.as_ptr(), SERVICE_QUERY_STATUS) };
         unsafe { CloseServiceHandle(manager) };
         if service.is_null() {
@@ -308,7 +311,7 @@ mod native {
         }
         Ok(status.dwProcessId)
     }
-    pub async fn request(scope: Scope, request: &Request) -> Result<ReplyData, AppError> {
+    fn verified_pipe(scope: Scope) -> Result<std::fs::File, AppError> {
         let path = endpoint(scope)?;
         let open = || {
             OpenOptions::new()
@@ -323,7 +326,7 @@ mod native {
             if !matches!(&file, Err(e) if e.raw_os_error() == Some(231)) {
                 break;
             } // ERROR_PIPE_BUSY
-            tokio::time::sleep(std::time::Duration::from_millis(wait)).await;
+            std::thread::sleep(std::time::Duration::from_millis(wait));
             file = open();
         }
         let file = file.map_err(|error| match error.raw_os_error() {
@@ -331,10 +334,8 @@ mod native {
             Some(5) => AppError::new(ErrorCode::PermissionDenied, "无权连接本地认证引擎"),
             _ => unavailable(),
         })?;
-        let mut stream = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
-            .map_err(|_| unavailable())?;
         let mut pid = 0;
-        if unsafe { GetNamedPipeServerProcessId(stream.as_raw_handle(), &mut pid) } == 0 {
+        if unsafe { GetNamedPipeServerProcessId(file.as_raw_handle(), &mut pid) } == 0 {
             return Err(unavailable());
         }
         let trusted = match scope {
@@ -347,6 +348,15 @@ mod native {
                 "本地引擎身份验证失败，未发送命令",
             ));
         }
+        Ok(file)
+    }
+
+    pub async fn request(scope: Scope, request: &Request) -> Result<ReplyData, AppError> {
+        // Only the verified handle crosses into Tokio. Workers receive no
+        // request data, so neither cancellation nor a late open can send it.
+        let file = crate::system_probe::open_pipe(move || verified_pipe(scope)).await?;
+        let mut stream = unsafe { NamedPipeClient::from_raw_handle(file.into_raw_handle()) }
+            .map_err(|_| unavailable())?;
         exchange(&mut stream, request).await
     }
     pub async fn serve(

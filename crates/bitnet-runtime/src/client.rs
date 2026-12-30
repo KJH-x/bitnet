@@ -2,29 +2,83 @@ use bitnet_core::*;
 use std::{
     path::PathBuf,
     process::{Command as Process, Stdio},
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
+/// The Windows SFX stamps its extracted payload. This is a presentation
+/// and deployment hint only, never an authorization or backend selection.
+pub fn is_portable() -> bool {
+    #[cfg(windows)]
+    {
+        static PORTABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *PORTABLE.get_or_init(|| std::env::current_exe().is_ok_and(|exe| portable_layout(&exe)))
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+#[cfg(any(windows, test))]
+fn portable_layout(exe: &std::path::Path) -> bool {
+    let marker = exe.with_file_name("bitnet.portable");
+    let Ok(metadata) = marker.symlink_metadata() else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return false;
+        }
+    }
+    metadata.is_file() && metadata.len() == 0
+}
+
 const READ_GRACE: Duration = Duration::from_secs(1);
+
+#[derive(Debug, Default)]
+struct ScopeCache(Mutex<Option<(Instant, Scope)>>);
+
+impl ScopeCache {
+    fn get(&self) -> Option<Scope> {
+        self.0
+            .lock()
+            .unwrap()
+            .filter(|(at, _)| at.elapsed() < READ_GRACE)
+            .map(|(_, scope)| scope)
+    }
+    fn set(&self, service: ServiceStatus) -> Scope {
+        let scope = if service.installed {
+            Scope::System
+        } else {
+            Scope::User
+        };
+        *self.0.lock().unwrap() = service.detail.is_none().then(|| (Instant::now(), scope));
+        scope
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct Client {
     pub scope: Scope,
-    exact_scope: bool,
+    automatic: Option<Arc<ScopeCache>>,
     frontend: bool,
 }
 impl Client {
     pub fn new(scope: Scope) -> Self {
         Self {
             scope,
-            exact_scope: false,
+            automatic: Some(Arc::default()),
             frontend: false,
         }
     }
     pub fn exact(scope: Scope) -> Self {
         Self {
             scope,
-            exact_scope: true,
+            automatic: None,
             frontend: false,
         }
     }
@@ -53,16 +107,10 @@ impl Client {
     }
 
     pub async fn observe_service(current: Option<Scope>) -> ServiceStatus {
-        confirm_service(current, || async {
-            tokio::task::spawn_blocking(Self::service_status)
-                .await
-                .unwrap_or_else(|_| ServiceStatus {
-                    installed: true,
-                    detail: Some("Service query was interrupted".into()),
-                    ..Default::default()
-                })
-        })
-        .await
+        if simulation_only() {
+            return ServiceStatus::default();
+        }
+        confirm_service(current, crate::system_probe::service_status).await
     }
 
     pub fn desktop_start_hidden() -> bool {
@@ -70,38 +118,55 @@ impl Client {
         preferences.gui && preferences.start_hidden.unwrap_or(false)
     }
 
-    pub async fn retire_legacy_personal_autostart() -> Result<(), AppError> {
-        if simulation_only() {
+    pub async fn refresh_personal_autostart() -> Result<(), AppError> {
+        if simulation_only() || is_portable() {
             return Ok(());
         }
         let mut preferences = read_preferences();
-        if !preferences.engine {
+        let prefer_desktop = preferences.gui && preferences.engine;
+        let Some(enabled) = super::maintenance::engine_startup_change(prefer_desktop)? else {
             return Ok(());
-        }
+        };
         super::maintenance::execute(
             Scope::User,
-            super::maintenance::MaintenanceAction::SetAutostart { enabled: false },
+            super::maintenance::MaintenanceAction::SetAutostart { enabled },
             false,
         )
         .await?;
-        preferences.engine = false;
-        write_preferences(&preferences)
+        if preferences.engine != enabled {
+            preferences.engine = enabled;
+            write_preferences(&preferences)?;
+        }
+        Ok(())
+    }
+    /// Literal host inventory for maintenance preflight, even in a simulation.
+    pub async fn host_service_status() -> ServiceStatus {
+        crate::system_probe::service_status().await
     }
     pub fn service_status() -> ServiceStatus {
         if simulation_only() {
             ServiceStatus::default()
         } else {
-            bitnet_platform::service::status()
+            crate::system_probe::blocking_status()
         }
     }
-    pub fn effective_scope(&self) -> Scope {
-        if self.exact_scope || simulation_only() {
-            return self.scope;
+    fn selected_scope(&self) -> Result<Scope, &ScopeCache> {
+        if self.scope == Scope::User && !simulation_only() {
+            if let Some(cache) = self.automatic.as_deref() {
+                return cache.get().ok_or(cache);
+            }
         }
-        if self.scope == Scope::User && bitnet_platform::service::status().installed {
-            Scope::System
-        } else {
-            self.scope
+        Ok(self.scope)
+    }
+    /// Synchronous launchers may need a scope before any runtime exists.
+    pub fn effective_scope(&self) -> Scope {
+        self.selected_scope()
+            .unwrap_or_else(|cache| cache.set(Self::service_status()))
+    }
+    pub async fn resolve_scope(&self) -> Scope {
+        match self.selected_scope() {
+            Ok(scope) => scope,
+            Err(cache) => cache.set(crate::system_probe::service_status().await),
         }
     }
     pub async fn command(&self, command: Command) -> Result<ReplyData, AppError> {
@@ -114,7 +179,7 @@ impl Client {
             _ => None,
         };
         if let Some((limit, mut before)) = history {
-            let client = Self::exact(self.effective_scope());
+            let client = Self::exact(self.resolve_scope().await);
             let mut remaining = limit.clamp(1, 1000);
             let mut all = Vec::new();
             while remaining > 0 {
@@ -178,7 +243,7 @@ impl Client {
             }
             return super::ipc::request(Scope::User, command).await;
         }
-        let effective = self.effective_scope();
+        let effective = self.resolve_scope().await;
         if effective == Scope::System
             && matches!(command, Command::Shutdown)
             && !crate::maintenance::system_service_supported()
@@ -193,7 +258,7 @@ impl Client {
         if personal {
             if let Command::SettingsPut { settings, .. } = &mut command {
                 settings.validate()?;
-                requested_preferences = Some(UserPreferences {
+                requested_preferences = (!is_portable()).then_some(UserPreferences {
                     engine: settings.user_autostart,
                     gui: settings.gui_autostart,
                     start_hidden: self.frontend.then_some(settings.start_hidden),
@@ -202,6 +267,10 @@ impl Client {
                 let current = super::ipc::request(effective, Command::Status)
                     .await?
                     .snapshot()?;
+                if is_portable() {
+                    settings.auto_update = current.settings.auto_update;
+                    settings.start_hidden = current.settings.start_hidden;
+                }
                 settings.user_autostart = current.settings.user_autostart;
                 settings.gui_autostart = current.settings.gui_autostart;
                 if self.frontend {
@@ -209,7 +278,13 @@ impl Client {
                 }
             }
         }
-        let mut result = super::ipc::request(effective, command).await?;
+        let mut result = super::ipc::request(effective, command)
+            .await
+            .inspect_err(|_| {
+                if let Some(cache) = &self.automatic {
+                    *cache.0.lock().unwrap() = None;
+                }
+            })?;
         if let Some(mut preferences) = requested_preferences {
             let old = read_preferences();
             if self.frontend {
@@ -309,22 +384,22 @@ impl Client {
                 "安装维护正在交接认证控制权，请等待完成",
             ));
         }
-        if self.effective_scope() == Scope::System {
-            return Err(AppError::new(
-                ErrorCode::Unavailable,
-                "系统后台未就绪；不会启动第二个用户认证引擎，请检查或修复服务",
-            ));
+        // Starting a new controller always requires a fresh observation.
+        if self.scope == Scope::System {
+            return Err(system_unavailable());
         }
-        if self.exact_scope {
-            let service = Self::service_status();
-            if service.running
-                || (service.detail.is_some() && (!self.frontend || service.installed))
-            {
-                return Err(AppError::new(
-                    ErrorCode::Busy,
-                    "请先停止系统后台，再启动个人引擎",
-                ));
+        let service = crate::system_probe::fresh_status().await;
+        if let Some(cache) = &self.automatic {
+            if cache.set(service) == Scope::System {
+                return Err(system_unavailable());
             }
+        } else if service.running
+            || (service.detail.is_some() && (!self.frontend || service.installed))
+        {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "请先停止系统后台，再启动个人引擎",
+            ));
         }
         let executable = engine_path()?;
         let mut process = Process::new(executable);
@@ -341,10 +416,15 @@ impl Client {
         process
             .spawn()
             .map_err(|_| AppError::new(ErrorCode::Unavailable, "无法启动认证引擎；请修复安装"))?;
-        for _ in 0..40 {
+        // One startup budget covers both the retry delay and IPC. A bound on
+        // the retry count alone would allow each read to consume 30 seconds.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+        loop {
             tokio::time::sleep(Duration::from_millis(100)).await;
-            if self.status().await.is_ok() {
-                return Ok(());
+            match tokio::time::timeout_at(deadline, self.status()).await {
+                Ok(Ok(_)) => return Ok(()),
+                Ok(Err(_)) if tokio::time::Instant::now() < deadline => continue,
+                _ => break,
             }
         }
         Err(AppError::new(
@@ -353,6 +433,13 @@ impl Client {
         ))
     }
 }
+fn system_unavailable() -> AppError {
+    AppError::new(
+        ErrorCode::Unavailable,
+        "系统后台未就绪；不会启动第二个用户认证引擎，请检查或修复服务",
+    )
+}
+
 fn simulation_only() -> bool {
     std::env::var("BITNET_SIMULATE_ONLY").as_deref() == Ok("1")
 }
@@ -408,9 +495,9 @@ pub fn engine_path() -> Result<PathBuf, AppError> {
     let current = std::env::current_exe()
         .map_err(|_| AppError::new(ErrorCode::Unavailable, "无法定位安装目录"))?;
     Ok(current.with_file_name(if cfg!(windows) {
-        "bitengine.exe"
+        "bitnet-engine.exe"
     } else {
-        "bitengine"
+        "bitnet-engine"
     }))
 }
 
@@ -474,6 +561,62 @@ impl Ipv6Observer {
 #[cfg(test)]
 mod polling_tests {
     use super::*;
+
+    #[test]
+    fn scope_cache_expires_and_query_uncertainty_prevents_fallback() {
+        let cache = ScopeCache::default();
+        assert_eq!(cache.get(), None);
+        assert_eq!(cache.set(ServiceStatus::default()), Scope::User);
+        assert_eq!(cache.get(), Some(Scope::User));
+        *cache.0.lock().unwrap() = Some((Instant::now() - READ_GRACE, Scope::User));
+        assert_eq!(cache.get(), None);
+        assert_eq!(
+            cache.set(ServiceStatus {
+                installed: true,
+                detail: Some("unavailable".into()),
+                ..Default::default()
+            }),
+            Scope::System
+        );
+        assert_eq!(cache.get(), None);
+    }
+
+    #[tokio::test]
+    async fn exact_clients_skip_service_resolution() {
+        for scope in [Scope::User, Scope::System] {
+            let client = Client::frontend(scope);
+            assert_eq!(client.effective_scope(), scope);
+            assert_eq!(client.resolve_scope().await, scope);
+        }
+    }
+
+    #[test]
+    fn portable_identity_requires_the_exact_sibling_marker() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target/runtime-tests")
+            .join(format!("portable-{}-{}", std::process::id(), now_ms()));
+        let folder = root.join("BitNet.Portable");
+        std::fs::create_dir_all(&folder).unwrap();
+        let exe = folder.join("bitnet-gui.exe");
+        // Neither an SFX-like folder name nor a missing service MSI implies portable.
+        std::fs::write(folder.join(".ready"), []).unwrap();
+        assert!(!portable_layout(&exe));
+        let marker = folder.join("bitnet.portable");
+        std::fs::create_dir(&marker).unwrap();
+        assert!(!portable_layout(&exe));
+        std::fs::remove_dir(&marker).unwrap();
+        std::fs::write(&marker, b"invalid").unwrap();
+        assert!(!portable_layout(&exe));
+        std::fs::write(&marker, []).unwrap();
+        for binary in ["bitnet-gui.exe", "bitnet-tui.exe", "bitnet-tray.exe"] {
+            assert!(portable_layout(&folder.join(binary)));
+            assert!(!portable_layout(&root.join(binary)));
+        }
+        std::fs::remove_file(marker).unwrap();
+        std::fs::remove_file(folder.join(".ready")).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir(root).unwrap();
+    }
 
     #[tokio::test]
     async fn service_restart_does_not_move_the_frontend_to_another_scope() {

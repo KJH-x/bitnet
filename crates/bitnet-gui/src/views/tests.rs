@@ -209,6 +209,136 @@ fn deleting_a_network_item_identifies_it_by_name() {
     }
 }
 
+fn ipv6_host_adapter() -> bitnet_core::NetworkInterface {
+    let mut adapter = crate::tests::login_fixture()
+        .snapshot
+        .unwrap()
+        .interfaces
+        .remove(0);
+    adapter.id = "00112233-4455-6677-8899-aabbccddeeff".into();
+    adapter.name = "vEthernet (External)".into();
+    adapter.virtual_adapter = true;
+    adapter.alternate_adapter = true;
+    adapter.ipv6_enabled = Some(true);
+    adapter.ipv6_maintenance = bitnet_core::Ipv6MaintenanceRole::Connected;
+    adapter.ipv6_details.push(Ipv6AddressInfo {
+        state: bitnet_core::Ipv6AddressState::Deprecated,
+        prefix_origin: bitnet_core::Ipv6Origin::Dhcp,
+        valid_lifetime: bitnet_core::Ipv6Lifetime::Seconds(3600),
+        ..Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap())
+    });
+    adapter
+}
+
+#[test]
+fn ipv6_maintenance_checks_host_role_binding_and_current_address_source() {
+    use bitnet_core::{Ipv6MaintenanceRole as Role, Ipv6Origin};
+    let mut app = crate::tests::fixture();
+    let mut adapter = ipv6_host_adapter();
+    let interface = ipv6_maintenance_target(&adapter).unwrap();
+    let renew = MaintenanceAction::RenewDhcpv6 {
+        interface: interface.clone(),
+    };
+    let refresh = MaintenanceAction::RefreshSlaac {
+        interface: interface.clone(),
+    };
+    let enable = MaintenanceAction::EnableIpv6 { interface };
+    assert!(ipv6_action_available(&adapter, &renew));
+    assert!(!ipv6_action_available(&adapter, &refresh));
+    assert!(!ipv6_action_available(&adapter, &enable));
+    for language in [Language::English, Language::Chinese] {
+        app.language = language;
+        let caption = app.ipv6_address_summary(&adapter);
+        assert!(caption.contains(app.t("DHCPv6 已弃用", "DHCPv6 deprecated")));
+        assert!(caption.contains(app.t("无首选地址", "No preferred address")));
+    }
+    adapter.ipv6_details[0].prefix_origin = Ipv6Origin::RouterAdvertisement;
+    assert!(!ipv6_action_available(&adapter, &renew));
+    assert!(ipv6_action_available(&adapter, &refresh));
+    adapter.ipv6_details[0].prefix_origin = Ipv6Origin::Manual;
+    assert!(!ipv6_action_available(&adapter, &renew));
+    assert!(!ipv6_action_available(&adapter, &refresh));
+    assert!(app.ipv6_address_summary(&adapter).contains("静态配置"));
+    adapter.ipv6_details.clear();
+    adapter.ipv6_config.dhcp = Some(true);
+    adapter.ipv6_config.managed = Some(true);
+    assert!(ipv6_action_available(&adapter, &renew));
+    assert!(!app.ipv6_address_summary(&adapter).contains("DHCPv6"));
+    adapter.ipv6_enabled = Some(false);
+    assert!(ipv6_action_available(&adapter, &enable));
+    assert!(!ipv6_action_available(&adapter, &renew));
+    for role in [
+        Role::Disconnected,
+        Role::NoHost,
+        Role::HostOnly,
+        Role::Unsupported,
+        Role::Unknown,
+    ] {
+        adapter.ipv6_maintenance = role;
+        assert!(ipv6_maintenance_target(&adapter).is_none());
+        assert!(!ipv6_action_available(&adapter, &enable));
+    }
+}
+
+#[tokio::test]
+async fn ipv6_mixed_source_controls_fit_compact_and_normal_widths() {
+    let renderer =
+        <iced::Renderer as Headless>::new(renderer::Settings::default(), Some("vello-cpu"))
+            .await
+            .unwrap();
+    let mut app = crate::tests::fixture();
+    let mut adapter = ipv6_host_adapter();
+    adapter.ipv6_details.push(Ipv6AddressInfo {
+        state: bitnet_core::Ipv6AddressState::Preferred,
+        prefix_origin: bitnet_core::Ipv6Origin::RouterAdvertisement,
+        ..Ipv6AddressInfo::unknown("2001:da8::2".parse().unwrap())
+    });
+    for language in [Language::English, Language::Chinese] {
+        app.language = language;
+        let caption = app.ipv6_address_summary(&adapter);
+        assert!(caption.contains("SLAAC") && caption.contains("DHCPv6"));
+        assert!(!caption.contains(app.t("无首选地址", "No preferred address")));
+        for width in [228., 476.] {
+            let viewport = Size::new(width, 240.);
+            let mut view = app.ipv6_actions(&adapter);
+            let mut tree = Tree::empty();
+            tree.diff(view.as_widget_mut());
+            let node = view.as_widget_mut().layout(
+                &mut tree,
+                &renderer,
+                &layout::Limits::new(Size::ZERO, viewport),
+            );
+            let mut output = AddressRows::default();
+            view.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &Rectangle::with_size(viewport),
+                &renderer,
+                &mut output,
+            );
+            assert_eq!(output.labels.len(), 4);
+            for name in [
+                app.t("续租 DHCPv6", "Renew DHCPv6"),
+                app.t("刷新 SLAAC", "Refresh SLAAC"),
+                app.t("重置 IPv6 绑定", "Reset IPv6 binding"),
+                app.t("禁用 IPv6", "Disable IPv6"),
+            ] {
+                let (_, bounds) = output
+                    .labels
+                    .iter()
+                    .find(|(label, _)| label == name)
+                    .unwrap();
+                assert!(bounds.x >= 0. && bounds.x + bounds.width <= width + 0.5);
+                assert!(bounds.height > 0. && bounds.y + bounds.height <= viewport.height);
+            }
+            for pair in output.labels.windows(2) {
+                let (a, b) = (pair[0].1, pair[1].1);
+                assert!(a.x + a.width <= b.x || a.y + a.height <= b.y);
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn dashboard_footer_and_compact_toolbar_fit_their_controls() {
     for bytes in [
@@ -259,6 +389,23 @@ async fn dashboard_footer_and_compact_toolbar_fit_their_controls() {
     app.snapshot.as_mut().unwrap().session.auth = AuthState::Authenticated;
     app.page = Page::Dashboard;
     for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        for (compact, size) in [
+            (true, Size::new(320., 262.)),
+            (false, Size::new(860., 480.)),
+        ] {
+            app.dashboard.compact = compact;
+            app.dashboard.size = Some(size);
+            for portable in [true, false] {
+                app.portable = portable;
+                app.dashboard.back = 1;
+                let controls = regions(&app, size);
+                let has = |value: &str| controls.labels.iter().any(|(text, _, _)| text == value);
+                assert_eq!(has(app.t("便捷模式", "Portable")), portable);
+                assert_eq!(has(app.t("后台服务", "Service")), !portable);
+            }
+        }
+
         app.language = language;
         app.dashboard.compact = false;
         app.dashboard.back = 0;
@@ -475,6 +622,29 @@ async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
             .find(|(label, _)| label == app.t("浏览器", "Browsers"))
             .expect("browser detection with engine disconnected");
         assert!(entry.y + entry.height <= size.height);
+        let message = app.t("后台连接超时", "Engine connection timed out");
+        app.connection_error = Some(AppError::new(ErrorCode::Unavailable, message));
+        for portable in [true, false] {
+            app.portable = portable;
+            let output = inspect(app.shell(), size);
+            let find = |text: &str| {
+                output
+                    .labels
+                    .iter()
+                    .find(|(label, _)| label == text)
+                    .map(|(_, r)| *r)
+            };
+            let browser = find(app.t("浏览器", "Browsers")).unwrap();
+            let error = find(message).unwrap();
+            assert!(browser.y + browser.height < error.y);
+            assert!(error.y + error.height <= size.height);
+            assert_eq!(
+                find(app.t("后台服务", "Background service")).is_some(),
+                !portable
+            );
+            assert!(output.horizontal_overflow.iter().all(|width| *width <= 0.5));
+        }
+        app.connection_error = None;
     }
 }
 

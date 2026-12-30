@@ -442,11 +442,6 @@ fn content_font(value: &str) -> Font {
     }
 }
 
-fn is_preferred(info: &Ipv6AddressInfo) -> bool {
-    use bitnet_core::Ipv6AddressPresentation::{Preferred, TemporaryPreferred};
-    matches!(info.presentation(), Preferred | TemporaryPreferred)
-}
-
 fn sized_chip<'a>(
     value: &str,
     revealed: Option<&str>,
@@ -1187,51 +1182,46 @@ impl App {
     }
 
     fn notice_banner(&self) -> Option<Element<'_, Message>> {
-        let activity = if self.connecting {
-            Some(self.t("正在连接本机引擎…", "Connecting to the local engine…"))
-        } else if self.busy && (!self.compact_dashboard() || self.page != Page::Dashboard) {
-            Some(self.t("正在处理…", "Working…"))
-        } else {
-            None
-        };
-        let (is_error, message, action) = if let Some((error, message)) = &self.notice {
-            (
+        if let Some((error, message)) = &self.notice {
+            let dismiss = if self.compact_dashboard() {
+                "×"
+            } else {
+                self.t("关闭", "Dismiss")
+            };
+            return Some(self.message_banner(
                 *error,
-                message.as_str(),
-                Some((
-                    if self.compact_dashboard() {
-                        "×"
-                    } else {
-                        self.t("关闭", "Dismiss")
-                    },
-                    Message::DismissNotice,
-                )),
-            )
-        } else if let Some(error) = &self.connection_error {
-            (
-                true,
-                error.message.as_str(),
-                Some((
-                    self.t("后台服务", "Background service"),
-                    Message::Navigate(Page::Service),
-                )),
-            )
+                message,
+                Some((dismiss, Message::DismissNotice)),
+            ));
+        }
+        let activity = if self.connecting && self.snapshot_current {
+            self.t("正在连接本机引擎…", "Connecting to the local engine…")
+        } else if self.busy && (!self.compact_dashboard() || self.page != Page::Dashboard) {
+            self.t("正在处理…", "Working…")
         } else {
-            let activity = activity?;
-            return Some(
-                container(text(activity).size(design::get().typography.meta))
-                    .padding([6, 12])
-                    .style(design::panel)
-                    .into(),
-            );
+            return None;
         };
+        Some(
+            container(text(activity).size(design::get().typography.meta))
+                .padding([6, 12])
+                .style(design::panel)
+                .into(),
+        )
+    }
+
+    fn message_banner<'a>(
+        &self,
+        is_error: bool,
+        message: &'a str,
+        action: Option<(&'static str, Message)>,
+    ) -> Element<'a, Message> {
         let ink = if is_error {
             design::danger
         } else {
             design::success
         };
         let limit = if self.compact_dashboard() {
-            if self.notice.is_some() {
+            if matches!(action, Some((_, Message::DismissNotice)) | None) {
                 248.
             } else {
                 154.
@@ -1254,13 +1244,11 @@ impl App {
                     .style(design::bare_button),
             );
         }
-        Some(
-            container(banner)
-                .padding([5, 8])
-                .width(Length::Shrink.max(NARROW))
-                .style(design::panel)
-                .into(),
-        )
+        container(banner)
+            .padding([5, 8])
+            .width(Length::Shrink.max(NARROW))
+            .style(design::panel)
+            .into()
     }
 
     fn rule<'a>(vertical: bool) -> Element<'a, Message> {
@@ -1274,7 +1262,7 @@ impl App {
 
     fn main_shell(&self) -> Element<'_, Message> {
         let home = self.home();
-        if self.page == Page::Dashboard {
+        if self.page == Page::Dashboard || (self.portable && self.page == Page::Service) {
             return home;
         }
         let width = match self.page {
@@ -1552,7 +1540,7 @@ impl App {
                 revealed,
                 true,
                 true,
-                info.is_some_and(is_preferred),
+                info.is_some_and(Ipv6AddressInfo::is_preferred),
             )
         };
         let caption = text(self.t("本机 IPv6", "Local IPv6"))
@@ -2012,7 +2000,7 @@ impl App {
                                     .iter()
                                     .chain(snapshot.interfaces.iter().flat_map(|i| &i.ipv6_details))
                                     .find(|i| i.address == addr)
-                                    .is_some_and(is_preferred)
+                                    .is_some_and(Ipv6AddressInfo::is_preferred)
                             });
                         let address =
                             sized_chip(&value, self.address_visible(), true, true, preferred);
@@ -2029,6 +2017,14 @@ impl App {
                         self.t("本机 IPv6", "Local IPv6"),
                         chip(health.local_ipv6, true),
                     ));
+                    if let Some(adapter) = ipv6_adapter(snapshot) {
+                        evidence = evidence
+                            .push(detail_pair(self.t("网卡", "Adapter"), adapter.name.clone()))
+                            .push(detail_pair(
+                                self.t("地址状态", "Address status"),
+                                self.ipv6_address_summary(adapter),
+                            ));
+                    }
                     evidence = evidence.push(self.detail_value(
                         self.t("站点所见出口 IPv6", "IPv6 seen by site"),
                         chip(health.confirmed_ipv6(), false),
@@ -2132,7 +2128,7 @@ impl App {
                 .and_then(ipv6_adapter)
                 .filter(|adapter| ipv6_maintenance_target(adapter).is_some())
             {
-                content = content.push(self.ipv6_actions(adapter, false));
+                content = content.push(self.ipv6_actions(adapter));
             }
         }
         self.dialog(
@@ -3440,16 +3436,8 @@ impl App {
                 MaintenanceAction::EnableIpv6 { .. }
                 | MaintenanceAction::DisableIpv6 { .. }
                 | MaintenanceAction::ResetIpv6 { .. }
-                | MaintenanceAction::RenewIpv6 { .. } => {
-                    let title = match action {
-                        MaintenanceAction::EnableIpv6 { .. } => self.t("启用 IPv6？", "Enable IPv6?"),
-                        MaintenanceAction::DisableIpv6 { .. } => self.t("禁用 IPv6？", "Disable IPv6?"),
-                        MaintenanceAction::RenewIpv6 { .. } => self.t("续租 IPv6 地址？", "Renew the IPv6 address?"),
-                        _ => self.t("重启 IPv6？", "Restart IPv6?"),
-                    };
-                    (title, self.t("Windows 会请求管理员确认。更改期间，远程桌面或正在使用的网络连接可能会断开。", "Windows will ask for administrator approval. Remote Desktop or other active connections may drop."))
-                },
-                MaintenanceAction::RenewDhcpv6 { .. }
+                | MaintenanceAction::RenewDhcpv6 { .. }
+                | MaintenanceAction::RefreshSlaac { .. }
                 | MaintenanceAction::RestartIpv6Adapter { .. }
                 | MaintenanceAction::FlushDnsCache
                 | MaintenanceAction::ResetIpv6Stack => (

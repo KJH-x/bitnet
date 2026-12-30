@@ -29,7 +29,7 @@ The package includes a terminal interface and an on-demand web log viewer.
 %install
 install -d "%{buildroot}%{_bindir}" "%{buildroot}%{_datadir}/applications" \
     "%{buildroot}%{_datadir}/icons/hicolor/scalable/apps" "%{buildroot}%{_docdir}/bitnet"
-for program in bitengine bitctl bitmaint bitnet-gui bitnet-tray bitnet-tui bitnet-web; do
+for program in bitnet-engine bitnet-cli bitnet-maint bitnet-gui bitnet-tray bitnet-tui bitnet-web; do
     install -m 0755 "$program" "%{buildroot}%{_bindir}/$program"
 done
 install -m 0644 "%{SOURCE1}" "%{buildroot}%{_datadir}/applications/bitnet.desktop"
@@ -39,9 +39,9 @@ install -m 0644 licenses/* "%{buildroot}%{_docdir}/bitnet"
 %files
 %license LICENSE
 %doc %{_docdir}/bitnet/
-%{_bindir}/bitengine
-%{_bindir}/bitctl
-%{_bindir}/bitmaint
+%{_bindir}/bitnet-engine
+%{_bindir}/bitnet-cli
+%{_bindir}/bitnet-maint
 %{_bindir}/bitnet-gui
 %{_bindir}/bitnet-tray
 %{_bindir}/bitnet-tui

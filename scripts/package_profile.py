@@ -5,9 +5,9 @@ import argparse
 
 
 LITE_APPLICATIONS = {
-    "bitengine": "bitnet-runtime",
-    "bitctl": "bitnet-cli",
-    "bitmaint": "bitnet-runtime",
+    "bitnet-engine": "bitnet-runtime",
+    "bitnet-cli": "bitnet-cli",
+    "bitnet-maint": "bitnet-runtime",
     "bitnet-tui": "bitnet-tui",
     "bitnet-web": "bitnet-web",
 }

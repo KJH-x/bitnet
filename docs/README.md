@@ -4,7 +4,11 @@
 
 开发分支的[账号接替规则](dev/FRONTENDS.md#按网关用量自动切换账号)和[发布页验收](dev/RELEASE.md#github-发布页验收)分别记录功能与发行条件。
 
+Windows 的[便捷模式](INSTALL.md#windows-便捷模式)列出单文件版、Setup 与完整 ZIP 的选择方法。[客户端识别](dev/FRONTENDS.md#windows-便捷模式)和[打包校验](dev/RELEASE.md#windows-便捷模式校验)说明开发分支的实现范围。
+
 定位 0.3.7 时，先看[验证结果与实机待办](dev/STATUS.md)，再按需查看[桌面交互](dev/UI-030-LAYOUT.md)、[平台范围](dev/PLATFORM-PARITY.md)和[签名与发布](dev/RELEASE.md)。
+
+每项修改按[开发与验收原则](dev/STATUS.md#开发与验收原则)记录行为、影响和验证结果。下一次公开发布须在下载表后注明[兼容性政策](dev/RELEASE.md#兼容性说明)。
 
 ## 面向使用者与运维
 
@@ -56,7 +60,7 @@
 
 1. **版本号一致**：`Cargo.toml` 的 `version`、根 `README.md` 的版本表述、`dev/RELEASE.md` 的「当前源码版本」与输出目录示例、`dist/` 实际目录名。
 2. **`dev/STATUS.md` 有新版本段**：包含门禁实际数字（`cargo test --locked --workspace` 的 passed/ignored 数、`iced_renderer` 项数）、打包产物与哈希前缀、以及**未验证项**。
-3. **`INSTALL.md` 与实际产物一致**：安装模式、MSI 数量与文件名（Client / ClientMachine / Service）、静默参数、Setup 与 `bitmaint` 的交接方式。
+3. **`INSTALL.md` 与实际产物一致**：安装模式、MSI 数量与文件名（Client / ClientMachine / Service）、静默参数、Setup 与 `bitnet-maint` 的交接方式。
 4. **`dev/RELEASE.md` 证据段**：源码指纹、签名方式、产物清单、已失效的归档路径要么更新要么删除。
 5. **`dev/PLATFORM-PARITY.md`**：基线版本与平台支持状态；`dev/STATUS.md` 只引用它，不重复写矩阵。
 6. **`dev/FEATURE-MATRIX.md`**：新增/移除能力同步勾选，快照声明里的复核日期更新；它不承担“现状态”职责。

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Exercise the installed CLI/IPC contract with a private, simulation-only engine.
 
-Uses only the Python standard library. Build bitengine and bitctl first. Nothing
+Uses only the Python standard library. Build bitnet-engine and bitnet-cli first. Nothing
 installs a service, modifies login items, or contacts the campus gateway. Fixture
 passwords are supplied over stdin and never printed, even on assertion failure.
 """
@@ -145,9 +145,9 @@ class Harness:
         self.deadline = time.monotonic() + seconds
         self.binaries = binaries.resolve()
         extension = ".exe" if os.name == "nt" else ""
-        self.engine_exe = self.binaries / ("bitengine" + extension)
-        self.cli_exe = self.binaries / ("bitctl" + extension)
-        require(self.engine_exe.is_file() and self.cli_exe.is_file(), "Build bitengine and bitctl before running this test")
+        self.engine_exe = self.binaries / ("bitnet-engine" + extension)
+        self.cli_exe = self.binaries / ("bitnet-cli" + extension)
+        require(self.engine_exe.is_file() and self.cli_exe.is_file(), "Build bitnet-engine and bitnet-cli before running this test")
         base = PROJECT / ".local" / "e2e"
         base.mkdir(parents=True, exist_ok=True)
         self.data_dir = base / (time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:10])

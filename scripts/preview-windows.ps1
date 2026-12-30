@@ -3,7 +3,7 @@ $bin = $PSScriptRoot
 $dir = Join-Path $bin ('.preview-data\' + [Guid]::NewGuid().ToString('N'))
 $oldData = $env:BITNET_DATA_DIR
 $oldSimulate = $env:BITNET_SIMULATE_ONLY
-$ctl = Join-Path $bin 'bitctl.exe'
+$ctl = Join-Path $bin 'bitnet-cli.exe'
 $started = $false
 try {
     $env:BITNET_DATA_DIR = $dir

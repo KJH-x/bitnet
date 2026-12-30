@@ -2,19 +2,19 @@
 use bitnet_core::{AppError, ErrorCode, Scope};
 use bitnet_runtime::maintenance::{self, InterfaceTarget, MaintenanceAction, UpdateManifestId};
 #[cfg(windows)]
-#[path = "bitmaint/setup_apply.rs"]
+#[path = "bitnet-maint/setup_apply.rs"]
 mod setup_apply;
 #[cfg(windows)]
-#[path = "bitmaint/setup_msi.rs"]
+#[path = "bitnet-maint/setup_msi.rs"]
 mod setup_msi;
 #[cfg(windows)]
-#[path = "bitmaint/setup_probe.rs"]
+#[path = "bitnet-maint/setup_probe.rs"]
 mod setup_probe;
 #[cfg(windows)]
-#[path = "bitmaint/setup_processes.rs"]
+#[path = "bitnet-maint/setup_processes.rs"]
 mod setup_processes;
 #[cfg(windows)]
-#[path = "bitmaint/setup_recovery.rs"]
+#[path = "bitnet-maint/setup_recovery.rs"]
 mod setup_recovery;
 
 fn parse_arguments(args: &[String]) -> Result<(Scope, MaintenanceAction, bool, bool), AppError> {
@@ -113,10 +113,10 @@ fn parse_arguments(args: &[String]) -> Result<(Scope, MaintenanceAction, bool, b
 fn main() {
     let args = std::env::args().skip(1).collect::<Vec<_>>();
     if matches!(args.as_slice(), [option] if option == "--help" || option == "-h") {
-        println!("BitNet maintenance\nUsage: bitmaint --scope user|system --action ACTION [--interactive] [--purge] [--interface GUID@index] [--manifest-sha256 SHA256]\nActions: service-install, service-start, service-stop, service-remove, repair,\n         check-update, install-update, rollback-update, autostart-on, autostart-off,\n         gui-autostart-on, gui-autostart-off, ipv6-enable, ipv6-disable, ipv6-reset, ipv6-renew,\n         ipv6-renew-dhcp, ipv6-restart-adapter, ipv6-flush-dns, ipv6-stack-reset\nIPv6 actions require Windows and system scope. Adapter-specific actions require --interface GUID@index.\n--purge is valid only with service-remove. --manifest-sha256 is valid only with install-update.\nNoninteractive operations never elevate.");
+        println!("BitNet maintenance\nUsage: bitnet-maint --scope user|system --action ACTION [--interactive] [--purge] [--interface GUID@index] [--manifest-sha256 SHA256]\nActions: service-install, service-start, service-stop, service-remove, repair,\n         check-update, install-update, rollback-update, autostart-on, autostart-off,\n         gui-autostart-on, gui-autostart-off, ipv6-enable, ipv6-disable, ipv6-reset,\n         ipv6-refresh-slaac, ipv6-renew-dhcp, ipv6-restart-adapter, ipv6-flush-dns, ipv6-stack-reset\nIPv6 actions require Windows and system scope. Adapter-specific actions require --interface GUID@index.\nipv6-refresh-slaac briefly resets the IPv6 binding. ipv6-renew-dhcp requests a DHCPv6 lease.\n--purge is valid only with service-remove. --manifest-sha256 is valid only with install-update.\nNoninteractive operations never elevate.");
         #[cfg(windows)]
         println!(
-            "Read-only setup inventory: bitmaint --scope user --action setup-probe [--json|--line]\nCheck Windows Installer availability: bitmaint --scope user --action setup-msi-ready"
+            "Read-only setup inventory: bitnet-maint --scope user --action setup-probe [--json|--line]\nCheck Windows Installer availability: bitnet-maint --scope user --action setup-msi-ready"
         );
         return;
     }
@@ -277,12 +277,12 @@ mod tests {
             "--scope",
             "system",
             "--action",
-            "ipv6-renew",
+            "ipv6-refresh-slaac",
             "--interface",
             selector,
         ])
         .unwrap();
-        assert!(matches!(action, MaintenanceAction::RenewIpv6 { .. }));
+        assert!(matches!(action, MaintenanceAction::RefreshSlaac { .. }));
         assert!(matches!(
             parse(&[
                 "--scope",
@@ -322,7 +322,8 @@ mod tests {
             MaintenanceAction::ResetIpv6Stack
         ));
         for args in [
-            vec!["--scope", "system", "--action", "ipv6-renew"],
+            vec!["--scope", "system", "--action", "ipv6-refresh-slaac"],
+            vec!["--action", "ipv6-renew", "--interface", selector],
             vec!["--action", "ipv6-enable", "--interface", "Ethernet@18"],
             vec![
                 "--action",

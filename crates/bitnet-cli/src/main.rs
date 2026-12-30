@@ -275,7 +275,7 @@ async fn run(args: &Args) -> Result<(), AppError> {
                 WebCommand::Start => (WebAction::Open, "已请求打开日志 Web 界面"),
                 WebCommand::Stop => (WebAction::Stop, "日志 Web 服务已停止"),
             };
-            bitnet_launcher::web(client.effective_scope(), action, false)
+            bitnet_launcher::web(client.resolve_scope().await, action, false)
                 .map_err(|error| frontend_error(error, "bitnet-web"))?;
             print_data(
                 ReplyData::Ok {
@@ -325,7 +325,7 @@ async fn run(args: &Args) -> Result<(), AppError> {
         }
         Commands::Service { action } => {
             if matches!(action, ServiceAction::Status) {
-                let status = bitnet_platform::service::status();
+                let status = Client::host_service_status().await;
                 println!("{}", serde_json::to_string_pretty(&status).unwrap());
             } else {
                 let action = match action {
@@ -376,7 +376,7 @@ async fn run(args: &Args) -> Result<(), AppError> {
                     "--password-stdin 需要明确 --yes 确认当前校园网连接",
                 ));
             }
-            let client = Client::exact(client.effective_scope());
+            let client = Client::exact(client.resolve_scope().await);
             client.ensure_running().await?;
             let mut snapshot = client.status().await?;
             if snapshot.active_binding.is_none() {
@@ -818,7 +818,7 @@ mod tests {
     #[test]
     fn one_time_login_accepts_stdin_without_a_plaintext_password_flag() {
         let args = Args::try_parse_from([
-            "bitctl",
+            "bitnet-cli",
             "login-once",
             "--username",
             "fixture",
@@ -835,7 +835,7 @@ mod tests {
             }) if username == "fixture"
         ));
         assert!(Args::try_parse_from([
-            "bitctl",
+            "bitnet-cli",
             "login-once",
             "--username",
             "fixture",

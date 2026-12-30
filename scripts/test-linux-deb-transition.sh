@@ -77,12 +77,12 @@ echo 'DEB paired migration, rollback, ownership and preserved data verified'
 test ! -d /run/systemd/system
 test ! -e /etc/bitnet
 test ! -L /etc/bitnet
-test ! -e /usr/bin/bitengine
+test ! -e /usr/bin/bitnet-engine
 install -d /usr/libexec/bitnet /usr/lib/bitnet/templates /lib/systemd/system
 install -m 0644 /installer/bitnet.service /usr/lib/bitnet/templates/bitnet.service
 install -m 0644 /installer/bitnet.service /lib/systemd/system/bitnet.service
 printf '#!/bin/sh\nexit 99\n' > "$work/fixture-executable"
-install -m 0755 "$work/fixture-executable" /usr/bin/bitengine
+install -m 0755 "$work/fixture-executable" /usr/bin/bitnet-engine
 if sh /installer/postinst configure > "$work/install-rejected" 2>&1; then
     echo 'Expected configure to reject a missing credential helper' >&2
     exit 1

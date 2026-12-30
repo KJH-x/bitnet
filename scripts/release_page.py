@@ -90,6 +90,13 @@ def validate_notes(text, args, repo):
     header, rows = table(changes, "功能")
     previous = parts[3].split()[1]
     previous_parts = tuple(map(int, previous.replace(".x", ".0").split(".")))
+    if previous_parts <= (0, 3, 7) < tuple(map(int, args.version.split("."))):
+        notice = downloads.rsplit("|", 1)[-1]
+        if not all(word in notice for word in ("兼容", "数据", "备份")):
+            raise ValueError("Describe compatibility and backups below the download table")
+        for old, current in (("bitctl", "bitnet-cli"), ("bitengine", "bitnet-engine"), ("bitmaint", "bitnet-maint")):
+            if old not in upgrade or current not in upgrade:
+                raise ValueError(f"Document the command change from {old} to {current}")
     if (previous_parts >= tuple(map(int, args.version.split(".")))
             or previous not in header[1] or args.version not in header[2]
             or not all(CJK.search(cell) for row in rows for cell in row)):

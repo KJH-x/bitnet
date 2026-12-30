@@ -10,6 +10,7 @@ pub enum Kind {
     Credentials,
     Vault,
     Update,
+    WindowError,
 }
 
 impl Kind {
@@ -19,6 +20,8 @@ impl Kind {
             (Self::Credentials, true) => "Your campus account needs attention. Automatic retries are paused. Open BitNet to check the account and replace its password.",
             (Self::Vault, false) => "安全凭据存储暂不可用。请打开 BitNet 查看提示并修复或重新输入账号。",
             (Self::Vault, true) => "Protected credentials are unavailable. Open BitNet to review the error and repair storage or enter the account again.",
+            (Self::WindowError, false) => "BitNet 窗口操作超时或失败。请检查待保存的设置，再从托盘重试。",
+            (Self::WindowError, true) => "The window did not respond. Check for unsaved settings and try again from the tray.",
             (Self::Update, false) => "发现可用更新。请打开 BitNet 的软件更新页面查看并确认安装。",
             (Self::Update, true) => "An update is available. Open the Updates page in BitNet to review it and confirm installation.",
         }

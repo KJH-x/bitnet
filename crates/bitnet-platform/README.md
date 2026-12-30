@@ -24,7 +24,7 @@ It contains no service installer and never changes routes, proxies, DNS, or camp
   never fall back to a plaintext key file. A missing key over an existing encrypted
   store is an error. Headless WSL tests do not contact the desktop keyring.
 - macOS user mode invokes native Security.framework generic-password APIs. System
-  mode uses a socket-activated root `bitkeychain` helper and a non-login `_bitnet`
+  mode uses a socket-activated root `bitnet-keychain` helper and a non-login `_bitnet`
   worker. The helper checks peer UID, provisions the boot-volatile runtime directory,
   and then accesses System.keychain with interactive unlock forbidden. The worker
   authenticates the helper as UID 0. Ordinary management clients cannot call this key

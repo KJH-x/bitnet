@@ -35,9 +35,13 @@ $result = [ordered]@{ adapters = @(); routes = @(); egress = @(); proxies = @()
 $adapters = @(Get-NetAdapter -IncludeHidden -ErrorAction SilentlyContinue | Select-Object -First 128)
 $interfaces = @(Get-NetIPInterface -ErrorAction SilentlyContinue)
 $addresses = @(Get-NetIPAddress -ErrorAction SilentlyContinue)
+$routes = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object {
+    $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1', '::/0', '::/1', '8000::/1')
+})
+
 $bindings = @{}
 Get-NetAdapterBinding -IncludeHidden -AllBindings -ErrorAction SilentlyContinue | ForEach-Object {
-    if ($_.ComponentID -in @('ms_tcpip6', 'ms_tcpip', 'vms_pp') -and $_.InstanceID) {
+    if ($_.ComponentID -in @('ms_tcpip6', 'ms_tcpip') -and $_.InstanceID) {
         $bindings[[string]$_.InstanceID] = [bool]$_.Enabled
     }
 }
@@ -53,15 +57,12 @@ foreach ($adapter in $adapters) {
         Select-Object -First 1
     $binding = $bindings["${guid}::ms_tcpip6"]
     $v4Bound = $bindings["${guid}::ms_tcpip"]
-    $switchPort = $bindings["${guid}::vms_pp"] -and !$v4Bound -and !$binding
-    $physical = $adapter.HardwareInterface -and $adapter.InterfaceType -in @(6, 71)
-    $hyperV = $adapter.InterfaceDescription -like 'Hyper-V Virtual Ethernet Adapter*' -and ($v4Bound -or $binding)
     $result.ipv6.adapters += [ordered]@{
         index = $index
         guid = $guid
         name = "$($adapter.Name)"
         link_up = ($adapter.Status -eq 'Up')
-        repair_eligible = [bool](($physical -or $hyperV) -and !$switchPort)
+        repair_eligible = [bool](Test-Ipv6Adapter $adapter $v4Bound $binding $addresses $routes)
         binding = $binding
         dhcp = "$($properties.Dhcp)"
         managed_address = "$($properties.ManagedAddressConfiguration)"
@@ -87,9 +88,7 @@ if ($ipv6DiagnosticResampleIndex) {
     exit 0
 }
 $resolvers = @(Get-DnsClientServerAddress -ErrorAction SilentlyContinue)
-$routes = @(Get-NetRoute -ErrorAction SilentlyContinue | Where-Object {
-    $_.DestinationPrefix -in @('0.0.0.0/0', '0.0.0.0/1', '128.0.0.0/1', '::/0', '::/1', '8000::/1')
-} | Select-Object -First 96)
+$routes = @($routes | Select-Object -First 96)
 $processes = @{}
 $proxyPattern = '(?i)clash|mihomo|tun2socks|wireguard|tailscale|openvpn|zerotier|sing.box|trojan|shadowsocks|v2ray|xray|windivert'
 foreach ($process in (Get-Process -ErrorAction SilentlyContinue)) {

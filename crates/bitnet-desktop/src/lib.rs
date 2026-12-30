@@ -1,6 +1,8 @@
 //! User-session desktop activation. The authentication engine has its own IPC.
 
 mod activation;
+mod lifecycle;
+pub use lifecycle::{allow_recovery, lifecycle};
 pub mod notifications;
 #[cfg(windows)]
 pub mod restart;
@@ -9,7 +11,8 @@ pub mod tray;
 #[cfg(windows)]
 pub use activation::StartupRequest;
 pub use activation::{
-    acquire, activation_retryable, request, show_startup_error, Incoming, Intent, Launch, Role,
+    acquire, activation_retryable, probe_tray, request, show_startup_error, Incoming, Intent,
+    Launch, Role,
 };
 
 use std::{
@@ -128,7 +131,7 @@ fn no_endpoint(error: &io::Error) -> bool {
 /// Never treat a bound endpoint as an available tray icon.
 pub fn ensure_tray() -> bool {
     let preview = preview_only();
-    match request(Role::Tray, Intent::Probe, preview) {
+    match probe_tray(preview) {
         Ok(ready) => return ready,
         Err(err) if err.kind() == io::ErrorKind::PermissionDenied => return false,
         Err(_) => {}
@@ -138,14 +141,14 @@ pub fn ensure_tray() -> bool {
     };
     let start = Instant::now();
     let ready = loop {
-        match request(Role::Tray, Intent::Probe, preview) {
+        match probe_tray(preview) {
             Ok(true) => break true,
             Ok(false) if start.elapsed() >= Duration::from_secs(2) => break false,
             Err(_) if start.elapsed() >= Duration::from_secs(2) => break false,
             _ => {}
         }
         if child.try_wait().ok().flatten().is_some() {
-            break request(Role::Tray, Intent::Probe, preview).unwrap_or(false);
+            break probe_tray(preview).unwrap_or(false);
         }
         thread::sleep(Duration::from_millis(40));
     };

@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 };
 
 static TRAY_STOPPING: AtomicBool = AtomicBool::new(false);
+static SESSION_ENDING: AtomicBool = AtomicBool::new(false);
 
 pub fn register(arguments: &str) {
     if !crate::preview_only() {
@@ -32,6 +33,10 @@ pub(crate) fn tray_stopping() -> bool {
     TRAY_STOPPING.load(Ordering::Acquire)
 }
 
+pub(crate) fn tray_suspending() -> bool {
+    tray_stopping() || SESSION_ENDING.load(Ordering::Acquire)
+}
+
 unsafe extern "system" fn tray_window_message(
     window: HWND,
     message: u32,
@@ -41,7 +46,14 @@ unsafe extern "system" fn tray_window_message(
     _: usize,
 ) -> LRESULT {
     match message {
-        WM_QUERYENDSESSION => 1,
+        WM_QUERYENDSESSION => {
+            SESSION_ENDING.store(true, Ordering::Release);
+            1
+        }
+        WM_ENDSESSION if wparam == 0 => {
+            SESSION_ENDING.store(false, Ordering::Release);
+            0
+        }
         WM_CLOSE => {
             TRAY_STOPPING.store(true, Ordering::Release);
             0

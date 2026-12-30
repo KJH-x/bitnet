@@ -40,7 +40,7 @@ pub enum MaintenanceAction {
     EnableIpv6 { interface: InterfaceTarget },
     DisableIpv6 { interface: InterfaceTarget },
     ResetIpv6 { interface: InterfaceTarget },
-    RenewIpv6 { interface: InterfaceTarget },
+    RefreshSlaac { interface: InterfaceTarget },
     RenewDhcpv6 { interface: InterfaceTarget },
     RestartIpv6Adapter { interface: InterfaceTarget },
     FlushDnsCache,
@@ -126,7 +126,7 @@ pub fn can_flush_dns_cache() -> bool {
             && Path::new("/run/systemd/resolve/stub-resolv.conf").is_file()
             && (bitnet_platform::service::is_admin()
                 || (Path::new("/usr/bin/pkexec").is_file()
-                    && root_helper(Path::new("/usr/libexec/bitnet/bitmaint")).is_ok()))
+                    && root_helper(Path::new("/usr/libexec/bitnet/bitnet-maint")).is_ok()))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
@@ -191,7 +191,7 @@ impl MaintenanceAction {
             Self::EnableIpv6 { interface }
             | Self::DisableIpv6 { interface }
             | Self::ResetIpv6 { interface }
-            | Self::RenewIpv6 { interface }
+            | Self::RefreshSlaac { interface }
             | Self::RenewDhcpv6 { interface }
             | Self::RestartIpv6Adapter { interface } => Some(interface),
             _ => None,
@@ -236,7 +236,7 @@ pub fn action_name(action: &MaintenanceAction) -> &'static str {
         MaintenanceAction::EnableIpv6 { .. } => "ipv6-enable",
         MaintenanceAction::DisableIpv6 { .. } => "ipv6-disable",
         MaintenanceAction::ResetIpv6 { .. } => "ipv6-reset",
-        MaintenanceAction::RenewIpv6 { .. } => "ipv6-renew",
+        MaintenanceAction::RefreshSlaac { .. } => "ipv6-refresh-slaac",
         MaintenanceAction::RenewDhcpv6 { .. } => "ipv6-renew-dhcp",
         MaintenanceAction::RestartIpv6Adapter { .. } => "ipv6-restart-adapter",
         MaintenanceAction::FlushDnsCache => "ipv6-flush-dns",
@@ -264,7 +264,7 @@ pub fn parse_action_with_interface(
         "ipv6-enable"
             | "ipv6-disable"
             | "ipv6-reset"
-            | "ipv6-renew"
+            | "ipv6-refresh-slaac"
             | "ipv6-renew-dhcp"
             | "ipv6-restart-adapter"
     ) {
@@ -277,7 +277,7 @@ pub fn parse_action_with_interface(
         return Ok(match name {
             "ipv6-enable" => MaintenanceAction::EnableIpv6 { interface },
             "ipv6-disable" => MaintenanceAction::DisableIpv6 { interface },
-            "ipv6-renew" => MaintenanceAction::RenewIpv6 { interface },
+            "ipv6-refresh-slaac" => MaintenanceAction::RefreshSlaac { interface },
             "ipv6-renew-dhcp" => MaintenanceAction::RenewDhcpv6 { interface },
             "ipv6-restart-adapter" => MaintenanceAction::RestartIpv6Adapter { interface },
             _ => MaintenanceAction::ResetIpv6 { interface },
@@ -331,7 +331,7 @@ pub async fn execute(
         let _handoff = HandoffLock::acquire()?;
         let stopped = stop_personal_controller().await?;
         let outcome = execute_inner(scope, action, interactive).await;
-        let service = bitnet_platform::service::status();
+        let service = crate::system_probe::fresh_status().await;
         if outcome.is_err()
             && (if installing {
                 restore_personal_controller(stopped, &service)
@@ -364,7 +364,7 @@ pub async fn execute(
             Err(error) => Err(error),
         };
         if outcome.is_err() && stopped {
-            let state = bitnet_platform::service::status();
+            let state = crate::system_probe::fresh_status().await;
             if !state.running
                 && state.detail.is_none()
                 && restart_personal_controller().await.is_err()
@@ -404,7 +404,7 @@ async fn verify_unix_system_controller() -> Result<(), AppError> {
 
 #[cfg(target_os = "linux")]
 fn prepare_unix_handoff(action: &MaintenanceAction) -> Result<bool, AppError> {
-    root_helper(Path::new("/usr/libexec/bitnet/bitmaint"))?;
+    root_helper(Path::new("/usr/libexec/bitnet/bitnet-maint"))?;
     if !Path::new("/usr/bin/pkexec").is_file() {
         return Err(err(ErrorCode::Unavailable, "PolicyKit is unavailable"));
     }
@@ -841,9 +841,9 @@ async fn wait_controller_exit(path: &Path) -> Result<(), AppError> {
 #[cfg(any(windows, unix))]
 async fn restart_personal_controller() -> Result<(), AppError> {
     #[cfg(windows)]
-    let mut process = Command::new(sibling("bitengine.exe")?);
+    let mut process = Command::new(sibling("bitnet-engine.exe")?);
     #[cfg(unix)]
-    let mut process = Command::new(sibling("bitengine")?);
+    let mut process = Command::new(sibling("bitnet-engine")?);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -1007,7 +1007,7 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
         }
         MaintenanceAction::ServiceStart => {
             // Older BitNet versions disabled the service when stopping it.
-            if windows_service_disabled()? {
+            if crate::system_probe::service_query(windows_service_disabled).await? {
                 run(system_plan(
                     "sc.exe",
                     &["config", "BitNet", "start=", "demand"],
@@ -1162,8 +1162,7 @@ async fn service_action(action: MaintenanceAction) -> Result<MaintenanceResult, 
         }
         _ => return Err(err(ErrorCode::InvalidInput, "Unsupported system action")),
     }
-    let details =
-        json!({"service":bitnet_platform::service::status(),"reboot_required":reboot_required});
+    let details = json!({"service":crate::system_probe::fresh_status().await,"reboot_required":reboot_required});
     #[cfg(target_os = "linux")]
     let details = {
         let mut details = details;
@@ -1252,7 +1251,10 @@ fn linux_package_unit_path(path: &Path) -> Result<&Path, AppError> {
 async fn wait_windows_service(running: bool) -> Result<(), AppError> {
     let deadline = Instant::now() + Duration::from_secs(45);
     loop {
-        if windows_target_reached(windows_service_state()?, running) {
+        if windows_target_reached(
+            crate::system_probe::service_query(windows_service_state).await?,
+            running,
+        ) {
             return Ok(());
         }
         if Instant::now() >= deadline {
@@ -1355,7 +1357,7 @@ async fn change_windows_service_state(running: bool) -> Result<(), AppError> {
     let deadline = Instant::now() + Duration::from_secs(45);
     let mut requested = false;
     loop {
-        let state = windows_service_state()?;
+        let state = crate::system_probe::service_query(windows_service_state).await?;
         if windows_target_reached(state, running) {
             return Ok(());
         }
@@ -1368,7 +1370,7 @@ async fn change_windows_service_state(running: bool) -> Result<(), AppError> {
             };
             if let Some(command) = command {
                 if let Err(error) = run(system_plan("sc.exe", &[command, "BitNet"], 45)?).await {
-                    let actual = windows_service_state()?;
+                    let actual = crate::system_probe::service_query(windows_service_state).await?;
                     if windows_target_reached(actual, running) {
                         return Ok(());
                     }
@@ -2102,17 +2104,125 @@ fn secure_directory(path: &Path, system: bool) -> Result<(), AppError> {
     reject_links(path)
 }
 
-fn set_autostart(gui: bool, enabled: bool) -> Result<MaintenanceResult, AppError> {
+/// Only act on exact startup entries written by this installation. A
+/// verified desktop login item takes over when both were enabled. Otherwise
+/// a standalone engine login item keeps its enabled state after the rename.
+pub(crate) fn engine_startup_change(prefer_desktop: bool) -> Result<Option<bool>, AppError> {
+    #[cfg(windows)]
+    let (old, current, desktop) = {
+        let engine = sibling("bitnet-engine.exe")?;
+        let root = engine
+            .parent()
+            .ok_or_else(|| err(ErrorCode::Unavailable, "Missing application directory"))?;
+        let items = windows_setup::UserStartup::read(root)?;
+        (
+            items.engine == Some(windows_setup::PREVIOUS_ENGINE),
+            items.engine == Some("bitnet-engine.exe"),
+            items.gui,
+        )
+    };
+    #[cfg(unix)]
+    let (old, current, desktop) = {
+        let matches = |gui, filename| -> Result<bool, AppError> {
+            let path = startup_path(gui)?;
+            if !path.is_file() {
+                return Ok(false);
+            }
+            let content = updates::read_small_file(&path, 32 * 1024)?;
+            Ok(content == startup_content(gui, &sibling(filename)?).as_bytes())
+        };
+        let old = matches(false, "bitengine")?;
+        let current = !old && matches(false, "bitnet-engine")?;
+        (
+            old,
+            current,
+            prefer_desktop && (old || current) && matches(true, "bitnet-gui")?,
+        )
+    };
+    Ok(engine_startup_policy(
+        old,
+        current,
+        prefer_desktop && desktop,
+    ))
+}
+
+fn engine_startup_policy(old: bool, current: bool, desktop: bool) -> Option<bool> {
+    if desktop && (old || current) {
+        Some(false)
+    } else if old {
+        Some(true)
+    } else {
+        None
+    }
+}
+
+#[cfg(unix)]
+fn startup_path(gui: bool) -> Result<PathBuf, AppError> {
     let label = if gui {
         "top.nsapi.bitnet.gui"
     } else {
         "top.nsapi.bitnet.engine"
     };
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| err(ErrorCode::Unavailable, "User home is unavailable"))?;
+    #[cfg(target_os = "linux")]
+    let path = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home.join(".config"))
+        .join("autostart")
+        .join(format!("{label}.desktop"));
+    #[cfg(target_os = "macos")]
+    let path = home
+        .join("Library/LaunchAgents")
+        .join(format!("{label}.plist"));
+    reject_links(&path)?;
+    Ok(path)
+}
+
+#[cfg(target_os = "linux")]
+fn startup_content(gui: bool, executable: &Path) -> String {
+    let value = executable
+        .to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('`', "\\`")
+        .replace('$', "\\$")
+        .replace('%', "%%");
+    let args = if gui { " --autostart" } else { "" };
+    format!(
+        "[Desktop Entry]\nType=Application\nName=BitNet\nExec=\"{value}\"{args}\nTerminal=false\n"
+    )
+}
+
+#[cfg(target_os = "macos")]
+fn startup_content(gui: bool, executable: &Path) -> String {
+    let label = if gui {
+        "top.nsapi.bitnet.gui"
+    } else {
+        "top.nsapi.bitnet.engine"
+    };
+    let value = executable
+        .to_string_lossy()
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;");
+    let args = if gui {
+        "<string>--autostart</string>"
+    } else {
+        ""
+    };
+    format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{value}</string>{args}</array><key>RunAtLoad</key><true/></dict></plist>")
+}
+
+fn set_autostart(gui: bool, enabled: bool) -> Result<MaintenanceResult, AppError> {
     let executable = sibling(match (gui, cfg!(windows)) {
         (true, true) => "bitnet-tray.exe",
-        (false, true) => "bitengine.exe",
+        (false, true) => "bitnet-engine.exe",
         (true, false) => "bitnet-gui",
-        (false, false) => "bitengine",
+        (false, false) => "bitnet-engine",
     })?;
     if enabled && !executable.is_file() {
         return Err(err(
@@ -2121,74 +2231,23 @@ fn set_autostart(gui: bool, enabled: bool) -> Result<MaintenanceResult, AppError
         ));
     }
     #[cfg(windows)]
+    windows_autostart(
+        if gui { "BitNetGUI" } else { "BitNetEngine" },
+        &executable,
+        gui,
+        enabled,
+    )?;
+    #[cfg(unix)]
     {
-        let _ = label;
-        windows_autostart(
-            if gui { "BitNetGUI" } else { "BitNetEngine" },
-            &executable,
-            gui,
-            enabled,
-        )?;
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| err(ErrorCode::Unavailable, "User home is unavailable"))?;
-        let directory = std::env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| home.join(".config"))
-            .join("autostart");
-        reject_links(&directory)?;
-        fs::create_dir_all(&directory).map_err(|_| {
-            err(
-                ErrorCode::Unavailable,
-                "Could not create XDG autostart directory",
-            )
-        })?;
-        let path = directory.join(format!("{label}.desktop"));
+        let path = startup_path(gui)?;
         if enabled {
-            let value = executable
-                .to_string_lossy()
-                .replace('\\', "\\\\")
-                .replace('"', "\\\"")
-                .replace('`', "\\`")
-                .replace('$', "\\$")
-                .replace('%', "%%");
-            let args = if gui { " --autostart" } else { "" };
-            write_startup(&path,format!("[Desktop Entry]\nType=Application\nName=BitNet\nExec=\"{value}\"{args}\nTerminal=false\n").as_bytes())?;
-        } else {
-            remove_file(&path)?;
-        }
-    }
-    #[cfg(target_os = "macos")]
-    {
-        let home = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .ok_or_else(|| err(ErrorCode::Unavailable, "User home is unavailable"))?;
-        let directory = home.join("Library/LaunchAgents");
-        reject_links(&directory)?;
-        fs::create_dir_all(&directory).map_err(|_| {
-            err(
-                ErrorCode::Unavailable,
-                "Could not create LaunchAgents directory",
-            )
-        })?;
-        let path = directory.join(format!("{label}.plist"));
-        if enabled {
-            let value = executable
-                .to_string_lossy()
-                .replace('&', "&amp;")
-                .replace('<', "&lt;")
-                .replace('>', "&gt;")
-                .replace('"', "&quot;")
-                .replace('\'', "&apos;");
-            let args = if gui {
-                "<string>--autostart</string>"
-            } else {
-                ""
-            };
-            write_startup(&path,format!("<?xml version=\"1.0\" encoding=\"UTF-8\"?><plist version=\"1.0\"><dict><key>Label</key><string>{label}</string><key>ProgramArguments</key><array><string>{value}</string>{args}</array><key>RunAtLoad</key><true/></dict></plist>").as_bytes())?;
+            fs::create_dir_all(path.parent().unwrap()).map_err(|_| {
+                err(
+                    ErrorCode::Unavailable,
+                    "Could not create the login startup directory",
+                )
+            })?;
+            write_startup(&path, startup_content(gui, &executable).as_bytes())?;
         } else {
             remove_file(&path)?;
         }
@@ -2494,7 +2553,7 @@ fn windows_autostart(
 async fn elevate(scope: Scope, action: MaintenanceAction) -> Result<MaintenanceResult, AppError> {
     #[cfg(windows)]
     {
-        let helper = sibling("bitmaint.exe")?;
+        let helper = sibling("bitnet-maint.exe")?;
         if !helper.is_file() {
             return Err(err(
                 ErrorCode::Unavailable,
@@ -2588,12 +2647,12 @@ async fn elevate(scope: Scope, action: MaintenanceAction) -> Result<MaintenanceR
     }
     #[cfg(target_os = "linux")]
     {
-        let helper = Path::new("/usr/libexec/bitnet/bitmaint");
+        let helper = Path::new("/usr/libexec/bitnet/bitnet-maint");
         root_helper(helper)?;
         let mut p = plan(
             "/usr/bin/pkexec",
             &[
-                "/usr/libexec/bitnet/bitmaint",
+                "/usr/libexec/bitnet/bitnet-maint",
                 "--scope",
                 if scope == Scope::System {
                     "system"
@@ -2918,7 +2977,7 @@ mod tests {
                 .0
                 .join("BitNet.app/Contents/Resources/packages/Service.pkg")
         );
-        assert!(mac_package_from_executable(&directory.0.join("bitmaint")).is_err());
+        assert!(mac_package_from_executable(&directory.0.join("bitnet-maint")).is_err());
     }
     #[tokio::test]
     async fn handoff_uses_live_locks_and_restores_only_without_a_system_service() {

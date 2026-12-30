@@ -20,7 +20,7 @@ if (-not ('BitNet.IconCheck' -as [type])) {
         public static extern bool DestroyIcon(IntPtr icon);
 '@
 }
-foreach($name in @('bitengine','bitctl','bitmaint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')) {
+foreach($name in @('bitnet-engine','bitnet-cli','bitnet-maint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')) {
     $binary=Join-Path $Directory "$name.exe"
     $info=[Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $binary).Path)
     if ($info.ProductName -cne 'BitNet' -or $info.CompanyName -cne 'BitNet contributors' -or

@@ -153,7 +153,7 @@ def verify_payload(platform, arch, baseline, directory, profile, snapshot=None, 
     else:
         if profile != "full":
             raise ValueError(f"the {profile} profile is only supported on Linux")
-        selected = (*FULL_APPLICATIONS, "bitkeychain")
+        selected = (*FULL_APPLICATIONS, "bitnet-keychain")
     limit = version(baseline)
     evidence = {}
     for program in selected:

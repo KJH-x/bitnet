@@ -7,7 +7,7 @@ fn main() {
         return;
     }
     if args == ["--help"] {
-        println!("bitengine [--user | --service] [--simulate --data-dir <absolute-directory>]");
+        println!("bitnet-engine [--user | --service] [--simulate --data-dir <absolute-directory>]");
         return;
     }
     let Ok(options) = parse(&args) else {

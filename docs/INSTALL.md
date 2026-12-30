@@ -4,9 +4,36 @@
 
 已有开发包与各平台的隔离安装记录见 [实现与验收状态](dev/STATUS.md)。
 
+## 程序名称与脚本
+
+本页命令使用开发分支的名称。Windows 下文件名带 `.exe`。v0.3.7 用户按左列查找已安装的程序。
+
+| v0.3.7 | 开发分支 | 用途 |
+| --- | --- | --- |
+| `bitctl` | `bitnet-cli` | 命令行与脚本 |
+| `bitengine` | `bitnet-engine` | 个人引擎与系统服务 |
+| `bitmaint` | `bitnet-maint` | 安装、维护与更新 |
+| `bitkeychain` | `bitnet-keychain` | macOS 构建目标。安装后的系统辅助程序仍为 `top.nsapi.bitnet.keychain` |
+
+升级前备份配置，保存正在编辑的内容，退出旧版桌面端和个人引擎。使用同一版本的整套应用，ZIP 解压到空目录。安装目录、账号与历史数据目录、Windows 服务名 `BitNet`、Linux 的 `bitnet.service` 及 macOS 系统辅助程序路径保持原值。
+
+将脚本中的 `bitctl status --json` 换成 `bitnet-cli status --json`。同步调整快捷方式、计划任务和自定义登录项中的文件名，认证状态查询参数沿用原值。使用过 `ipv6-renew` 的维护脚本按[地址来源](dev/UPDATES.md#windows-ipv6-操作)选择 `ipv6-renew-dhcp` 或 `ipv6-refresh-slaac`。Windows 安装程序识别本产品目录下的标准个人引擎启动项。切换安装范围前先记下自定义启动命令。其他用户的登录项和 Unix 桌面启动项由对应用户核对，需要时重新启用。
+
 ## Windows
 
 普通用户运行 `BitNetSetup-<版本>-windows-<架构>.exe`。安装器以普通用户权限启动。系统组件维护、授权关闭进程和读取受保护的回退包时会请求管理员权限。
+
+### Windows 便捷模式
+
+| 目标 | 选择 | 系统后台 |
+| --- | --- | --- |
+| 双击运行，登录、看用量或诊断 | `BitNetPortable-<版本>-windows-<架构>.exe` | 可连接已运行的系统后台。单文件版省略了安装服务所需的 MSI 和签名 |
+| 长期运行，开机后在登录 Windows 前联网 | Setup，选择「为所有人安装」 | 安装时授权注册服务 |
+| 免安装使用完整工具 | 完整解压 ZIP，保留 `packages` 子目录 | 可在「后台服务」中安装系统后台，按提示授权 |
+
+开发分支在单文件版显示「便捷模式」。连接系统后台时显示「便捷模式 · 系统后台」。单文件版隐藏服务维护、登录自启、启动时隐藏和安装更新等设置。校园网自动认证、账号、用量、网络诊断和检查更新仍可使用。公开版 v0.3.7 的单文件界面仍显示服务安装按钮，点击后会因缺少离线服务包而失败。
+
+**切换发行包时，先从托盘退出 BitNet，再打开目标程序。** 仅隐藏窗口会保留原托盘，再次启动可能唤起原客户端。更新单文件版时，下载并校验相应架构的新版 Portable EXE，退出原托盘后替换文件。程序在 `%LOCALAPPDATA%\BitNet.Portable` 缓存运行文件，个人设置默认沿用当前用户的数据。
 
 ### 安装模式
 
@@ -51,7 +78,7 @@ Windows x64 开发包中的独立文件名为 `BitNet-0.3.7-windows-x64-Client.m
 
 如果其他安装抢先进入执行阶段，BitNet 会尝试恢复已更改的组件、设置和后台运行状态。错误提示中的 `Report` 指向恢复记录，`Log` 指向对应组件的 MSI 详细日志。以管理员身份执行的日志位于 `%ProgramData%\BitNetMaintenance\logs`，普通用户日志位于 `%LOCALAPPDATA%\BitNet\maintenance\logs`。日志可能含本机用户名和路径，分享前请核对内容。
 
-开发分支的 MSI 跳过创建系统还原点，保留 Windows Installer 事务回滚。安装器通过固定的 `bitmaint` 动作检查、安装和完成设置，详见[安装维护与签名更新](dev/UPDATES.md)。
+开发分支的 MSI 跳过创建系统还原点，保留 Windows Installer 事务回滚。安装器通过固定的 `bitnet-maint` 动作检查、安装和完成设置，详见[安装维护与签名更新](dev/UPDATES.md)。
 
 升级保留账号、设置、历史与启动项。安装器校验现有设置，备份原文件后移除已删除字段与未知键。中断后重装时，安装器会保留有效的当前设置，并在原目录单独保存中断时的备份。普通升级拒绝降级。
 
@@ -67,7 +94,7 @@ Windows x64 开发包中的独立文件名为 `BitNet-0.3.7-windows-x64-Client.m
 
 标准退出码 0 表示成功，3010 表示需要重启；服务步骤失败时返回失败码，已安装的客户端保留。
 
-命令行程序未写入全局 PATH。可在 PowerShell 使用 `& "$env:LOCALAPPDATA\Programs\BitNet\bitctl.exe" status`，或进入安装目录运行 `.\bitnet-tui.exe`。免安装 ZIP 提供同一组程序、许可文本及已签名的离线服务缓存；默认数据仍在 AppData。需要独立数据目录时，在启动前把 `BITNET_DATA_DIR` 设为绝对路径，只影响个人模式。
+命令行程序未写入全局 PATH。可在 PowerShell 使用 `& "$env:LOCALAPPDATA\Programs\BitNet\bitnet-cli.exe" status`，或进入安装目录运行 `.\bitnet-tui.exe`。免安装 ZIP 提供同一组程序、许可文本及已签名的离线服务缓存；默认数据仍在 AppData。需要独立数据目录时，在启动前把 `BITNET_DATA_DIR` 设为绝对路径，只影响个人模式。
 
 系统后台的凭据用该服务身份的用户范围 DPAPI 加密，数据 ACL 只允许服务身份、SYSTEM 与 Administrators。客户端与后台各自有独立的 ProductCode、UpgradeCode 与文件组件；卸载程序默认不删除账号数据。
 
@@ -76,8 +103,8 @@ Windows x64 开发包中的独立文件名为 `BitNet-0.3.7-windows-x64-Client.m
 客户端修复可在 Windows 已安装应用中选择修复，或执行 `msiexec /fa Client.msi /qn /norestart`。后台维护统一使用：
 
 ```powershell
-bitmaint --scope system --action repair --interactive
-bitmaint --scope system --action service-remove --interactive
+bitnet-maint --scope system --action repair --interactive
+bitnet-maint --scope system --action service-remove --interactive
 ```
 
 卸载默认保留数据；显式 `--purge` 才请求删除对应应用数据。客户端完整卸载会在当前用户上下文删除固定两项 BitNet 启动值；重大版本升级保留这些值及用户设置。直接 MSI 默认阻止降级，只有经过验签的显式回退维护计划传入固定 `BITNET_ALLOW_DOWNGRADE=1`。Windows Installer 自带的恢复动作表存在上游已知限制；正常 NSIS/GUI 维护路径另以 SCM 原生接口设置恢复动作，直接安装 Service MSI 的实际恢复行为仍需虚拟机验收。
@@ -100,13 +127,13 @@ systemd 创建 `/run/bitnet` 为 0755；引擎创建 `control.sock` 为 0666，�
 
 Ubuntu 24.04 等支持 `LoadCredentialEncrypted=` 的系统可用 `systemd-creds --with-key=host encrypt` 生成加密文件，并通过 drop-in 为同一 `masterkey` 标识配置原生交付。保留离线恢复副本。包升级时会检查并按默认安装路径补齐缺失的主密钥文件。
 
-个人模式解压后可在同一目录运行 `./bitnet-tui` 或 `./bitctl`，Full 用户归档也提供 `./bitnet-gui`。Lite 开发归档名为 `bitnet-lite-<版本>-linux-<架构>.tar.gz`。目标为 glibc 2.27 的 amd64、arm64、i386（Pentium 4/SSE2）；i386 另在 Debian 12/glibc 2.36 测试。Lite 以静态 OpenSSL 提供 TLS。
+个人模式解压后可在同一目录运行 `./bitnet-tui` 或 `./bitnet-cli`，Full 用户归档也提供 `./bitnet-gui`。Lite 开发归档名为 `bitnet-lite-<版本>-linux-<架构>.tar.gz`。目标为 glibc 2.27 的 amd64、arm64、i386（Pentium 4/SSE2）；i386 另在 Debian 12/glibc 2.36 测试。Lite 以静态 OpenSSL 提供 TLS。
 
 保存个人账号需要 `libsecret-tools` 和已解锁的 Secret Service 提供程序，例如 GNOME Keyring 或启用 Secret Service 的 KeePassXC。缺少密钥环时，保存账号和依赖已保存账号的自动重连不可用。
 
 ## 其他安装方式
 
-- Windows 的 `BitNetPortable-<版本>-windows-<架构>.exe` 双击运行，在当前用户的本地应用数据目录展开独立引擎与桌面程序。支持 `--silent`。需要离线系统服务时使用安装器或完整 ZIP。
+- [Windows 便捷模式](#windows-便捷模式)支持 `--silent` 启动至托盘。
 - Linux AppImage 解压到用户私有数据目录的版本子目录，保障 GUI 退出后个人引擎和启动项仍可用。WSL 或无 FUSE 环境可使用 `--appimage-extract-and-run`。用 `--cli`、`--tui` 或 `--web` 进入对应程序，例如 `./BitNet.AppImage --cli status`。
 - Linux RPM 将 GUI、CLI、TUI、Web 日志查看器与个人引擎安装至系统路径，需要 Fedora 等 RPM 发行版的桌面依赖和 Secret Service 提供程序。系统服务仍通过支持该路径的 DEB 分发。
 - Cargo 安装面向具备平台编译依赖的个人模式。将所需程序安装到同一个 Cargo bin 目录。

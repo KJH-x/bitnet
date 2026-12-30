@@ -154,7 +154,17 @@ class ReleaseTests(unittest.TestCase):
         for flags in (("--if-present",), ("--tag", "v1.2.3")):
             with self.assertRaises(SystemExit):
                 invoke(*flags)
-        draft.write_text(source.replace("预发布版", "正式版"), encoding="utf-8")
+        source = source.replace("预发布版", "正式版")
+        draft.write_text(source, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            invoke("--if-present")
+        source = source.replace("## 从", "请留意兼容性，提前备份数据。\n\n## 从")
+        draft.write_text(source, encoding="utf-8")
+        with self.assertRaises(SystemExit):
+            invoke("--if-present")
+        source = source.replace("## 升级与已知限制", "## 升级与已知限制\n\n"
+                                "bitctl → bitnet-cli、bitengine → bitnet-engine、bitmaint → bitnet-maint。")
+        draft.write_text(source, encoding="utf-8")
         self.assertEqual(invoke("--if-present"), "prerelease=false\n")
         self.assertEqual(invoke("--tag", "v1.2.3"), "prerelease=false\n")
         with self.assertRaises(SystemExit):

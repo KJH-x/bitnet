@@ -13,13 +13,13 @@
     </InstallExecuteSequence>
     <StandardDirectory Id="$(var.ProgramFilesId)"><Directory Id="ServiceDir" Name="BitNet Service">
       <Component Id="SystemEngine" Guid="*">
-        <File Id="SystemEngineExe" Source="$(var.Stage)\bitengine.exe" KeyPath="yes" />
-        <!-- bitmaint configures recovery via SCM after the MSI commits. The
+        <File Id="SystemEngineExe" Source="$(var.Stage)\bitnet-engine.exe" KeyPath="yes" />
+        <!-- bitnet-maint configures recovery via SCM after the MSI commits. The
              MSI recovery action can fail with 1939 and roll back registration. -->
         <ServiceInstall Id="BitNetInstall" Name="BitNet" DisplayName="BitNet campus connection manager" Description="Campus authentication independent of desktop login." Type="ownProcess" Start="auto" ErrorControl="normal" Account="NT SERVICE\BitNet" Arguments="--service" Vital="yes" />
         <ServiceControl Id="BitNetControl" Name="BitNet" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
-      <Component Id="SystemMaintenance" Guid="*"><File Source="$(var.Stage)\bitmaint.exe" KeyPath="yes" /></Component>
+      <Component Id="SystemMaintenance" Guid="*"><File Source="$(var.Stage)\bitnet-maint.exe" KeyPath="yes" /></Component>
       <Directory Id="ServiceLicenses" Name="licenses">
         <Component Id="ServiceProjectLicense" Guid="*"><File Source="$(var.ProjectLicense)" Name="LICENSE" KeyPath="yes" /></Component>
         <Component Id="ServiceGatewayNotice" Guid="*"><File Source="$(var.GatewayNotice)" Name="GATEWAY-NOTICE.txt" KeyPath="yes" /></Component>

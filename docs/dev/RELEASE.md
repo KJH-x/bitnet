@@ -26,6 +26,16 @@ Legacy 内部 Debian 版本使用 `<版本>~legacy1`，使 dpkg 按前一稳定�
 
 正式版与预发布版都执行以下检查。**在推送标签、手动触发或重跑发布流程前，先核对目标提交的发布脚本、公开文件清单和中文正文。** 工作流会自动公开草稿，任一项不符就暂停触发。已有草稿保持未公开，修正并复核后再发布。
 
+### 兼容性说明
+
+**v0.3.7 之后首次公开发布（含预发布）必须在下载表后明确说明以下政策。** 将提示写入对应的 `.github/releases/v<版本>.md`，在标签推送前、草稿阶段和公开后分别核对。
+
+> **升级前请留意**　BitNet 优先满足当前使用需求。后续版本可能调整操作入口、命令名称和数据格式，不承诺兼容旧版或自动迁移旧数据。升级前请备份需要保留的配置和记录。根据版本变化，你可能需要重新添加账号、配置规则或更新脚本。
+
+每次发布在「升级与已知限制」中列出受影响的平台、版本、旧入口与当前做法、可沿用的数据、需要重设的内容和操作步骤。对缺少验证的项目直接注明验证范围。
+
+跨越 v0.3.7 的发布说明须在下载表下写明兼容政策、数据和备份要求，在升级段写明 `bitctl` → `bitnet-cli`、`bitengine` → `bitnet-engine`、`bitmaint` → `bitnet-maint`。示例及启动项处理见[程序名称与脚本](../INSTALL.md#程序名称与脚本)。[发布页检查](../../scripts/release_page.py)核对上述关键词。人工复核命令对应关系、隐藏窗口时的保存提示和便捷模式的管理范围。发布说明列出 [IPv6 维护脚本](UPDATES.md#windows-ipv6-操作)中 `ipv6-renew` 的替换方式，说明 SLAAC 刷新会短时中断 IPv6。
+
 ### 下载与版本说明
 
 先读上一公开版本的发布页，核对两个公开标签之间的完整改动，覆盖中间开发版本。参考 [v0.2.9 的下载表](https://github.com/KJH-x/bitnet/releases/tag/v0.2.9)。正文使用中文，按下列顺序组织。
@@ -139,7 +149,7 @@ Linux amd64 和 arm64 可额外生成 AppImage 和 RPM。准备 `squashfs-tools`
 
 AppImage 内包含运行时的 [MIT 许可和静态依赖声明](../../installers/linux/appimage-runtime.LICENSE)。运行时源码与构建配置位于 [AppImage/type2-runtime 20251108](https://github.com/AppImage/type2-runtime/tree/20251108)。
 
-macOS 同样原生构建，并额外生成 platform 的 `bitkeychain`。执行 `DEVELOPMENT=1 sh scripts/package-macos.sh` 生成 DMG+PKG。`CODESIGN_IDENTITY` 与 `INSTALLER_SIGN_IDENTITY` 分别控制可选程序与安装包签名。当前按免费分发约束保留项目 Minisign、自持签名与用户 Gatekeeper 手动允许路径，不承诺已获 Apple 信誉。Developer ID、公证和 stapling 是未来可选渠道；脚本不会绕过 Gatekeeper。
+macOS 同样原生构建，并额外生成 platform 的 `bitnet-keychain`。执行 `DEVELOPMENT=1 sh scripts/package-macos.sh` 生成 DMG+PKG。`CODESIGN_IDENTITY` 与 `INSTALLER_SIGN_IDENTITY` 分别控制可选程序与安装包签名。当前按免费分发约束保留项目 Minisign、自持签名与用户 Gatekeeper 手动允许路径，不承诺已获 Apple 信誉。Developer ID、公证和 stapling 是未来可选渠道；脚本不会绕过 Gatekeeper。
 
 Linux 使用项目 `build/` 内唯一 stage；macOS stage 已存在时拒绝覆盖。不会递归删除计算路径。打包调用许可收集器，在各包和个人压缩包中保留项目 LICENSE、gateway 原始 NOTICE、依赖原许可全文和 JSON 审计记录；Linux 静态 OpenSSL 还包含库本身的原始版权及 Apache 协议。
 
@@ -176,6 +186,24 @@ GitHub 仓库变量 `BITNET_SIGNING_PUBLIC` 提供嵌入客户端的信任根，
 ```sh
 minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
 ```
+
+## Windows 服务路径验收
+
+[Windows 检查](../../.github/workflows/build-payloads.yml)运行[观察器自测](../../scripts/test-windows-setup-vm.ps1)。开发包和生产载荷构建还在一次性 Windows 执行器运行[服务 MSI 验收](../../scripts/test-windows-service-msi.ps1)。x64 与 x86 在构建机验收，ARM64 转交原生执行器。服务安装使用 `BITNET_SETUP_DEFER_START=1`，保持停止。校验目标包首装和同版修复后卸载，再从同源、独立产品代码的 0.0.1 测试基线升级到目标包。基线仅用于 CI 内部的 MSI 升级事务，历史发行包迁移另测。
+
+每个阶段分别读取 `HKLM\SYSTEM\CurrentControlSet\Services\BitNet\ImagePath` 的未展开原值及 [SCM 映像路径](https://learn.microsoft.com/en-us/windows/win32/cimwin32prov/win32-service)（`Win32_Service.PathName`），与当前架构的安装目录、引擎名称及 MSI 组件实际路径交叉核对。观察器仅记录是否匹配。
+
+通过条件为英文双引号完整包裹引擎绝对路径，右引号后接空格和 `--service`。开发分支 x64 示例为 `"C:\Program Files\BitNet Service\bitnet-engine.exe" --service`。读取失败、引号缺失、参数落在引号内、额外参数或路径与预期不符时，判定安装验收失败。异常值由字符串样例覆盖。参见 [Microsoft 服务路径格式](https://learn.microsoft.com/en-us/windows/win32/api/winsvc/nf-winsvc-createservicew)。
+
+## Windows 便捷模式校验
+
+| 检查点 | 通过条件 |
+| --- | --- |
+| Portable EXE | [NSIS 启动器](../../installers/windows/Portable.nsi)在程序缓存内创建或复用零字节 `bitnet.portable`，复用已有 `.ready` 时可恢复丢失的标记。拒绝非空标记、目录和重解析点。单文件版只提取七个程序和许可证 |
+| 完整 ZIP | [组装脚本](../../scripts/package-windows.ps1)检查根目录无标记，`packages/Service.msi` 和对应签名的长度和 SHA-256 与组装输入一致，拒绝重复条目 |
+| Setup 与 MSI | [MSI 审计](../../scripts/inspect-windows-packages.ps1)验证两份客户端文件表一致且包含服务包与签名。三个 MSI 均应排除便捷标记 |
+
+[共用构建工作流](../../.github/workflows/build-payloads.yml)的检查、开发和生产模式在 Windows 矩阵内执行[隔离启动器测试](../../scripts/test-windows-portable.py)。全架构由 x64 任务执行一次，单选架构由所选 Windows 任务执行。脚本使用固定版本的 NSIS 和临时目录，替身 GUI 只记录标记与启动参数。开发打包与生产最终组装另行核对 ZIP 和 MSI。实包验收还需逐架构检查全新启动、同缓存再次启动、已安装服务、托盘退出再切换以及更新下载。
 
 ## 现有证据与待验收
 

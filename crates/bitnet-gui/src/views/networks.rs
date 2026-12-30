@@ -742,12 +742,16 @@ impl App {
         let mut interfaces: Vec<_> = snapshot
             .interfaces
             .iter()
-            .filter(|adapter| !is_loopback(adapter))
+            .filter(|adapter| adapter.ipv6_operable() || !is_loopback(adapter))
             .collect();
         let active = ipv6_adapter(snapshot);
+        let is_active = |adapter: &NetworkInterface| {
+            active.is_some_and(|item| item.id == adapter.id && item.index == adapter.index)
+        };
         interfaces.sort_by_key(|adapter| {
             (
-                active.is_none_or(|item| item.id != adapter.id),
+                !is_active(adapter),
+                !adapter.ipv6_operable(),
                 !adapter.up,
                 adapter.index,
             )
@@ -756,50 +760,38 @@ impl App {
             return card(body.push(text(self.t("没有可管理的网卡", "No manageable adapters"))))
                 .into();
         }
-        let capacity = page_capacity(size.height, 200.0, 46.0, 8);
+        let row_height = match (editable, size.width < 480.0) {
+            (true, true) => 124.0,
+            (true, false) => 84.0,
+            (false, _) => 54.0,
+        };
+        let capacity = page_capacity(size.height, 200.0, row_height, 8);
         let range = page_window(interfaces.len(), self.network_offset, capacity);
         for adapter in &interfaces[range.clone()] {
-            let is_active = active.is_some_and(|item| item.id == adapter.id);
-            let caption = match (is_active, adapter.ipv6_enabled) {
-                (true, Some(true)) => {
-                    self.t("当前网卡 · IPv6 已启用", "Active adapter · IPv6 enabled")
-                }
-                (true, Some(false)) => {
-                    self.t("当前网卡 · IPv6 已禁用", "Active adapter · IPv6 disabled")
-                }
-                (_, Some(true)) => self.t("IPv6 已启用", "IPv6 enabled"),
-                (_, Some(false)) => self.t("IPv6 已禁用", "IPv6 disabled"),
-                (_, None) => self.t("IPv6 状态未知", "IPv6 status unavailable"),
-            };
-            let actions: Element<'_, Message> =
-                if editable && ipv6_maintenance_target(adapter).is_some() {
-                    self.ipv6_actions(adapter, true)
-                } else {
-                    text(if !adapter.up {
-                        self.t("未连接", "Disconnected")
-                    } else if !editable {
-                        self.t("只读", "Read only")
-                    } else {
-                        self.t("此接口仅供查看", "Read-only interface")
-                    })
+            let mut heading = row![fitted_text(&adapter.name, d.typography.body)]
+                .spacing(d.space.sm)
+                .align_y(alignment::Vertical::Center);
+            if is_active(adapter) {
+                heading =
+                    heading.push(badge(self.t("当前网卡", "Active adapter"), design::success));
+            }
+            let operable = editable && ipv6_maintenance_target(adapter).is_some();
+            let mut caption = self.ipv6_address_summary(adapter);
+            if !operable {
+                caption.push_str(" · ");
+                caption.push_str(self.ipv6_read_only_reason(adapter, editable));
+            }
+            let mut entry = column![
+                heading,
+                text(caption)
                     .size(d.typography.meta)
                     .style(design::text_style(design::muted))
-                    .into()
-                };
-            body = body.push(
-                row![
-                    column![
-                        fitted_text(&adapter.name, d.typography.body),
-                        text(caption)
-                            .size(d.typography.meta)
-                            .style(design::text_style(design::muted))
-                    ]
-                    .width(Length::Fill),
-                    actions,
-                ]
-                .spacing(d.space.sm)
-                .align_y(alignment::Vertical::Center),
-            );
+            ]
+            .spacing(d.space.xs);
+            if operable {
+                entry = entry.push(self.ipv6_actions(adapter));
+            }
+            body = body.push(entry);
         }
         if interfaces.len() > capacity {
             body = body.push(self.page_controls(
@@ -812,62 +804,119 @@ impl App {
         card(body).into()
     }
 
-    pub(super) fn ipv6_actions(
-        &self,
-        adapter: &NetworkInterface,
-        renew: bool,
-    ) -> Element<'_, Message> {
-        let Some((target, state)) = ipv6_maintenance_target(adapter).zip(adapter.ipv6_enabled)
-        else {
+    fn ipv6_read_only_reason(&self, adapter: &NetworkInterface, editable: bool) -> &'static str {
+        use bitnet_core::Ipv6MaintenanceRole::*;
+        if !adapter.up || adapter.ipv6_maintenance == Disconnected {
+            return self.t("未连接", "Disconnected");
+        }
+        if !editable {
+            return self.t("只读", "Read only");
+        }
+        match adapter.ipv6_maintenance {
+            NoHost => self.t("无有效主机配置", "No usable host configuration"),
+            HostOnly => self.t("仅限主机内部网络", "Host-only network"),
+            Unsupported => self.t("接口类型仅供查看", "Read-only interface type"),
+            _ => self.t(
+                "网卡状态未确认，仅供查看",
+                "Adapter unconfirmed · Read only",
+            ),
+        }
+    }
+
+    pub(super) fn ipv6_address_summary(&self, adapter: &NetworkInterface) -> String {
+        use bitnet_core::{Ipv6AddressState, Ipv6Lifetime, Ipv6Origin};
+        let binding = match adapter.ipv6_enabled {
+            Some(false) => return self.t("IPv6 已禁用", "IPv6 disabled").into(),
+            Some(true) => self.t("IPv6 已启用", "IPv6 enabled"),
+            None => self.t("IPv6 绑定未知", "IPv6 binding unknown"),
+        };
+        let mut parts = vec![binding.to_owned()];
+        // Source labels describe actual addresses. An enabled M flag can allow
+        // a renewal attempt without proving the adapter has a DHCPv6 lease.
+        let global = adapter.ipv6_details.iter().filter(|a| a.is_global());
+        if global.clone().next().is_none() {
+            if adapter
+                .ipv6
+                .iter()
+                .copied()
+                .any(bitnet_core::is_public_ipv6)
+            {
+                parts.push(self.t("来源未知", "Unknown source").into());
+            } else if adapter.ipv6_enabled == Some(true) {
+                parts.push(self.t("无全局地址", "No global address").into());
+            }
+            return parts.join(" · ");
+        }
+        let mut source = |name: &str, matches: fn(&Ipv6AddressInfo) -> bool| {
+            let mut addresses = global.clone().filter(|a| matches(a));
+            if addresses.clone().next().is_none() {
+                return;
+            }
+            if addresses.all(|a| {
+                a.valid_lifetime != Ipv6Lifetime::Seconds(0)
+                    && (a.state == Ipv6AddressState::Deprecated
+                        || a.preferred_lifetime == Ipv6Lifetime::Seconds(0))
+            }) {
+                parts.push(format!("{name} {}", self.t("已弃用", "deprecated")));
+            } else {
+                parts.push(name.to_owned());
+            }
+        };
+        source("DHCPv6", Ipv6AddressInfo::is_dhcp);
+        source("SLAAC", Ipv6AddressInfo::is_slaac);
+        source(self.t("静态配置", "Static"), |a| {
+            a.prefix_origin == Ipv6Origin::Manual && !a.is_dhcp()
+        });
+        if parts.len() == 1 {
+            parts.push(self.t("来源未知", "Unknown source").into());
+        }
+        if global
+            .clone()
+            .all(|a| a.state != Ipv6AddressState::Unknown && !a.is_preferred())
+        {
+            parts.push(self.t("无首选地址", "No preferred address").into());
+        }
+        parts.join(" · ")
+    }
+
+    pub(super) fn ipv6_actions(&self, adapter: &NetworkInterface) -> Element<'_, Message> {
+        let Some(interface) = ipv6_maintenance_target(adapter) else {
             return Space::new().into();
         };
-        let editable = self.snapshot_current
-            && !self.busy
-            && !self.connecting
-            && self.ipv6_maintenance_adapter(&target).is_some();
-        let width = if self.english() { 108.0 } else { 90.0 };
+        let editable =
+            !self.busy && !self.connecting && self.ipv6_maintenance_adapter(&interface).is_some();
         let d = design::get();
         let mut actions = row![].spacing(d.space.sm);
-        if state {
-            actions = actions.push(
-                action_button(self.t("禁用 IPv6", "Disable IPv6"), width)
-                    .on_press_maybe(editable.then(|| {
-                        Message::Ask(Confirmation::Maintenance(MaintenanceAction::DisableIpv6 {
-                            interface: target.clone(),
-                        }))
-                    }))
-                    .style(design::bare_button),
-            );
-            actions = actions.push(
-                action_button(self.t("重启 IPv6", "Restart IPv6"), width)
-                    .on_press_maybe(editable.then_some(Message::Ask(Confirmation::Maintenance(
-                        MaintenanceAction::ResetIpv6 {
-                            interface: target.clone(),
-                        },
-                    ))))
-                    .style(design::bare_button),
-            );
-            if renew {
-                actions = actions.push(
-                    action_button(self.t("续租 IPv6", "Renew IPv6"), width)
-                        .on_press_maybe((editable && adapter.up).then_some(Message::Ask(
-                            Confirmation::Maintenance(MaintenanceAction::RenewIpv6 {
-                                interface: target,
-                            }),
-                        )))
-                        .style(design::bare_button),
-                );
+        for action in [
+            MaintenanceAction::RenewDhcpv6 {
+                interface: interface.clone(),
+            },
+            MaintenanceAction::RefreshSlaac {
+                interface: interface.clone(),
+            },
+            MaintenanceAction::ResetIpv6 {
+                interface: interface.clone(),
+            },
+            MaintenanceAction::DisableIpv6 {
+                interface: interface.clone(),
+            },
+            MaintenanceAction::EnableIpv6 { interface },
+        ] {
+            if !ipv6_action_available(adapter, &action) {
+                continue;
             }
-        } else {
-            actions = actions.push(
-                action_button(self.t("启用 IPv6", "Enable IPv6"), width)
-                    .on_press_maybe(editable.then_some(Message::Ask(Confirmation::Maintenance(
-                        MaintenanceAction::EnableIpv6 { interface: target },
-                    ))))
-                    .style(design::solid),
-            );
+            let control = button(text(self.ipv6_repair_label(&action)).size(d.typography.body))
+                .padding([d.space.xs + 2.0, d.space.sm]);
+            let control = if matches!(action, MaintenanceAction::EnableIpv6 { .. }) {
+                control.style(design::solid)
+            } else {
+                control.style(design::bare_button)
+            };
+            actions = actions.push(control.on_press_maybe(
+                editable.then_some(Message::Ask(Confirmation::Maintenance(action))),
+            ));
         }
-        actions.into()
+        actions.wrap().into()
     }
 
     fn rule_page(&self, size: Size) -> Element<'_, Message> {

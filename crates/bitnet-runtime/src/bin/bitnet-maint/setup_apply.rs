@@ -919,7 +919,8 @@ async fn rollback_package(
         _ => Err(unavailable("The installed package changed during rollback")),
     }?;
     if let Some(previous) = old {
-        verify_installed(expected, previous)
+        verify_product(expected, previous)?;
+        previous.verify_restored_executables(&expected.directory()?)
     } else if setup_probe::product(expected)?.is_none() {
         Ok(())
     } else {
@@ -1041,7 +1042,9 @@ async fn apply_transaction(
         None
     };
     let previous_legacy = previous(&stage, legacy_entry, None, None, &mut warnings)?;
-    let legacy_startup = legacy_entry.map(|_| UserStartup::read()).transpose()?;
+    let legacy_startup = legacy_entry
+        .map(|_| UserStartup::read(&Package::User.directory()?))
+        .transpose()?;
     let new_service = if system {
         let msi = stage.next(Payload::Service)?;
         check_package(&msi, Package::Service)?;
@@ -1128,7 +1131,7 @@ async fn apply_transaction(
                 ));
             }
             if let Some(startup) = legacy_startup {
-                startup.move_to(&client.directory()?)?;
+                startup.move_to(&client.directory()?, false)?;
             }
         }
         // Neither the service nor the personal engine may load a mixed
@@ -1144,6 +1147,11 @@ async fn apply_transaction(
                 verify_service().await?;
                 trace.event("service_ready", serde_json::json!({}));
             }
+        }
+        // Last transaction step. If it fails the previous login item still
+        // targets the original installation after rollback.
+        if old_client_entry.is_some() {
+            windows_setup::retarget_engine_startup(&client.directory()?)?;
         }
         Ok(())
     }
@@ -1176,7 +1184,7 @@ async fn apply_transaction(
                     "per-user startup",
                     Package::User
                         .directory()
-                        .and_then(|root| startup.move_to(&root)),
+                        .and_then(|root| startup.move_to(&root, true)),
                 );
             }
         }
@@ -1238,13 +1246,18 @@ async fn apply_transaction(
 }
 
 fn verify_installed(package: Package, expected: &VerifiedPackage) -> Result<(), AppError> {
+    verify_product(package, expected)?;
+    expected.verify_installed_executables(&package.directory()?)
+}
+
+fn verify_product(package: Package, expected: &VerifiedPackage) -> Result<(), AppError> {
     if setup_probe::product(package)?.is_some_and(|installed| {
         installed
             .code
             .eq_ignore_ascii_case(&expected.identity.product)
             && installed.version == expected.identity.version
     }) {
-        expected.verify_installed_executables(&package.directory()?)
+        Ok(())
     } else {
         Err(unavailable(
             "Windows Installer did not register the expected BitNet product",

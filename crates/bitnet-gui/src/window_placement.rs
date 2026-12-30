@@ -9,11 +9,58 @@ use windows_sys::Win32::{
         MONITOR_DEFAULTTOPRIMARY,
     },
     UI::WindowsAndMessaging::{
-        FlashWindowEx, GetForegroundWindow, GetWindowRect, IsIconic, IsWindowVisible,
-        SetForegroundWindow, SetWindowPos, ShowWindow, FLASHWINFO, FLASHW_TRAY, SWP_NOACTIVATE,
-        SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
+        FlashWindowEx, GetClientRect, GetForegroundWindow, GetWindowRect, IsIconic,
+        IsWindowVisible, IsZoomed, SetForegroundWindow, SetWindowPos, ShowWindow, FLASHWINFO,
+        FLASHW_TRAY, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_RESTORE, SW_SHOW,
     },
 };
+
+/// Read all bounds in one owner-thread callback. Match iced's outer
+/// position and inner size in logical pixels. Never save minimized bounds.
+pub(crate) fn capture(
+    window: &(impl HasWindowHandle + ?Sized),
+    compact: bool,
+) -> Option<crate::gui_preferences::Geometry> {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+    let RawWindowHandle::Win32(handle) = window.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    let hwnd = handle.hwnd.get() as windows_sys::Win32::Foundation::HWND;
+    let mut outer = RECT::default();
+    let mut inner = RECT::default();
+    // SAFETY: iced lends this HWND for the duration of window::run on
+    // its owning thread. All pointers are to local initialized rectangles.
+    unsafe {
+        if IsIconic(hwnd) != 0
+            || GetWindowRect(hwnd, &mut outer) == 0
+            || GetClientRect(hwnd, &mut inner) == 0
+            || inner.right <= 0
+            || inner.bottom <= 0
+        {
+            return None;
+        }
+        // Older Windows 10 builds lack this export. Skip a geometry sample
+        // when the monitor DPI is unknown instead of storing physical pixels.
+        let user32 = GetModuleHandleW(windows::core::w!("user32.dll").as_ptr());
+        let proc = GetProcAddress(user32, c"GetDpiForWindow".as_ptr().cast())?;
+        let get_dpi: unsafe extern "system" fn(windows_sys::Win32::Foundation::HWND) -> u32 =
+            std::mem::transmute(proc);
+        let dpi = get_dpi(hwnd);
+        if dpi == 0 {
+            return None;
+        }
+        let scale = dpi as f32 / 96.;
+        Some(crate::gui_preferences::Geometry::new(
+            Some(iced::Point::new(
+                outer.left as f32 / scale,
+                outer.top as f32 / scale,
+            )),
+            iced::Size::new(inner.right as f32 / scale, inner.bottom as f32 / scale),
+            IsZoomed(hwnd) != 0,
+            compact,
+        ))
+    }
+}
 
 pub(crate) fn restore(window: &(impl HasWindowHandle + ?Sized)) {
     let Ok(handle) = window.window_handle() else {

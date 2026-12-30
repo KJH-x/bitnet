@@ -17,7 +17,7 @@ if [ "${1:-}" = configure ]; then
     require_install_file "$template" 644
     require_install_file "$unit" 644
     require_install_file /usr/libexec/bitnet/bitnet-credential-helper 755
-    require_install_file /usr/bin/bitengine 755
+    require_install_file /usr/bin/bitnet-engine 755
     if ! cmp -s "$template" "$unit"; then
         echo 'BitNet packaged unit differs from its installed template' >&2
         exit 1

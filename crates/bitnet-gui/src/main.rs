@@ -7,6 +7,7 @@ fn animation_snapshot() -> Option<Duration> {
     None
 }
 mod gui_preferences;
+mod lifecycle;
 mod traffic;
 use traffic::TrafficDraft;
 mod ipv6_repair;
@@ -39,6 +40,7 @@ use std::{
 use zeroize::Zeroize;
 
 fn main() -> iced::Result {
+    let started = Instant::now();
     let launch = Startup::from_args(std::env::args_os().skip(1));
     #[cfg(windows)]
     if !launch.tray_child && !launch.automation {
@@ -75,7 +77,7 @@ fn main() -> iced::Result {
         None
     };
     let tray_ready = if launch.tray_child {
-        bitnet_desktop::request(Role::Tray, Intent::Probe, preview_only()).unwrap_or(false)
+        bitnet_desktop::probe_tray(preview_only()).unwrap_or(false)
     } else {
         bitnet_desktop::ensure_tray()
     };
@@ -108,7 +110,14 @@ fn main() -> iced::Result {
         }
         Ok(bitnet_desktop::Launch::Existing) => return Ok(()),
         Err(error) => {
-            bitnet_desktop::show_startup_error(&error);
+            if launch.tray_child {
+                bitnet_desktop::lifecycle(
+                    "gui_acquire_failed",
+                    format_args!("error={:?}", error.kind()),
+                );
+            } else {
+                bitnet_desktop::show_startup_error(&error);
+            }
             std::process::exit(1);
         }
     };
@@ -119,7 +128,7 @@ fn main() -> iced::Result {
     }
     let app = iced::daemon(
         move || {
-            let (state, task) = App::new(launch, tray_ready);
+            let (state, task) = App::new(launch, tray_ready, started);
             let task = if let Some(inbox) = receiver.lock().unwrap().take() {
                 Task::batch([
                     task,
@@ -150,10 +159,15 @@ fn main() -> iced::Result {
     .subscription(App::subscription)
     .font(include_bytes!("../assets/fonts/BitNetHanSansSC-Regular-3755.otf").as_slice())
     .font(include_bytes!("../assets/fonts/BitNetHanSansSC-Medium-3755.otf").as_slice());
-    match automation {
+    let result = match automation {
         Some(config) => iced_mcp::attach(app).config(config).run(),
         None => app.run(),
+    };
+    if result.is_err() && launch.tray_child {
+        bitnet_desktop::lifecycle("gui_startup_failed", "iced");
+        std::process::exit(1);
     }
+    result
 }
 
 fn preview_only() -> bool {
@@ -504,9 +518,30 @@ fn ipv6_adapter(snapshot: &Snapshot) -> Option<&bitnet_core::NetworkInterface> {
 }
 
 fn ipv6_maintenance_target(interface: &bitnet_core::NetworkInterface) -> Option<InterfaceTarget> {
-    (!is_alternate_adapter(interface))
+    interface
+        .ipv6_operable()
         .then(|| InterfaceTarget::from_interface(interface).ok())
         .flatten()
+}
+
+// Recheck the same policy when the confirmation returns. The binding or
+// address source can change while a dialog is open, even on the same GUID.
+fn ipv6_action_available(
+    adapter: &bitnet_core::NetworkInterface,
+    action: &MaintenanceAction,
+) -> bool {
+    if !adapter.ipv6_operable() {
+        return false;
+    }
+    match action {
+        MaintenanceAction::EnableIpv6 { .. } => adapter.ipv6_enabled == Some(false),
+        MaintenanceAction::DisableIpv6 { .. } | MaintenanceAction::ResetIpv6 { .. } => {
+            adapter.ipv6_enabled == Some(true)
+        }
+        MaintenanceAction::RenewDhcpv6 { .. } => adapter.ipv6_update().dhcp,
+        MaintenanceAction::RefreshSlaac { .. } => adapter.ipv6_update().slaac,
+        _ => false,
+    }
 }
 
 fn ipv6_maintenance_available(snapshot: &Snapshot) -> bool {
@@ -566,24 +601,21 @@ enum Message {
     Tick,
     TrayObserved(bool),
     DesktopActivation(Incoming),
-    TrayToggleWindow(window::Id, bool, Incoming),
-    SaveWindowGeometry(gui_preferences::Geometry),
-    ExitReady,
+    Lifecycle(lifecycle::Event),
+    InitialService(bitnet_core::ServiceStatus),
     NotificationSent(Result<(), String>),
     CheckUpdates,
     UpdateChecked(u64, Result<UpdateOutcome, AppError>, CheckTrigger),
     SettingsAction(SettingsAction),
     Connected(Result<Snapshot, AppError>),
     Refreshed(u64, Result<Snapshot, AppError>),
-    Completed(Result<ReplyData, AppError>),
+    Completed(u64, Result<ReplyData, AppError>),
     MaintenanceCompleted(Result<MaintenanceResult, AppError>, Option<bool>),
     AccountDeleteReady,
     Navigate(Page),
-    ModeChanged(Mode),
     ServiceObserved(Scope, bitnet_core::ServiceStatus),
-    StartupMigration(Result<(), AppError>),
+    AutostartRefreshed(Result<(), AppError>),
     SetServiceAutostart(bool),
-    SwitchPersonal,
     HealthDetail(Option<HealthDetail>),
     BrowserDetectionOpen(bool),
     ReadBrowserDetection,
@@ -683,8 +715,6 @@ enum Message {
     WebLogsFinished(WebAction, Result<(), LaunchError>),
     WindowOpened(window::Id),
     WindowCloseRequested(window::Id),
-    #[cfg(windows)]
-    CloseAfterExport,
     HideWindow,
     TogglePassword,
     ToggleIps,
@@ -846,7 +876,7 @@ impl Drop for AccountDraft {
         self.password.zeroize();
     }
 }
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct RuleDraft {
     index: Option<usize>,
     name: String,
@@ -862,6 +892,7 @@ struct App {
     dashboard: dashboard::State,
     ipv6_observer: bitnet_runtime::client::Ipv6Observer,
     client: Client,
+    portable: bool,
     mode: Mode,
     snapshot: Option<Snapshot>,
     snapshot_current: bool,
@@ -897,6 +928,8 @@ struct App {
     traffic_pending: bool,
     browser_detection_scan: BrowserDetectionScan,
     native_service: Option<bitnet_core::ServiceStatus>,
+    deferred_scope: Option<Scope>,
+    commit_scope: fn(Scope) -> Result<bool, AppError>,
     network_offset: usize,
     notice: Option<(bool, String)>,
     notice_until: Option<Instant>,
@@ -916,6 +949,7 @@ struct App {
     window: Option<window::Id>,
     window_ready: bool,
     desktop_exit: DesktopExit,
+    lifecycle: lifecycle::State,
     tray_probe_pending: bool,
     startup_automatic: bool,
     tray: Option<tray::Tray>,
@@ -934,16 +968,18 @@ struct App {
 }
 
 impl App {
-    fn new(startup: Startup, tray_ready: bool) -> (Self, Task<Message>) {
-        let mode = if preview_only() || startup.mode == Mode::System {
-            startup.mode
+    fn new(startup: Startup, tray_ready: bool, started: Instant) -> (Self, Task<Message>) {
+        // Do not wait for SCM on the window thread. An explicit scope may
+        // connect immediately. Otherwise observe the service before spawning.
+        let known = if preview_only() || startup.mode == Mode::System {
+            Some(startup.mode.into())
         } else {
-            match bitnet_desktop::preferred_scope()
-                .unwrap_or_else(|| Client::frontend_scope(&Client::service_status()))
-            {
-                Scope::User => Mode::User,
-                Scope::System => Mode::System,
-            }
+            bitnet_desktop::preferred_scope()
+        };
+        let mode = if known == Some(Scope::System) {
+            Mode::System
+        } else {
+            Mode::User
         };
         let client = Client::frontend(mode.into());
         let tray = tray_ready.then_some(tray::Tray);
@@ -951,6 +987,7 @@ impl App {
         let page = Page::Dashboard;
         let mut app = Self {
             client,
+            portable: bitnet_runtime::client::is_portable(),
             mode,
             snapshot: None,
             snapshot_current: false,
@@ -988,6 +1025,8 @@ impl App {
             traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
+            deferred_scope: None,
+            commit_scope: Self::commit_scope_change,
             network_offset: 0,
             notice: None,
             notice_until: None,
@@ -1008,6 +1047,7 @@ impl App {
             window_ready: false,
             desktop_exit: DesktopExit::Visible,
             tray_probe_pending: false,
+            lifecycle: lifecycle::State::new(started, startup.tray_child),
             startup_automatic: startup.enable_automatic,
             tray,
             notification_gate: notifications::Gate::default(),
@@ -1023,11 +1063,18 @@ impl App {
         };
         app.dashboard.show_all = gui_preferences::show_all_events();
         app.dashboard.compact = geometry.is_some_and(gui_preferences::Geometry::compact);
-        let mut tasks = vec![Self::connect(app.client.clone()), app.observe_service()];
+        let mut tasks = if known.is_some() {
+            vec![Self::connect(app.client.clone()), app.observe_service()]
+        } else {
+            vec![Task::perform(
+                Client::observe_service(None),
+                Message::InitialService,
+            )]
+        };
         if !preview_only() && !tray_ready {
             tasks.push(Task::perform(
-                Client::retire_legacy_personal_autostart(),
-                Message::StartupMigration,
+                Client::refresh_personal_autostart(),
+                Message::AutostartRefreshed,
             ));
         }
         if cfg!(windows) && !preview_only() {
@@ -1304,6 +1351,7 @@ impl App {
                 _ => None,
             }),
             window::close_requests().map(Message::WindowCloseRequested),
+            window::close_events().map(|id| Message::Lifecycle(lifecycle::Event::Closed(id))),
             iced::event::listen_with(|event, _, _| match event {
                 iced::Event::Mouse(iced::mouse::Event::ButtonReleased(
                     iced::mouse::Button::Left,
@@ -1338,6 +1386,9 @@ impl App {
         ])
     }
     fn open_window(&mut self) -> Task<Message> {
+        if self.desktop_exit != DesktopExit::Visible {
+            return Task::none();
+        }
         if let Some(id) = self.window {
             return Self::focus_window(id);
         }
@@ -1357,12 +1408,20 @@ impl App {
             exit_on_close_request: false,
             ..Default::default()
         };
-        if let Some(g) = gui_preferences::read_geometry() {
-            g.apply(&mut settings);
+        #[cfg(windows)]
+        {
+            // Winit leaves a one-pixel non-client edge for the DWM shadow.
+            settings.platform_specific.undecorated_shadow = true;
+        }
+        if !self.lifecycle.retried {
+            if let Some(g) = gui_preferences::read_geometry() {
+                g.apply(&mut settings);
+            }
         }
         let (id, task) = window::open(settings);
         self.window = Some(id);
-        task.map(Message::WindowOpened)
+        self.window_ready = false;
+        Task::batch([task.map(Message::WindowOpened), self.watch_window_open(id)])
     }
     #[cfg(windows)]
     fn focus_window(id: window::Id) -> Task<Message> {
@@ -1377,96 +1436,6 @@ impl App {
     #[cfg(not(windows))]
     fn focus_window(id: window::Id) -> Task<Message> {
         window::minimize(id, false).chain(window::gain_focus(id))
-    }
-    fn request_exit(&mut self) -> (bool, Task<Message>) {
-        if self.desktop_exit != DesktopExit::Visible {
-            return (false, Task::none());
-        }
-        self.desktop_exit = DesktopExit::Capturing;
-        self.password_revealed_until = None;
-        let compact = self.dashboard.compact;
-        let task = if let Some(id) = self.window.filter(|_| self.window_ready) {
-            window::position(id).then(move |position| {
-                window::size(id).then(move |size| {
-                    window::is_maximized(id).map(move |maximized| {
-                        Message::SaveWindowGeometry(gui_preferences::Geometry::new(
-                            position, size, maximized, compact,
-                        ))
-                    })
-                })
-            })
-        } else {
-            self.close_window_for_exit()
-        };
-        (true, task)
-    }
-
-    fn close_window_for_exit(&mut self) -> Task<Message> {
-        #[cfg(windows)]
-        if let Some(wait) = self.cancel_export_before_close() {
-            return wait;
-        }
-        self.desktop_exit = DesktopExit::Waiting;
-        self.window_ready = false;
-        let close = self.window.take().map_or_else(Task::none, window::close);
-        Task::batch([close, self.advance_exit()])
-    }
-
-    fn advance_exit(&mut self) -> Task<Message> {
-        if self.desktop_exit != DesktopExit::Waiting || self.busy {
-            return Task::none();
-        }
-        if self.draft.dirty {
-            if self.snapshot_current {
-                let save = self.save_settings();
-                if self.pending_settings.is_some() {
-                    return save;
-                }
-            } else {
-                self.show_notice(
-                    true,
-                    self.t(
-                        "设置尚未保存，请等待后台恢复连接",
-                        "Settings are unsaved. Wait for the backend to reconnect.",
-                    )
-                    .into(),
-                );
-            }
-            return self.cancel_exit();
-        }
-        self.desktop_exit = DesktopExit::Exiting;
-        Self::exit_after_ack()
-    }
-
-    fn cancel_exit(&mut self) -> Task<Message> {
-        self.desktop_exit = DesktopExit::Visible;
-        self.open_window()
-    }
-
-    fn exit_after_ack() -> Task<Message> {
-        // Give an activation request time to consume its acceptance reply.
-        Task::perform(
-            async { tokio::time::sleep(Duration::from_millis(40)).await },
-            |_| Message::ExitReady,
-        )
-    }
-
-    fn observe_tray(&mut self) -> Task<Message> {
-        if self.tray_probe_pending || self.desktop_exit != DesktopExit::Visible {
-            return Task::none();
-        }
-        self.tray_probe_pending = true;
-        Task::perform(
-            async {
-                tokio::task::spawn_blocking(|| {
-                    bitnet_desktop::request(Role::Tray, Intent::Probe, preview_only())
-                        .unwrap_or(false)
-                })
-                .await
-                .unwrap_or(false)
-            },
-            Message::TrayObserved,
-        )
     }
     fn page_close_action(&self) -> Message {
         match self.page {
@@ -1591,6 +1560,16 @@ impl App {
         }
         self.snapshot_current = true;
         self.connection_error = None;
+        // Retain a fresher explicit sample until the daemon catches up.
+        if self.native_service.as_ref().is_some_and(|native| {
+            let service = &snapshot.service;
+            native.installed == service.installed
+                && native.running == service.running
+                && native.enabled == service.enabled
+                && native.detail == service.detail
+        }) {
+            self.native_service = None;
+        }
         self.snapshot = Some(snapshot);
     }
     fn can_start_service(&self) -> bool {
@@ -1653,13 +1632,60 @@ impl App {
         self.settings_due = false;
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
+    fn commit_scope_change(scope: Scope) -> Result<bool, AppError> {
+        if preview_only() || maintenance::maintenance_in_progress() {
+            return Ok(false);
+        }
+        bitnet_desktop::save_scope(scope)?;
+        Ok(true)
+    }
+
+    fn switch_scope(&mut self, scope: Scope) -> Option<Task<Message>> {
+        if self.busy || self.desktop_exit != DesktopExit::Visible || scope == self.mode.into() {
+            return None;
+        }
+        match (self.commit_scope)(scope) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(error) => {
+                self.error(error);
+                return None;
+            }
+        }
+        self.reset_scope_inputs();
+        self.mode = match scope {
+            Scope::System => Mode::System,
+            Scope::User => Mode::User,
+        };
+        self.request_epoch = self.request_epoch.wrapping_add(1);
+        self.client = Client::frontend(scope);
+        self.ipv6_observer = Default::default();
+        self.snapshot = None;
+        self.native_service = None;
+        self.snapshot_current = false;
+        self.connection_error = None;
+        self.statistics = None;
+        self.dashboard.reset_queries();
+        self.log_size = None;
+        self.diagnostics = None;
+        self.diagnostics_running = false;
+        self.ipv6_repair.invalidate();
+        self.update_policy = UpdatePolicy::new();
+        self.connecting = true;
+        Some(Task::batch([
+            Self::connect(self.client.clone()),
+            self.observe_service(),
+        ]))
+    }
+
     fn observed_service(&self) -> Option<&bitnet_core::ServiceStatus> {
         self.native_service
             .as_ref()
             .or_else(|| self.snapshot.as_ref().map(|s| &s.service))
     }
-    fn observe_service(&self) -> Task<Message> {
+    fn observe_service(&mut self) -> Task<Message> {
         let origin = self.mode.into();
+        self.lifecycle.service_checked = Instant::now();
         Task::perform(Client::observe_service(Some(origin)), move |service| {
             Message::ServiceObserved(origin, service)
         })
@@ -1783,12 +1809,11 @@ impl App {
         if self.pending_settings.is_none() {
             self.clear_notice();
         }
+        let epoch = self.request_epoch;
+        let client = self.client.clone();
         Task::perform(
-            {
-                let client = self.client.clone();
-                async move { client.command(command).await }
-            },
-            Message::Completed,
+            async move { client.command(command).await },
+            move |result| Message::Completed(epoch, result),
         )
     }
     fn error(&mut self, error: AppError) {
@@ -1808,8 +1833,25 @@ impl App {
         self.settings_epoch = self.settings_epoch.wrapping_add(1);
     }
 
+    fn allows_maintenance(&self, action: &MaintenanceAction) -> bool {
+        !self.portable
+            || !matches!(
+                action,
+                MaintenanceAction::ServiceInstall
+                    | MaintenanceAction::ServiceStart
+                    | MaintenanceAction::ServiceStop
+                    | MaintenanceAction::ServiceRemove { .. }
+                    | MaintenanceAction::Repair
+                    | MaintenanceAction::SetAutostart { .. }
+                    | MaintenanceAction::SetGuiAutostart { .. }
+                    | MaintenanceAction::InstallUpdate
+                    | MaintenanceAction::InstallCheckedUpdate { .. }
+                    | MaintenanceAction::RollbackUpdate
+            )
+    }
+
     fn maintain(&mut self, action: MaintenanceAction) -> Task<Message> {
-        if self.busy || self.connecting {
+        if self.busy || self.connecting || !self.allows_maintenance(&action) {
             return Task::none();
         }
         if preview_only() {
@@ -1824,10 +1866,9 @@ impl App {
             return Task::none();
         }
         if let Some(target) = action.ipv6_target() {
-            let adapter = self.ipv6_maintenance_adapter(target);
-            if adapter.is_none()
-                || (matches!(action, MaintenanceAction::RenewIpv6 { .. })
-                    && !adapter.is_some_and(|item| item.up && item.ipv6_enabled == Some(true)))
+            if !self
+                .ipv6_maintenance_adapter(target)
+                .is_some_and(|adapter| ipv6_action_available(adapter, &action))
             {
                 self.error(AppError::new(
                     ErrorCode::Unavailable,
@@ -1856,7 +1897,8 @@ impl App {
             | MaintenanceAction::EnableIpv6 { .. }
             | MaintenanceAction::DisableIpv6 { .. }
             | MaintenanceAction::ResetIpv6 { .. }
-            | MaintenanceAction::RenewIpv6 { .. } => Scope::System,
+            | MaintenanceAction::RenewDhcpv6 { .. }
+            | MaintenanceAction::RefreshSlaac { .. } => Scope::System,
             _ => current_scope,
         };
         let autostart = match action {
@@ -1875,10 +1917,10 @@ impl App {
             .snapshot
             .as_ref()
             .filter(|snapshot| self.snapshot_current && ipv6_maintenance_available(snapshot))?;
-        snapshot.interfaces.iter().find(|interface| {
-            interface.ipv6_enabled.is_some()
-                && ipv6_maintenance_target(interface).as_ref() == Some(target)
-        })
+        snapshot
+            .interfaces
+            .iter()
+            .find(|interface| ipv6_maintenance_target(interface).as_ref() == Some(target))
     }
     fn save_settings(&mut self) -> Task<Message> {
         if self.busy || !self.snapshot_current {
@@ -1898,9 +1940,8 @@ impl App {
                 })
             }
             Err(error) => {
-                if let Some(snapshot) = &self.snapshot {
-                    self.draft = SettingsDraft::new(snapshot.settings.clone());
-                }
+                // Validation can run during a close. Keep the text so the
+                // user can correct it after the window regains focus.
                 self.error(error);
                 Task::none()
             }
@@ -1985,9 +2026,35 @@ impl App {
         }
     }
     fn update(&mut self, message: Message) -> Task<Message> {
+        if self.desktop_exit == DesktopExit::Exiting
+            && !matches!(
+                message,
+                Message::Lifecycle(_) | Message::DesktopActivation(_) | Message::WindowOpened(_)
+            )
+        {
+            return Task::none();
+        }
+        if matches!(&message, Message::Completed(epoch, _) if !self.busy || *epoch != self.request_epoch)
+        {
+            return Task::none();
+        }
+        self.guard_update();
+        let task = self.handle_update(message);
+        self.finish_update();
+        task
+    }
+
+    fn handle_update(&mut self, message: Message) -> Task<Message> {
         let failed = matches!(
             &message,
-            Message::Completed(Err(_))
+            Message::Completed(_, Err(_))
+                | Message::SettingsAction(
+                    SettingsAction::HistoryExportSaved(Err(_))
+                        | SettingsAction::ExportSaved(Err(_))
+                        | SettingsAction::ExportPrepared(_, _, Err(_))
+                        | SettingsAction::HistoryExportPrepared(_, Err(_))
+                        | SettingsAction::ExportCopied(false)
+                )
                 | Message::MaintenanceCompleted(Err(_), _)
                 | Message::GuidedRepairCompleted(Err(_))
         );
@@ -2009,7 +2076,14 @@ impl App {
             Message::OpenHealthEditor | Message::SettingsAction(SettingsAction::OpenIpv6Editor)
         );
         let importing = self.page == Page::Settings && self.settings_tab == SettingsTab::Transfer;
+        let profiles =
+            self.page == Page::Networks && self.network_section == NetworkSection::Profiles;
         let task = self.update_inner(message);
+        if profiles
+            && (self.page != Page::Networks || self.network_section != NetworkSection::Profiles)
+        {
+            self.profile_name.clear();
+        }
         if importing && (self.page != Page::Settings || self.settings_tab != SettingsTab::Transfer)
         {
             self.import_content = text_editor::Content::new();
@@ -2207,77 +2281,18 @@ impl App {
                     Task::none()
                 }
             }
-            Message::DesktopActivation(request) => {
-                let intent = request.intent;
-                let (accepted, task) = match intent {
-                    Intent::Probe => (
-                        self.window_ready && self.desktop_exit == DesktopExit::Visible,
-                        Task::none(),
-                    ),
-                    Intent::Show if self.desktop_exit != DesktopExit::Exiting => {
-                        // A manual launch may arrive during an autosave.
-                        (true, self.cancel_exit())
-                    }
-                    Intent::EnableAutomatic if self.desktop_exit != DesktopExit::Exiting => {
-                        self.desktop_exit = DesktopExit::Visible;
-                        if self.snapshot_current && !self.busy {
-                            let activate = self.update(Message::AutomaticChanged(true));
-                            (true, Task::batch([self.open_window(), activate]))
-                        } else {
-                            self.startup_automatic = true;
-                            (true, self.open_window())
-                        }
-                    }
-                    Intent::Toggle
-                        if matches!(
-                            self.desktop_exit,
-                            DesktopExit::Capturing | DesktopExit::Waiting
-                        ) =>
-                    {
-                        (true, self.cancel_exit())
-                    }
-                    Intent::Toggle
-                        if self.window_ready && self.desktop_exit == DesktopExit::Visible =>
-                    {
-                        if let Some(id) = self.window {
-                            return window::is_minimized(id).map(move |minimized| {
-                                Message::TrayToggleWindow(
-                                    id,
-                                    minimized.unwrap_or(false),
-                                    request.clone(),
-                                )
-                            });
-                        }
-                        (false, Task::none())
-                    }
-                    Intent::Quit => self.request_exit(),
-                    _ => (false, Task::none()),
-                };
-                request.reply(accepted);
-                task
-            }
-            Message::TrayToggleWindow(id, minimized, request) => {
-                // WM_CLOSE may run while Iced is querying the window. Acknowledge
-                // after deciding what the toggle does in the resulting state.
-                let (accepted, task) = match self.desktop_exit {
-                    DesktopExit::Capturing | DesktopExit::Waiting => (true, self.cancel_exit()),
-                    DesktopExit::Visible if self.window == Some(id) && self.window_ready => {
-                        if minimized {
-                            (true, Self::focus_window(id))
-                        } else {
-                            self.request_exit()
-                        }
-                    }
-                    _ => (false, Task::none()),
-                };
-                request.reply(accepted);
-                task
-            }
+            Message::DesktopActivation(request) => self.activation(request),
+            Message::Lifecycle(event) => self.lifecycle_event(event),
             Message::TrayObserved(available) => {
                 self.tray_probe_pending = false;
-                self.tray = available.then_some(tray::Tray);
                 if available {
+                    self.tray = Some(tray::Tray);
+                    self.lifecycle.tray_missed = false;
                     self.pending_notification = None;
+                } else if self.lifecycle.tray_missed {
+                    self.tray = None;
+                } else {
+                    self.lifecycle.tray_missed = true;
                 }
                 Task::none()
             }
@@ -2292,10 +2307,10 @@ impl App {
                 {
                     self.clear_notice();
                 }
-                let service = if self.busy || self.polling || self.connecting {
-                    Task::none()
-                } else {
+                let service = if self.should_observe_service() {
                     self.observe_service()
+                } else {
+                    Task::none()
                 };
                 let status = if self.busy {
                     Task::none()
@@ -2351,8 +2366,24 @@ impl App {
                 self.desktop_update_checked(request, result, trigger)
             }
             Message::SettingsAction(action) => self.settings_action(action),
+            Message::InitialService(service) => {
+                self.mode = match Client::observed_scope(None, &service) {
+                    Scope::System => Mode::System,
+                    Scope::User => Mode::User,
+                };
+                self.native_service = Some(service);
+                self.client = Client::frontend(self.mode.into());
+                Self::connect(self.client.clone())
+            }
             Message::Connected(result) => {
                 self.connecting = false;
+                // A confirmed service transition may finish before the old
+                // connection does. Apply it before publishing the old reply.
+                if let Some(scope) = self.deferred_scope.take() {
+                    if let Some(task) = self.switch_scope(scope) {
+                        return task;
+                    }
+                }
                 match result {
                     Ok(snapshot) => self.apply_snapshot(snapshot),
                     Err(error) => {
@@ -2395,7 +2426,7 @@ impl App {
                     Task::none()
                 }
             }
-            Message::Completed(result) => {
+            Message::Completed(_, result) => {
                 self.busy = false;
                 let traffic_pending = std::mem::take(&mut self.traffic_pending);
                 let credential_request = self.credential_request.take();
@@ -2533,12 +2564,10 @@ impl App {
                     }
                     Err(error) => {
                         if replaces_draft {
-                            self.draft.dirty = false;
+                            // Failure or an unknown write outcome must not
+                            // replace the editable draft or trigger a retry.
                             self.number_edit = None;
                             self.settings_due = false;
-                            if let Some(snapshot) = self.snapshot.clone() {
-                                self.apply_snapshot(snapshot);
-                            }
                         }
                         self.error(error);
                     }
@@ -2671,7 +2700,15 @@ impl App {
                     Task::none()
                 }
             }
+            Message::Navigate(Page::Service) | Message::SetServiceAutostart(_) if self.portable => {
+                Task::none()
+            }
             Message::Navigate(page) => match page {
+                Page::Service => {
+                    self.enabling_automatic = false;
+                    self.page = page;
+                    self.observe_service()
+                }
                 Page::Logs => {
                     if self.busy {
                         return Task::none();
@@ -2736,10 +2773,16 @@ impl App {
                                 enabled,
                                 self.t("系统后台开机时启动", "system service start at boot"),
                             ))
-                        } else if result.details["ipv6_renewed"] == true {
+                        } else if result.details["dhcpv6_renew_requested"] == true {
                             self.t(
-                                "IPv6 续租已完成，请查看连接检测结果",
-                                "IPv6 renewal finished. Check connection status.",
+                                "已请求续租 DHCPv6，请查看 IPv6 检测结果",
+                                "DHCPv6 renewal requested. Check IPv6 status.",
+                            )
+                            .into()
+                        } else if result.details["slaac_refresh_requested"] == true {
+                            self.t(
+                                "已请求刷新 SLAAC，请查看 IPv6 检测结果",
+                                "SLAAC refresh requested. Check IPv6 status.",
                             )
                             .into()
                         } else {
@@ -2761,21 +2804,13 @@ impl App {
                 }
                 let scope = Client::observed_scope(Some(origin), &service);
                 self.native_service = Some(service);
-                if preview_only()
-                    || self.busy
-                    || self.connecting
-                    || scope == self.mode.into()
-                    || bitnet_runtime::maintenance::maintenance_in_progress()
-                {
+                if self.connecting {
+                    self.deferred_scope = (scope != origin).then_some(scope);
                     return Task::none();
                 }
-                if scope == Scope::System {
-                    self.update(Message::ModeChanged(Mode::System))
-                } else {
-                    self.update(Message::SwitchPersonal)
-                }
+                self.switch_scope(scope).unwrap_or_else(Task::none)
             }
-            Message::StartupMigration(result) => {
+            Message::AutostartRefreshed(result) => {
                 if let Err(error) = result {
                     self.error(error);
                 }
@@ -2789,35 +2824,6 @@ impl App {
                 } else {
                     Task::none()
                 }
-            }
-            Message::SwitchPersonal => self.update(Message::ModeChanged(Mode::User)),
-            Message::ModeChanged(mode) => {
-                if self.busy || self.connecting {
-                    return Task::none();
-                }
-                if !preview_only() {
-                    if let Err(error) = bitnet_desktop::save_scope(mode.into()) {
-                        self.error(error);
-                        return Task::none();
-                    }
-                }
-                self.reset_scope_inputs();
-                self.mode = mode;
-                self.request_epoch = self.request_epoch.wrapping_add(1);
-                self.client = Client::frontend(mode.into());
-                self.ipv6_observer = Default::default();
-                self.snapshot = None;
-                self.snapshot_current = false;
-                self.connection_error = None;
-                self.statistics = None;
-                self.dashboard.reset_queries();
-                self.log_size = None;
-                self.diagnostics = None;
-                self.diagnostics_running = false;
-                self.ipv6_repair.invalidate();
-                self.update_policy = UpdatePolicy::new();
-                self.connecting = true;
-                Self::connect(self.client.clone())
             }
             Message::Refresh => {
                 // Maintenance may intentionally stop/replace the daemon. Polling
@@ -2885,6 +2891,11 @@ impl App {
             }
             Message::Run(Command::Statistics) => self.read_statistics(),
             Message::Run(command) => self.execute(command),
+            Message::Ask(Confirmation::Maintenance(ref action))
+                if !self.allows_maintenance(action) =>
+            {
+                Task::none()
+            }
             Message::Ask(mut confirmation) => {
                 let mut ready = Task::none();
                 if let Confirmation::DeleteAccount { id, unlock_at } = &mut confirmation {
@@ -3158,6 +3169,10 @@ impl App {
                 self.mark_settings_dirty();
                 self.save_settings()
             }
+            Message::FlagChanged(
+                SettingFlag::StartHidden | SettingFlag::GuiAutostart | SettingFlag::AutoUpdate,
+                _,
+            ) if self.portable => Task::none(),
             Message::FlagChanged(flag, value) => {
                 match flag {
                     SettingFlag::StartHidden => self.draft.settings.start_hidden = value,
@@ -3194,6 +3209,7 @@ impl App {
             }
             Message::SubmitNumber => {
                 self.held_ip = None;
+                self.password_revealed_until = None;
                 if self.number_edit.is_some() {
                     self.save_settings()
                 } else {
@@ -3605,6 +3621,12 @@ impl App {
                             // Import is a normal settings mutation; the daemon enforces
                             // administrative endpoint policy and revision checks too.
                             settings.revision = snapshot.settings.revision;
+                            if self.portable {
+                                settings.user_autostart = snapshot.settings.user_autostart;
+                                settings.gui_autostart = snapshot.settings.gui_autostart;
+                                settings.start_hidden = snapshot.settings.start_hidden;
+                                settings.auto_update = snapshot.settings.auto_update;
+                            }
                         }
                         self.draft = SettingsDraft::new(settings);
                         self.mark_settings_dirty();
@@ -3727,14 +3749,9 @@ impl App {
                 self.show_notice(error, text.into());
                 Task::none()
             }
-            Message::WindowOpened(id) => {
-                if self.window != Some(id) || self.desktop_exit != DesktopExit::Visible {
-                    return window::close(id);
-                }
-                self.window_ready = true;
-                Self::focus_window(id)
-            }
+            Message::WindowOpened(id) => self.window_opened(id),
             Message::HideWindow => {
+                self.password_revealed_until = None;
                 if self.tray.is_some() {
                     self.request_exit().1
                 } else {
@@ -3748,22 +3765,6 @@ impl App {
                 }
                 self.request_exit().1
             }
-            Message::SaveWindowGeometry(geometry) => {
-                if self.desktop_exit != DesktopExit::Capturing {
-                    return Task::none();
-                }
-                let _ = gui_preferences::save_geometry(geometry);
-                self.close_window_for_exit()
-            }
-            #[cfg(windows)]
-            Message::CloseAfterExport => {
-                if self.desktop_exit == DesktopExit::Capturing {
-                    self.close_window_for_exit()
-                } else {
-                    Task::none()
-                }
-            }
-            Message::ExitReady => iced::exit(),
         }
     }
 
@@ -3902,6 +3903,7 @@ mod tests {
     pub(super) fn fixture() -> App {
         App {
             client: Client::new(Scope::User),
+            portable: false,
             mode: Mode::User,
             snapshot: Some(Snapshot::new(Scope::User)),
             snapshot_current: true,
@@ -3940,6 +3942,8 @@ mod tests {
             traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
             native_service: None,
+            deferred_scope: None,
+            commit_scope: |_| Ok(true),
             notice: None,
             notice_until: None,
             connection_error: None,
@@ -3959,6 +3963,7 @@ mod tests {
             window_ready: false,
             desktop_exit: DesktopExit::Visible,
             tray_probe_pending: false,
+            lifecycle: lifecycle::State::new(Instant::now(), false),
             startup_automatic: false,
             tray: None,
             notification_gate: notifications::Gate::default(),
@@ -3973,6 +3978,67 @@ mod tests {
             trust_offset: 0,
         }
     }
+    #[test]
+    fn portable_rejects_service_and_startup_actions_but_keeps_network_tools() {
+        let mut app = login_fixture();
+        app.page = Page::Dashboard;
+        app.portable = true;
+        for message in [
+            Message::Navigate(Page::Service),
+            Message::SetServiceAutostart(true),
+            Message::Ask(Confirmation::Maintenance(MaintenanceAction::ServiceInstall)),
+            Message::FlagChanged(SettingFlag::GuiAutostart, true),
+            Message::FlagChanged(SettingFlag::StartHidden, true),
+            Message::FlagChanged(SettingFlag::AutoUpdate, true),
+        ] {
+            assert_eq!(app.update(message).units(), 0);
+        }
+        for action in [
+            MaintenanceAction::ServiceStart,
+            MaintenanceAction::ServiceStop,
+            MaintenanceAction::Repair,
+            MaintenanceAction::InstallUpdate,
+            MaintenanceAction::RollbackUpdate,
+        ] {
+            assert_eq!(app.maintain(action).units(), 0);
+        }
+        assert!(matches!(app.page, Page::Dashboard));
+        assert!(!app.busy && app.confirmation.is_none() && !app.draft.dirty);
+        assert!(app.allows_maintenance(&MaintenanceAction::FlushDnsCache));
+        app.portable = false;
+        assert!(app.allows_maintenance(&MaintenanceAction::ServiceInstall));
+        let _ = app.update(Message::Navigate(Page::Service));
+        assert!(matches!(app.page, Page::Service));
+    }
+
+    #[test]
+    fn portable_import_preserves_startup_and_update_preferences_only() {
+        for portable in [false, true] {
+            let mut app = login_fixture();
+            app.portable = portable;
+            let current = app.snapshot.as_ref().unwrap().settings.clone();
+            let input = Settings {
+                user_autostart: !current.user_autostart,
+                gui_autostart: !current.gui_autostart,
+                start_hidden: !current.start_hidden,
+                auto_update: !current.auto_update,
+                notify_errors: !current.notify_errors,
+                ..current.clone()
+            };
+            app.import_content =
+                text_editor::Content::with_text(&serde_json::to_string(&input).unwrap());
+            let _ = app.update(Message::ImportSettings);
+            assert!(app.pending_settings.as_ref().is_some_and(|w| w.importing));
+            let saved = &app.draft.settings;
+            let expected = if portable { &current } else { &input };
+            assert_eq!(saved.user_autostart, expected.user_autostart);
+            assert_eq!(saved.gui_autostart, expected.gui_autostart);
+            assert_eq!(saved.start_hidden, expected.start_hidden);
+            assert_eq!(saved.auto_update, expected.auto_update);
+            assert_eq!(saved.notify_errors, input.notify_errors);
+        }
+    }
+
     #[test]
     fn traffic_unlock_requires_five_close_clicks_and_a_capable_engine() {
         let mut app = fixture();
@@ -4007,7 +4073,10 @@ mod tests {
         let mut reply = app.snapshot.clone().unwrap();
         reply.settings.traffic_switch = Some(Default::default());
         reply.settings.revision += 1;
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(reply))),
+        ));
         assert!(!app.traffic_pending);
         assert!(app
             .snapshot
@@ -4052,7 +4121,10 @@ mod tests {
         let mut reply = app.snapshot.clone().unwrap();
         reply.settings.traffic_switch = None;
         reply.settings.revision += 1;
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(reply))),
+        ));
         assert!(app.traffic_editor.is_none());
         assert!(app
             .snapshot
@@ -4225,7 +4297,10 @@ mod tests {
         reply.settings.revision = 8;
         reply.settings.selected_account = Some("first".into());
         reply.settings.blocked_accounts.clear();
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(reply))),
+        ));
 
         let submitted = app.draft.validated(app.english()).unwrap();
         assert!(app.draft.dirty);
@@ -4251,7 +4326,10 @@ mod tests {
         reply.settings.revision = 9;
         reply.settings.selected_account = Some("first".into());
         reply.settings.language = "en".into();
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(reply)))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(reply))),
+        ));
 
         assert!(app.draft.dirty);
         assert_eq!(app.draft.settings.revision, 7);
@@ -4275,6 +4353,8 @@ mod tests {
             dns_config: None,
             ipv6: Vec::new(),
             ipv6_details: Vec::new(),
+            ipv6_maintenance: Default::default(),
+            ipv6_config: Default::default(),
             ipv4_mode: None,
             ipv6_enabled: None,
         };
@@ -4348,10 +4428,10 @@ mod tests {
         assert!(app.busy);
         assert!(app.credential_request == Some(CredentialRequest::VerifyAccount));
         assert!(app.account.password.is_empty());
-        let _ = app.update(Message::Completed(Err(AppError::new(
-            ErrorCode::Credentials,
-            "Login failed",
-        ))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Err(AppError::new(ErrorCode::Credentials, "Login failed")),
+        ));
         assert!(app.account_editing);
         assert_eq!(app.account.username, "test-user");
         assert_eq!(app.account.id.as_deref(), Some("existing"));
@@ -4415,9 +4495,10 @@ mod tests {
         let _ = app.update(Message::KeyboardEnter);
         assert!(app.credential_request == Some(CredentialRequest::TemporaryLogin));
         assert!(app.quick_login.as_ref().unwrap().password.is_empty());
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(
-            Snapshot::new(Scope::User),
-        )))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(Snapshot::new(Scope::User)))),
+        ));
         assert!(app.quick_login.is_none());
         assert_eq!(app.account.username, "saved-draft");
         assert_eq!(app.account.password, "draft-secret");
@@ -4430,9 +4511,10 @@ mod tests {
         let mut saved = Snapshot::new(Scope::User);
         saved.settings.gui_autostart = true;
         saved.settings.revision = 1;
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(
-            saved.clone(),
-        )))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(saved.clone()))),
+        ));
         assert!(app.draft.dirty);
         assert!(app.draft.settings.start_hidden);
         assert!(app.busy && app.pending_settings.is_some());
@@ -4443,7 +4525,10 @@ mod tests {
 
         saved.settings.start_hidden = true;
         saved.settings.revision = 2;
-        let _ = app.update(Message::Completed(Ok(ReplyData::Snapshot(Box::new(saved)))));
+        let _ = app.update(Message::Completed(
+            app.request_epoch,
+            Ok(ReplyData::Snapshot(Box::new(saved))),
+        ));
         assert!(!app.draft.dirty);
         assert_eq!(
             app.notice.as_ref().unwrap().1,
@@ -4857,6 +4942,28 @@ mod tests {
     }
 
     #[test]
+    fn leaving_the_profile_editor_releases_its_exit_guard() {
+        let mut app = fixture();
+        app.page = Page::Networks;
+        app.network_section = NetworkSection::Profiles;
+        app.profile_name = "old profile".into();
+        let _ = app.update(Message::NetworkBack);
+        assert!(app.profile_name.is_empty());
+        assert!(!app.mode_switch_has_pending_changes());
+    }
+
+    #[test]
+    fn focus_loss_and_minimize_end_password_reveal() {
+        let mut app = fixture();
+        for message in [Message::SubmitNumber, Message::HideWindow] {
+            app.reveal_password();
+            assert!(app.password_visible());
+            let _ = app.update(message);
+            assert!(!app.password_visible());
+        }
+    }
+
+    #[test]
     fn held_address_is_cleared_on_release_and_focus_loss() {
         let mut app = fixture();
         for end in [Message::ReleaseIp, Message::SubmitNumber] {
@@ -4897,6 +5004,65 @@ mod tests {
             assert!(!app.busy);
             let _ = app.update(Message::Tick);
             assert!(app.polling && !app.connecting);
+        }
+    }
+
+    #[test]
+    fn a_service_change_arriving_during_connect_is_applied_once() {
+        for restored in [false, true] {
+            let mut app = fixture();
+            app.mode = Mode::System;
+            app.connecting = true;
+            app.account.password = "fixture-password".into();
+            for running in [false, restored] {
+                let _ = app.update(Message::ServiceObserved(
+                    Scope::System,
+                    bitnet_core::ServiceStatus {
+                        installed: true,
+                        running,
+                        ..Default::default()
+                    },
+                ));
+            }
+            assert_eq!(app.mode, Mode::System);
+            assert!(!app.account.password.is_empty());
+            let _ = app.update(Message::Connected(Err(AppError::new(
+                ErrorCode::Unavailable,
+                "offline",
+            ))));
+            assert_eq!(app.mode, if restored { Mode::System } else { Mode::User });
+            assert_eq!(app.connecting, !restored);
+            assert_eq!(app.account.password.is_empty(), !restored);
+            assert!(app.deferred_scope.is_none());
+        }
+    }
+
+    #[test]
+    fn maintenance_or_failed_scope_save_keeps_the_current_draft() {
+        for blocked in [false, true] {
+            let mut app = fixture();
+            app.commit_scope = if blocked {
+                |_| Ok(false)
+            } else {
+                |_| {
+                    Err(AppError::new(
+                        ErrorCode::PermissionDenied,
+                        "scope is read-only",
+                    ))
+                }
+            };
+            app.account.password = "fixture-password".into();
+            let _ = app.update(Message::ServiceObserved(
+                Scope::User,
+                bitnet_core::ServiceStatus {
+                    installed: true,
+                    running: true,
+                    ..Default::default()
+                },
+            ));
+            assert_eq!(app.mode, Mode::User);
+            assert!(!app.connecting);
+            assert_eq!(app.account.password, "fixture-password");
         }
     }
 

@@ -1,5 +1,6 @@
-param([switch]$DotnetOnly)
+param([switch]$DotnetOnly, [switch]$NsisOnly)
 $ErrorActionPreference='Stop'
+if ($DotnetOnly -and $NsisOnly) {throw 'Choose one tool filter'}
 $projectRoot=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 $toolRoot=Join-Path $projectRoot '.local\tools'
 New-Item -ItemType Directory -Force -Path $toolRoot | Out-Null
@@ -12,7 +13,7 @@ function Get-CheckedArchive([string]$Url,[string]$Path,[string]$Hash,[string]$Al
 }
 $sdkVersion='9.0.300'
 $dotnet=Join-Path $toolRoot "dotnet-$sdkVersion\dotnet.exe"
-if (-not (Test-Path -LiteralPath $dotnet)) {
+if (-not $NsisOnly -and -not (Test-Path -LiteralPath $dotnet)) {
     $metadata=Invoke-RestMethod 'https://builds.dotnet.microsoft.com/dotnet/release-metadata/9.0/releases.json' -TimeoutSec 45
     $sdk=@($metadata.releases | ForEach-Object {$_.sdks} | Where-Object {$_.version -eq $sdkVersion})[0]
     $asset=@($sdk.files | Where-Object {$_.rid -eq 'win-x64' -and $_.name -eq 'dotnet-sdk-win-x64.zip'})[0]
@@ -28,6 +29,8 @@ if (-not $DotnetOnly) {
         Get-CheckedArchive 'https://master.dl.sourceforge.net/project/nsis/NSIS%203/3.13/nsis-3.13.zip?viasf=1' $archive 'ba63dffc4410ee89193e1cb5a41989991bd77c61068da17e3156d136b7b0b3d8'
         Expand-Archive -LiteralPath $archive -DestinationPath $toolRoot -Force
     }
+}
+if (-not $DotnetOnly -and -not $NsisOnly) {
     $minisign=Join-Path $toolRoot 'minisign\minisign-win64\x86_64\minisign.exe'
     if (-not (Test-Path $minisign)) {
         $archive=Join-Path $toolRoot 'minisign-0.12-win64.zip'

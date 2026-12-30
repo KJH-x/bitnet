@@ -4,11 +4,15 @@
 
 **当前源码版本为 0.3.7。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
 
+开发分支采用 `bitnet-engine`、`bitnet-cli` 和 `bitnet-maint`。已发布的 v0.3.7 分别使用 `bitengine`、`bitctl` 和 `bitmaint`。从该版本升级时，请按[程序名称与脚本](docs/INSTALL.md#程序名称与脚本)更新命令。
+
 桌面端可在六面板看板与 320 × 262 紧凑窗口之间切换。在「网络检测」中点击「浏览器」右侧的状态徽标，可查看本机代理与安全 DNS 配置。详见[桌面布局](docs/dev/UI-030-LAYOUT.md)。
 
 公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
 
 Windows 安装器提供两种模式：**为所有人安装**（随系统后台运行，Windows 登录前即可连网，推荐）和**仅为自己安装**（登录 Windows 后才能连网，适合公用电脑）。安装后可在「后台服务」页改用另一种形态；安装、升级与静默参数见 [安装与维护](docs/INSTALL.md)。
+
+Windows 单文件版适合免安装使用。需要开机联网或管理系统后台时，请选 Setup 或完整 ZIP。参见[便捷模式与切换方法](docs/INSTALL.md#windows-便捷模式)。
 
 ## 项目定位
 
@@ -31,7 +35,7 @@ BitNet 面向北京理工大学校园网，负责账号认证、连接监测和�
 | macOS 13+ | Full | ✅ Intel 和 Apple Silicon 构建通过，桌面安装待验 |
 | macOS 11 / 12 | Full | ⚠️ 兼容性待验证 |
 
-Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。Full 增加 GUI 与托盘。Linux 深入验证进度见 [实现与验收状态](docs/dev/STATUS.md)，平台矩阵见 [平台与发行对照](docs/dev/PLATFORM-PARITY.md)。
+Lite 提供 `bitnet-engine`、`bitnet-maint`、`bitnet-cli`、TUI 和 Web 日志查看器。Full 增加 GUI 与托盘。Linux 深入验证进度见 [实现与验收状态](docs/dev/STATUS.md)，平台矩阵见 [平台与发行对照](docs/dev/PLATFORM-PARITY.md)。
 
 ## 产品决策
 
@@ -51,29 +55,29 @@ Lite 提供 `bitengine`、`bitmaint`、`bitctl`、TUI 和 Web 日志查看器。
 ## 使用方式
 
 - `bitnet-gui`：桌面界面，首页提供六区看板和紧凑面板。顶栏可翻转看板进入设置，账号与网卡可从看板直接管理。连接区提供状态、详情、统计和诊断。「软件日志」打开内置事件查看器。Windows 可以双击托盘图标切换窗口显示。
-- `bitnet-tray`：独立托盘进程，负责启动和唤出界面、单实例激活与退出编排。关闭窗口或按 Esc 只隐藏界面，引擎继续运行。
-- `bitnet-tui`：在当前终端管理连接、保存的账户、网卡、后台服务和设置，浏览诊断及日志。可用 `bitctl tui` 启动，按 `Tab` 切页，按 `p` 切换 IP 地址显示。IP 地址默认隐藏。
-- `bitnet-web`：按需启动的本机日志查看器，可筛选、分页、查看详情及导出 JSON。用 `bitctl web start`、`bitctl web stop` 或软件设置控制。
-- `bitctl`：交互式与自动化管理。密码通过隐藏输入或标准输入提交，不接受命令行密码参数。
-- `bitengine`：独立后台，用户模式或系统服务模式。GUI 退出不必终止认证引擎。
-- `bitmaint`：安装、修复、启动项和更新维护。系统操作按需授权，不常驻。
+- `bitnet-tray`：独立托盘进程，负责启动和唤出界面、单实例激活与退出编排。在 Windows 上，关闭主窗口或在顶层按 Esc 请求隐藏。保存完成后 GUI 进程退出，托盘和引擎继续运行。
+- `bitnet-tui`：在当前终端管理连接、保存的账户、网卡、后台服务和设置，浏览诊断及日志。可用 `bitnet-cli tui` 启动，按 `Tab` 切页，按 `p` 切换 IP 地址显示。IP 地址默认隐藏。
+- `bitnet-web`：按需启动的本机日志查看器，可筛选、分页、查看详情及导出 JSON。用 `bitnet-cli web start`、`bitnet-cli web stop` 或软件设置控制。
+- `bitnet-cli`：交互式与自动化管理。密码通过隐藏输入或标准输入提交，不接受命令行密码参数。
+- `bitnet-engine`：独立后台，用户模式或系统服务模式。GUI 退出不必终止认证引擎。
+- `bitnet-maint`：安装、修复、启动项和更新维护。系统操作按需授权，不常驻。
 
 ```text
-bitctl configure
-bitctl status --json
-bitctl account add --id campus --username YOUR_ACCOUNT
-bitctl connect
-bitctl disconnect --yes
-bitctl resume
-bitctl config set automatic true
-bitctl trust-network --yes
-bitctl profile save --id campus --name Campus
-bitctl history --limit 100
-bitctl tui
-bitctl web start
-bitctl web stop
-bitctl diagnose --output report.json
-bitctl service status
+bitnet-cli configure
+bitnet-cli status --json
+bitnet-cli account add --id campus --username YOUR_ACCOUNT
+bitnet-cli connect
+bitnet-cli disconnect --yes
+bitnet-cli resume
+bitnet-cli config set automatic true
+bitnet-cli trust-network --yes
+bitnet-cli profile save --id campus --name Campus
+bitnet-cli history --limit 100
+bitnet-cli tui
+bitnet-cli web start
+bitnet-cli web stop
+bitnet-cli diagnose --output report.json
+bitnet-cli service status
 ```
 
 默认不开启自动认证。首次配置后选择开启。手动注销会持久暂停自动认证，用户主动连接或恢复后解除。外网或 DNS 异常不触发注销；密码被明确拒绝后停止针对该凭据的自动登录。
@@ -96,11 +100,11 @@ Windows PowerShell 的隔离演示（合成账户，无校园网请求）：
 $env:BITNET_DATA_DIR = Join-Path $PWD '.local/demo'
 $env:BITNET_SIMULATE_ONLY = '1'
 New-Item -ItemType Directory -Path $env:BITNET_DATA_DIR -Force | Out-Null
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR start --simulate
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR account select demo
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR connect
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR status --json
-target/debug/bitctl.exe --data-dir $env:BITNET_DATA_DIR stop
+target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR start --simulate
+target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR account select demo
+target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR connect
+target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR status --json
+target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR stop
 ```
 
 演示模式的账户仅保存在内存；设置和暂停状态保存在指定演示目录。不要在演示中输入真实校园网密码。开发测试不会安装系统服务、修改网卡、终止其他程序或执行真实注销。

@@ -106,7 +106,7 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
             let accepted = runtime()?.block_on(async {
                 timeout(DEADLINE, async {
                     loop {
-                        match send(&paths.socket, intent).await {
+                        match send(&paths.socket, intent, &mut None, false).await {
                             Err(error)
                                 if matches!(
                                     error.kind(),
@@ -121,7 +121,7 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
                 })
                 .await?
             })?;
-            return if accepted {
+            return if accepted.accepted() {
                 Ok(Launch::Existing)
             } else {
                 Err(io::ErrorKind::WouldBlock.into())
@@ -168,23 +168,35 @@ pub(super) fn acquire(role: Role, intent: Intent, preview: bool) -> io::Result<L
     ))
 }
 
-pub(super) fn request(role: Role, intent: Intent, preview: bool) -> io::Result<bool> {
+pub(super) fn exchange(
+    role: Role,
+    intent: Intent,
+    preview: bool,
+    budget: Duration,
+    server: &mut Option<u32>,
+    detailed: bool,
+) -> io::Result<super::Reply> {
     let paths = Paths::new(role, preview)?;
-    runtime()?.block_on(async { timeout(DEADLINE, send(&paths.socket, intent)).await? })
+    runtime()?
+        .block_on(async { timeout(budget, send(&paths.socket, intent, server, detailed)).await? })
 }
 
-async fn send(path: &Path, intent: Intent) -> io::Result<bool> {
+async fn send(
+    path: &Path,
+    intent: Intent,
+    server: &mut Option<u32>,
+    detailed: bool,
+) -> io::Result<super::Reply> {
     let mut stream = UnixStream::connect(path).await?;
     let peer = stream.peer_cred()?;
     if peer.uid() != unsafe { libc::geteuid() } {
         return Err(io::ErrorKind::PermissionDenied.into());
     }
-    stream.write_all(intent.as_line().as_ref()).await?;
-    decode_reply(
-        &read_line(&mut stream).await?,
-        intent,
-        peer.pid().and_then(|pid| u32::try_from(pid).ok()),
-    )
+    *server = peer.pid().and_then(|pid| u32::try_from(pid).ok());
+    stream
+        .write_all(super::request_line(intent, detailed).as_ref())
+        .await?;
+    decode_reply(&read_line(&mut stream).await?, intent, *server)
 }
 
 async fn serve(

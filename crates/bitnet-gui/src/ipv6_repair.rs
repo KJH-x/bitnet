@@ -268,6 +268,39 @@ pub(crate) struct Ipv6Repair {
 }
 
 impl Ipv6Repair {
+    fn adapter_repair(
+        &self,
+        kind: Ipv6RepairKind,
+        interface: InterfaceTarget,
+    ) -> MaintenanceAction {
+        // Only escalate a failed, rechecked action on the very same adapter.
+        let prior = self.attempted.as_ref().filter(|action| {
+            matches!(self.result, Some(RepairResult::StillUnavailable))
+                && action.ipv6_target() == Some(&interface)
+        });
+        match (kind, prior) {
+            (Ipv6RepairKind::Enable, _) => MaintenanceAction::EnableIpv6 { interface },
+            (
+                Ipv6RepairKind::RenewDhcp
+                | Ipv6RepairKind::RefreshSlaac
+                | Ipv6RepairKind::ResetBinding,
+                Some(MaintenanceAction::ResetIpv6 { .. }),
+            )
+            | (
+                Ipv6RepairKind::RefreshSlaac | Ipv6RepairKind::ResetBinding,
+                Some(MaintenanceAction::RefreshSlaac { .. }),
+            )
+            | (Ipv6RepairKind::RestartAdapter, _) => {
+                MaintenanceAction::RestartIpv6Adapter { interface }
+            }
+            (Ipv6RepairKind::RenewDhcp, Some(MaintenanceAction::RenewDhcpv6 { .. }))
+            | (Ipv6RepairKind::ResetBinding, _) => MaintenanceAction::ResetIpv6 { interface },
+            (Ipv6RepairKind::RenewDhcp, _) => MaintenanceAction::RenewDhcpv6 { interface },
+            (Ipv6RepairKind::RefreshSlaac, _) => MaintenanceAction::RefreshSlaac { interface },
+            (Ipv6RepairKind::FlushDns, _) => unreachable!("DNS cache is not adapter-specific"),
+        }
+    }
+
     pub(crate) fn invalidate(&mut self) {
         self.run = self.run.wrapping_add(1);
         self.context = None;
@@ -395,32 +428,19 @@ impl App {
         if !cfg!(windows) {
             return None;
         }
-        let interface = report.target.clone()?;
-        Some(match kind {
-            Ipv6RepairKind::Enable => MaintenanceAction::EnableIpv6 { interface },
-            Ipv6RepairKind::RenewDhcp => MaintenanceAction::RenewDhcpv6 { interface },
-            Ipv6RepairKind::RestartAdapter => MaintenanceAction::RestartIpv6Adapter { interface },
-            Ipv6RepairKind::ResetBinding
-                if matches!(
-                    &self.ipv6_repair.attempted,
-                    Some(MaintenanceAction::ResetIpv6 { interface: prior }) if *prior == interface
-                ) && matches!(
-                    self.ipv6_repair.result,
-                    Some(RepairResult::StillUnavailable)
-                ) =>
-            {
-                MaintenanceAction::RestartIpv6Adapter { interface }
-            }
-            Ipv6RepairKind::ResetBinding => MaintenanceAction::ResetIpv6 { interface },
-            Ipv6RepairKind::FlushDns => unreachable!("handled before selecting the adapter"),
-        })
+        Some(
+            self.ipv6_repair
+                .adapter_repair(kind, report.target.clone()?),
+        )
     }
 
     pub(crate) fn ipv6_repair_label(&self, action: &MaintenanceAction) -> &'static str {
         match action {
             MaintenanceAction::EnableIpv6 { .. } => self.t("启用 IPv6", "Enable IPv6"),
+            MaintenanceAction::DisableIpv6 { .. } => self.t("禁用 IPv6", "Disable IPv6"),
             MaintenanceAction::RenewDhcpv6 { .. } => self.t("续租 DHCPv6", "Renew DHCPv6"),
-            MaintenanceAction::ResetIpv6 { .. } => self.t("重新获取 IPv6", "Reinitialize IPv6"),
+            MaintenanceAction::RefreshSlaac { .. } => self.t("刷新 SLAAC", "Refresh SLAAC"),
+            MaintenanceAction::ResetIpv6 { .. } => self.t("重置 IPv6 绑定", "Reset IPv6 binding"),
             MaintenanceAction::RestartIpv6Adapter { .. } => {
                 self.t("重启这块网卡", "Restart this adapter")
             }
@@ -434,6 +454,22 @@ impl App {
 
     pub(crate) fn ipv6_repair_confirmation(&self, action: &MaintenanceAction) -> &'static str {
         match action {
+            MaintenanceAction::DisableIpv6 { .. } => self.t(
+                "这块网卡的 IPv6 连接将断开，重新启用 IPv6 后才能恢复。远程桌面可能断开。需要管理员确认。",
+                "IPv6 connections on this adapter will drop until you enable IPv6 again. Remote Desktop may disconnect. Administrator approval is required.",
+            ),
+            MaintenanceAction::RenewDhcpv6 { .. } => self.t(
+                "仅请求续租这块网卡的 DHCPv6 地址，保持 IPv6 绑定。需要管理员确认。",
+                "Request a DHCPv6 lease renewal on this adapter. IPv6 stays enabled. Administrator approval is required.",
+            ),
+            MaintenanceAction::RefreshSlaac { .. } => self.t(
+                "重置这块网卡的 IPv6 绑定，重新请求路由器通告。所有 IPv6 连接会短暂中断。需要管理员确认。",
+                "Reset this adapter’s IPv6 binding to request router advertisements. All IPv6 connections on it briefly drop. Administrator approval is required.",
+            ),
+            MaintenanceAction::ResetIpv6 { .. } => self.t(
+                "临时禁用并重新启用这块网卡的 IPv6。连接会短暂中断，远程桌面可能断开。需要管理员确认。",
+                "Disable and re-enable IPv6 on this adapter. IPv6 connections briefly drop and Remote Desktop may disconnect. Administrator approval is required.",
+            ),
             MaintenanceAction::ResetIpv6Stack => self.t(
                 "BitNet 会先备份本机 IPv6 配置。重置会影响所有网卡，可能移除静态地址、路由和 DNS 设置，远程桌面可能断开。请在方便重启 Windows 时继续。",
                 "BitNet backs up the IPv6 configuration first. Resetting affects every adapter and may remove static addresses, routes and DNS settings. Remote Desktop may disconnect. Continue when you can restart Windows.",
@@ -754,6 +790,39 @@ mod tests {
         fs,
         sync::atomic::{AtomicU64, Ordering},
     };
+
+    #[test]
+    fn only_an_unsuccessful_recheck_on_the_same_adapter_escalates_the_repair() {
+        let first = InterfaceTarget::parse("00112233-4455-6677-8899-aabbccddeeff@2").unwrap();
+        let second = InterfaceTarget::parse("00112233-4455-6677-8899-aabbccddeeff@3").unwrap();
+        let mut repair = Ipv6Repair::default();
+        let renew = repair.adapter_repair(Ipv6RepairKind::RenewDhcp, first.clone());
+        assert!(matches!(renew, MaintenanceAction::RenewDhcpv6 { .. }));
+        let refresh = repair.adapter_repair(Ipv6RepairKind::RefreshSlaac, first.clone());
+        assert!(matches!(refresh, MaintenanceAction::RefreshSlaac { .. }));
+        repair.attempted = Some(renew);
+        assert!(matches!(
+            repair.adapter_repair(Ipv6RepairKind::RenewDhcp, first.clone()),
+            MaintenanceAction::RenewDhcpv6 { .. }
+        ));
+        repair.result = Some(RepairResult::StillUnavailable);
+        assert!(matches!(
+            repair.adapter_repair(Ipv6RepairKind::RenewDhcp, second),
+            MaintenanceAction::RenewDhcpv6 { .. }
+        ));
+        let reset = repair.adapter_repair(Ipv6RepairKind::RenewDhcp, first.clone());
+        assert!(matches!(reset, MaintenanceAction::ResetIpv6 { .. }));
+        repair.attempted = Some(reset);
+        assert!(matches!(
+            repair.adapter_repair(Ipv6RepairKind::RenewDhcp, first.clone()),
+            MaintenanceAction::RestartIpv6Adapter { .. }
+        ));
+        repair.attempted = Some(refresh);
+        assert!(matches!(
+            repair.adapter_repair(Ipv6RepairKind::RefreshSlaac, first),
+            MaintenanceAction::RestartIpv6Adapter { .. }
+        ));
+    }
 
     #[tokio::test]
     async fn offline_recheck_with_saved_targets_keeps_engine_disconnected() {

@@ -285,7 +285,9 @@ impl App {
                 .width(20)
                 .height(20),
             label(
-                if preview_only() {
+                if self.portable && (first || snap.is_none()) {
+                    self.t("便捷模式", "Portable")
+                } else if preview_only() {
                     self.t("模拟", "Demo")
                 } else {
                     "BitNet"
@@ -348,23 +350,24 @@ impl App {
                 Message::Turn(0),
             ));
         } else {
-            bar = bar
-                .push(toolbar(
+            if !self.portable {
+                bar = bar.push(toolbar(
                     self.t("后台", "Service"),
                     40.,
                     60.,
                     Message::Navigate(Page::Service),
-                ))
-                .push(toolbar_icon(
-                    Glyph::Settings,
-                    self.t(
-                        "转到设置页",
-                        if compact { "Settings" } else { "Open settings" },
-                    ),
-                    96.,
-                    if compact { 74. } else { 132. },
-                    Message::EditSetting(SettingsTab::General),
                 ));
+            }
+            bar = bar.push(toolbar_icon(
+                Glyph::Settings,
+                self.t(
+                    "转到设置页",
+                    if compact { "Settings" } else { "Open settings" },
+                ),
+                96.,
+                if compact { 74. } else { 132. },
+                Message::EditSetting(SettingsTab::General),
+            ));
         }
         bar = bar.push(toolbar(
             self.t("隐藏", "Hide"),
@@ -373,7 +376,7 @@ impl App {
             Message::HideWindow,
         ));
         let body: Panel = match snap {
-            None => container(
+            None => container(scroller(
                 column![
                     label(
                         if self.connecting {
@@ -395,9 +398,22 @@ impl App {
                     .spacing(6),
                     container(self.browser_detection_entry()).width(Length::Fill.max(230)),
                 ]
+                // Connection failures persist. Give them their own space below
+                // the browser check and beneath any open diagnostic dialog.
+                .extend(self.connection_error.as_ref().map(|error| {
+                    self.message_banner(
+                        true,
+                        &error.message,
+                        (!self.portable).then_some((
+                            self.t("后台服务", "Background service"),
+                            Message::Navigate(Page::Service),
+                        )),
+                    )
+                }))
                 .spacing(12)
+                .width(Length::Fill)
                 .align_x(alignment::Horizontal::Center),
-            )
+            ))
             .center(Length::Fill)
             .into(),
             Some(s) if first => self.onboarding(s),
@@ -818,10 +834,11 @@ impl App {
         ]
         .spacing(5)
         .align_y(alignment::Vertical::Center);
-        let scope = if s.scope == Scope::System {
-            self.t("系统后台", "Service")
-        } else {
-            self.t("个人后台", "Personal")
+        let scope = match (self.portable, s.scope) {
+            (true, Scope::User) => self.t("便捷模式", "Portable"),
+            (true, Scope::System) => self.t("便捷模式 · 系统后台", "Portable · Service"),
+            (false, Scope::System) => self.t("系统后台", "Service"),
+            (false, Scope::User) => self.t("个人后台", "Personal"),
         };
         let current = self.snapshot_current;
         let connection =

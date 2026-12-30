@@ -31,7 +31,14 @@ pub(super) fn draw(frame: &mut Frame<'_>, app: &App, request: Option<Request>) {
     let simulation = app.status.as_ref().is_some_and(|status| status.simulation);
     frame.render_widget(
         Paragraph::new(Line::from(vec![
-            Span::styled("BitNet", EMPHASIS),
+            Span::styled(
+                match (app.portable, english) {
+                    (true, true) => "BitNet · Portable",
+                    (true, false) => "BitNet · 便捷模式",
+                    _ => "BitNet",
+                },
+                EMPHASIS,
+            ),
             Span::raw(format!("   {title}")),
             Span::styled(
                 if simulation { "   模拟模式" } else { "" },
@@ -171,7 +178,7 @@ fn menu(frame: &mut Frame<'_>, app: &App, area: Rect) {
             )));
         }
     }
-    if app.page == Page::Service {
+    if app.page == Page::Service && !app.portable {
         if let Some(snapshot) = &app.snapshot {
             let service = &snapshot.service;
             lines.push(Line::raw(format!(
@@ -210,7 +217,7 @@ fn menu(frame: &mut Frame<'_>, app: &App, area: Rect) {
     );
     if lines.is_empty() {
         lines.push(Line::raw(if app.page == Page::Accounts {
-            "暂无账号。可在 GUI 中验证新账号，或使用 bitctl。"
+            "暂无账号。可在 GUI 中验证新账号，或使用 bitnet-cli。"
         } else {
             "暂时没有可用操作。"
         }));

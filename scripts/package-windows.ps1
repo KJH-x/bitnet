@@ -7,6 +7,7 @@ param(
     [string]$Minisign=$env:BITNET_MINISIGN,
     [string]$MakeNsis=$env:BITNET_MAKENSIS,
     [switch]$SkipBuild,
+    [switch]$ServiceTestBaseline,
     [ValidateSet('All','Service','Clients','Final')][string]$Phase='All',
     [string]$OutputDirectory,
     [string]$SignedInputsDir,
@@ -64,7 +65,7 @@ $publicLines=@(Get-Content -LiteralPath $PublicKey | Where-Object {$_ -and -not 
 if($publicLines.Count -ne 1 -or $publicLines[0] -cnotmatch '^[A-Za-z0-9+/=]{56}$') {throw 'Expected a Minisign public-key file'}
 $env:BITNET_RELEASE_PUBLIC_KEY=$publicLines[0]
 $triple=@{x86='i686-pc-windows-msvc';x64='x86_64-pc-windows-msvc';arm64='aarch64-pc-windows-msvc'}[$Arch]
-$clientPrograms=@('bitengine','bitctl','bitmaint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')
+$clientPrograms=@('bitnet-engine','bitnet-cli','bitnet-maint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')
 $sourceRecord=Join-Path $root ".local\source-before-$Arch.json"
 $fingerprint=(& python "$PSScriptRoot\fingerprint-source.py" --write $sourceRecord) | ConvertFrom-Json
 if($LASTEXITCODE) {throw 'Cannot fingerprint application source'}
@@ -87,8 +88,8 @@ if(-not $SkipBuild) {
 }
 foreach($name in $clientPrograms) {if(-not (Test-Path "$stage\$name.exe")) {throw "Missing release binary: $name"}}
 & "$PSScriptRoot\check-windows-dependencies.ps1" -Directory $stage -Arch $Arch
-if(-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$stage\bitmaint.exe")).Contains($publicLines[0])) {
-    throw 'bitmaint was not compiled with this release public key; rebuild without -SkipBuild'
+if(-not [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes("$stage\bitnet-maint.exe")).Contains($publicLines[0])) {
+    throw 'bitnet-maint was not compiled with this release public key; rebuild without -SkipBuild'
 }
 New-Item -ItemType Directory -Force $out | Out-Null
 $licenses=Join-Path $root "build\licenses\windows-$Arch"
@@ -137,7 +138,16 @@ function SignPackage([string]$Package) {
     if($LASTEXITCODE) {throw "Release artifact signature self-check failed: $Package"}
 }
 if($Phase -in @('All','Service')) {
-    WixBuild "$root\installers\windows\Service.wxs" $service ($definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl",'-d',"ExecutableHashes=$(Get-ExecutableHashes @('bitengine','bitmaint'))"))
+    $serviceDefinitions=$definitions+@('-d',"ProgramFilesId=$programFiles",'-d',"ServiceDataSddl=$sddl",'-d',"ExecutableHashes=$(Get-ExecutableHashes @('bitnet-engine','bitnet-maint'))")
+    WixBuild "$root\installers\windows\Service.wxs" $service $serviceDefinitions
+    if($ServiceTestBaseline) {
+        # A different product in the same upgrade family. Keep it out of all
+        # signing, distribution and native handoff directories.
+        $fixture=Join-Path $root "target\service-test-$Arch\baseline.msi"
+        [void](New-Item -ItemType Directory -Force -Path (Split-Path $fixture))
+        $baseline=$serviceDefinitions -replace '^Version=.*$', 'Version=0.0.1' -replace '^ServiceProductCode=.*$', "ServiceProductCode=$([guid]::NewGuid().ToString('B').ToUpperInvariant())"
+        WixBuild "$root\installers\windows\Service.wxs" $fixture $baseline
+    }
     if($detached) {
         Write-Output "Staged Windows Service MSI for detached signing: $service"
         return
@@ -167,7 +177,7 @@ $setupDefinitions=@(
     "/DCLIENT_MSI=$client", "/DCLIENT_MSI_SIGNATURE=$client.minisig",
     "/DCLIENT_MACHINE_MSI=$clientMachine", "/DCLIENT_MACHINE_MSI_SIGNATURE=$clientMachine.minisig",
     "/DSERVICE_MSI=$service", "/DSERVICE_MSI_SIGNATURE=$service.minisig",
-    "/DSETUP_MAINT=$stage\bitmaint.exe", "/DVERSION=$Version",
+    "/DSETUP_MAINT=$stage\bitnet-maint.exe", "/DVERSION=$Version",
     "/DPROGRAM_FILES_VAR=$nsisProgramFiles", "/DOUTPUT=$setup"
 )
 & $MakeNsis /INPUTCHARSET UTF8 @setupDefinitions "$root\installers\windows\Setup.nsi"
@@ -183,6 +193,8 @@ Copy-Item $service "$portable\packages\Service.msi"
 Copy-Item "$service.minisig" "$portable\packages\Service.msi.minisig"
 $zip=Join-Path $out "BitNet-$Version-windows-$Arch.zip"
 Compress-Archive -Path "$portable\*" -DestinationPath $zip -CompressionLevel Optimal -Force
+& python "$PSScriptRoot\native-package-payload.py" verify-windows-zip --archive $zip --service $service
+if($LASTEXITCODE) {throw 'Full ZIP must preserve the signed offline service and remain separate from Portable mode'}
 $portableExe=Join-Path $out "BitNetPortable-$Version-windows-$Arch.exe"
 $payloadHashes=$clientPrograms | ForEach-Object {
     (Get-FileHash -LiteralPath "$portable\$_.exe" -Algorithm SHA256).Hash

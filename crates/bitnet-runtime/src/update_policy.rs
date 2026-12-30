@@ -57,7 +57,7 @@ pub fn desktop_update_path() -> DesktopUpdatePath {
             .is_some_and(|exe| exe.parent() == Some(Path::new("/usr/bin")))
         {
             if Path::new("/usr/share/doc/bitnet-core").is_dir()
-                && Path::new("/usr/libexec/bitnet/bitmaint").is_file()
+                && Path::new("/usr/libexec/bitnet/bitnet-maint").is_file()
                 && Path::new("/usr/bin/pkexec").is_file()
                 && Path::new("/usr/bin/dpkg").is_file()
                 && UpdateConfig::configured()
@@ -85,7 +85,12 @@ pub fn desktop_update_path() -> DesktopUpdatePath {
     }
     #[cfg(windows)]
     {
-        if UpdateConfig::configured() && !crate::maintenance::updates::windows_machine_client() {
+        // A portable executable can report releases, but a signed installer
+        // targets the installed client, including when invoked by the tray.
+        if !crate::client::is_portable()
+            && UpdateConfig::configured()
+            && !crate::maintenance::updates::windows_machine_client()
+        {
             SignedInstaller
         } else {
             ReleaseDownloads
@@ -192,7 +197,7 @@ pub async fn check(scope: Scope, auto_update: bool) -> Result<UpdateOutcome, App
     // Make sure a complete set of installers exists before notifying or acting.
     let _ = manifest.assets_for_install(crate::maintenance::installer_scope(scope).await?)?;
     #[cfg(windows)]
-    let service_registered = bitnet_platform::service::status().installed;
+    let service_registered = crate::system_probe::fresh_status().await.installed;
     #[cfg(not(windows))]
     let service_registered = false;
     if auto_install_allowed(scope, auto_update, service_registered, std::env::consts::OS) {
@@ -305,7 +310,7 @@ fn start_personal_updater() -> Result<(), AppError> {
                     "Could not locate the personal updater",
                 )
             })?
-            .with_file_name("bitmaint.exe");
+            .with_file_name("bitnet-maint.exe");
         crate::maintenance::reject_links(&helper)?;
         if !helper.is_file() {
             return Err(AppError::new(

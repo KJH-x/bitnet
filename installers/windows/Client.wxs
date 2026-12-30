@@ -35,11 +35,11 @@
     <DirectoryRef Id="ClientDir">
       <Component Id="ClientGui" Guid="*"><File Id="GuiExe" Source="$(var.Stage)\bitnet-gui.exe" KeyPath="yes" /></Component>
       <Component Id="ClientTray" Guid="*"><File Id="TrayExe" Source="$(var.Stage)\bitnet-tray.exe" KeyPath="yes" /></Component>
-      <Component Id="ClientCli" Guid="*"><File Source="$(var.Stage)\bitctl.exe" KeyPath="yes" /></Component>
+      <Component Id="ClientCli" Guid="*"><File Source="$(var.Stage)\bitnet-cli.exe" KeyPath="yes" /></Component>
       <Component Id="ClientTui" Guid="*"><File Id="TuiExe" Source="$(var.Stage)\bitnet-tui.exe" KeyPath="yes" /></Component>
       <Component Id="ClientWeb" Guid="*"><File Id="WebExe" Source="$(var.Stage)\bitnet-web.exe" KeyPath="yes" /></Component>
-      <Component Id="UserEngine" Guid="*"><File Source="$(var.Stage)\bitengine.exe" KeyPath="yes" /></Component>
-      <Component Id="ClientMaintenance" Guid="*"><File Source="$(var.Stage)\bitmaint.exe" KeyPath="yes" /></Component>
+      <Component Id="UserEngine" Guid="*"><File Source="$(var.Stage)\bitnet-engine.exe" KeyPath="yes" /></Component>
+      <Component Id="ClientMaintenance" Guid="*"><File Source="$(var.Stage)\bitnet-maint.exe" KeyPath="yes" /></Component>
       <Directory Id="ClientLicenses" Name="licenses">
         <Component Id="ClientFontLicense" Guid="*"><File Source="$(var.FontLicense)" Name="FONT-OFL.txt" KeyPath="yes" /></Component>
         <Component Id="ClientProjectLicense" Guid="*"><File Source="$(var.ProjectLicense)" Name="LICENSE" KeyPath="yes" /></Component>

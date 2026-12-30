@@ -5,6 +5,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
+import zipfile
 from unittest.mock import patch
 
 
@@ -56,9 +57,16 @@ class TestNativeHandoff(unittest.TestCase):
                 self.output = self.root / f"{platform}-output"
                 self.input.mkdir()
                 self.create_payload(platform)
+                old = "bitengine.exe" if platform == "windows" else "bitkeychain"
+                (self.input / old).write_bytes(b"stale build")
                 PAYLOAD.stage_payload(platform, arch, self.input, self.output)
                 self.assertFalse((self.output / "unrelated").exists())
+                self.assertFalse((self.output / old).exists())
                 PAYLOAD.verify_payload(platform, arch, self.output)
+                (self.output / old).write_bytes(b"unexpected")
+                with self.assertRaisesRegex(ValueError, "Unexpected files"):
+                    PAYLOAD.verify_payload(platform, arch, self.output)
+                (self.output / old).unlink()
                 first = self.output / PAYLOAD.binary_names(platform)[0]
                 first.write_bytes(first.read_bytes().replace(b"fixture", b"changed"))
                 with self.assertRaisesRegex(ValueError, "do not match"):
@@ -95,6 +103,35 @@ class TestNativeHandoff(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "another release identity"):
                 self.import_assets("windows", "x86", "final")
         self.assertEqual(list(self.output.iterdir()), [])
+
+    def test_windows_zip_preserves_service_pair_and_excludes_portable_marker(self):
+        service = self.input / "BitNet-0.2.7-windows-x64-Service.msi"
+        service.write_bytes(b"trusted msi")
+        service.with_suffix(".msi.minisig").write_bytes(b"signature")
+        archive = self.root / "fixture.zip"
+        files = {"packages/Service.msi": b"trusted msi", "packages/Service.msi.minisig": b"signature"}
+        files.update({name: b"exe" for name in PAYLOAD.binary_names("windows")})
+        for extra, missing, reject in [
+            ({}, None, None),
+            ({"bitctl.exe": b"old"}, "bitnet-cli.exe", "executable set"),
+            ({"bitmaint.exe": b"old"}, None, "executable set"),
+            ({}, "bitnet-engine.exe", "executable set"),
+            ({"BitNet.Portable": b""}, None, "Unexpected"),
+            ({"packages/Service.msi": b"altered msi"}, None, "Changed"),
+            ({"packages/Service.msi.minisig": b"incorrect"}, None, "Changed"),
+            ({}, "packages/Service.msi", "Missing"),
+            ({}, "packages/Service.msi.minisig", "Missing"),
+        ]:
+            with self.subTest(extra=extra, missing=missing):
+                with zipfile.ZipFile(archive, "w") as z:
+                    for name, value in (files | extra).items():
+                        if name != missing:
+                            z.writestr(name, value)
+                if reject:
+                    with self.assertRaisesRegex(ValueError, reject):
+                        PAYLOAD.verify_windows_zip(archive, service)
+                else:
+                    PAYLOAD.verify_windows_zip(archive, service)
 
     def test_rejects_invalid_signature_and_oversized_file(self):
         first = self.write_assets("macos", "arm64", "final")[0]

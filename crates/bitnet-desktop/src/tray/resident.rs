@@ -1,20 +1,18 @@
+mod coordinator;
 use super::{Action, Tray};
-use crate::{
-    acquire, activation_retryable, launch_sibling, no_endpoint, notifications, preview_only,
-    request, Incoming, Intent, Launch, Role,
-};
+use crate::{acquire, notifications, preview_only, Incoming, Intent, Launch, Role};
 use bitnet_core::{Command, Scope, Snapshot};
 use bitnet_runtime::{
     client::Client,
     update_policy::{self, UpdateOutcome, UpdatePolicy},
 };
-use std::{
-    io, thread,
-    time::{Duration, Instant},
-};
+use coordinator::Controller;
+#[cfg(any(windows, target_os = "macos"))]
+use std::time::Instant;
+use std::{thread, time::Duration};
 use tokio::sync::mpsc;
 
-const EVENT_INTERVAL: Duration = Duration::from_millis(120);
+const EVENT_INTERVAL: Duration = Duration::from_millis(70);
 const STATUS_INTERVAL: Duration = Duration::from_secs(2);
 
 pub fn run() {
@@ -77,9 +75,7 @@ fn startup_from_args(
 
 enum Work {
     Action(Action),
-    Activate(Intent),
-    #[cfg(windows)]
-    Startup(crate::StartupRequest),
+    WindowError,
     #[cfg(target_os = "linux")]
     RecoverWindow,
 }
@@ -94,6 +90,7 @@ struct Resident {
     tray: Option<Tray>,
     inbox: mpsc::Receiver<Incoming>,
     commands: mpsc::Sender<Work>,
+    controller: Controller,
     updates: mpsc::Receiver<Update>,
     #[cfg(windows)]
     registration_at: Instant,
@@ -101,22 +98,31 @@ struct Resident {
     tray_was_available: bool,
 }
 
+impl Drop for Resident {
+    fn drop(&mut self) {
+        self.controller.stop();
+    }
+}
+
 impl Resident {
     fn new(tray: Option<Tray>, inbox: mpsc::Receiver<Incoming>) -> Self {
         let (commands, actions) = mpsc::channel(16);
         let (updates, replies) = mpsc::channel(4);
+        let controller = Controller::start(updates.clone(), commands.clone());
+        let windows = controller.clone();
         thread::spawn(move || {
             if let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()
             {
-                runtime.block_on(Worker::new(updates).run(actions));
+                runtime.block_on(Worker::new(updates, windows).run(actions));
             }
         });
         Self {
             tray,
             inbox,
             commands,
+            controller,
             updates: replies,
             #[cfg(windows)]
             registration_at: Instant::now(),
@@ -128,7 +134,14 @@ impl Resident {
     #[cfg(windows)]
     fn request_startup(&self, startup: crate::StartupRequest) -> bool {
         (startup.hidden && self.tray.as_ref().is_some_and(Tray::is_available))
-            || self.commands.try_send(Work::Startup(startup)).is_ok()
+            || self.controller.submit(
+                if startup.enable_automatic {
+                    Intent::EnableAutomatic
+                } else {
+                    Intent::Show
+                },
+                startup.system,
+            )
     }
 
     fn tick(&mut self) -> bool {
@@ -149,9 +162,11 @@ impl Resident {
             let intent = incoming.intent;
             let accepted = match intent {
                 Intent::Probe => self.tray.as_ref().is_some_and(Tray::is_available),
-                Intent::Show | Intent::Toggle | Intent::Quit | Intent::EnableAutomatic => {
-                    self.commands.try_send(Work::Activate(intent)).is_ok()
-                }
+                Intent::Show
+                | Intent::Toggle
+                | Intent::Hide
+                | Intent::Quit
+                | Intent::EnableAutomatic => self.controller.submit(intent, false),
                 #[cfg(windows)]
                 Intent::Startup(startup) => self.request_startup(startup),
             };
@@ -174,7 +189,17 @@ impl Resident {
             }
         }
         while let Some(action) = self.tray.as_ref().and_then(Tray::poll) {
-            let _ = self.commands.try_send(Work::Action(action));
+            let intent = match action {
+                Action::Open => Intent::Show,
+                #[cfg(windows)]
+                Action::Toggle => Intent::Toggle,
+                Action::Exit => Intent::Quit,
+                _ => {
+                    let _ = self.commands.try_send(Work::Action(action));
+                    continue;
+                }
+            };
+            self.controller.submit(intent, false);
         }
         #[cfg(target_os = "linux")]
         if self.tray.as_ref().is_some_and(Tray::is_available) {
@@ -266,6 +291,7 @@ fn run_native(
 }
 
 struct Worker {
+    controller: Controller,
     updates: mpsc::Sender<Update>,
     snapshot: Option<Snapshot>,
     notification_gate: notifications::Gate,
@@ -275,8 +301,9 @@ struct Worker {
 }
 
 impl Worker {
-    fn new(updates: mpsc::Sender<Update>) -> Self {
+    fn new(updates: mpsc::Sender<Update>, controller: Controller) -> Self {
         Self {
+            controller,
             updates,
             snapshot: None,
             notification_gate: notifications::Gate::default(),
@@ -289,10 +316,14 @@ impl Worker {
     async fn client(&self) -> Client {
         let scope = if preview_only() {
             Scope::User
-        } else if let Some(preferred) = crate::preferred_scope() {
-            preferred
         } else {
-            let current = self.snapshot.as_ref().map(|s| s.scope);
+            // A stored preference can outlive the service. Use it only as the
+            // last known scope when confirming transitions.
+            let current = self
+                .snapshot
+                .as_ref()
+                .map(|s| s.scope)
+                .or_else(crate::preferred_scope);
             let service = Client::observe_service(current).await;
             Client::observed_scope(current, &service)
         };
@@ -301,7 +332,7 @@ impl Worker {
 
     async fn run(mut self, mut commands: mpsc::Receiver<Work>) {
         if !preview_only() {
-            let _ = Client::retire_legacy_personal_autostart().await;
+            let _ = Client::refresh_personal_autostart().await;
         }
         let mut interval = tokio::time::interval(STATUS_INTERVAL);
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -313,7 +344,7 @@ impl Worker {
                 }
                 work = commands.recv() => {
                     let Some(work) = work else { break };
-                    if !self.act(work).await { break; }
+                    self.act(work).await;
                 }
             }
         }
@@ -371,6 +402,9 @@ impl Worker {
                     result.as_ref().is_ok_and(Result::is_ok),
                     bitnet_core::now_secs(),
                 );
+                if matches!(&result, Ok(Ok(UpdateOutcome::InstallerStarted { .. }))) {
+                    self.controller.installing();
+                }
                 if let Ok(Ok(UpdateOutcome::Available { version })) = result {
                     if self.announced_release.as_ref() != Some(&version) {
                         self.announced_release = Some(version);
@@ -392,37 +426,28 @@ impl Worker {
         }
     }
 
-    async fn act(&mut self, work: Work) -> bool {
-        let intent = match work {
-            #[cfg(windows)]
-            Work::Startup(startup) => {
-                let intent = if startup.enable_automatic {
-                    Intent::EnableAutomatic
-                } else {
-                    Intent::Show
-                };
-                activate_gui(intent, startup.system).await;
-                return true;
+    async fn act(&mut self, work: Work) {
+        match work {
+            Work::WindowError => {
+                let english = self
+                    .snapshot
+                    .as_ref()
+                    .is_some_and(|s| s.settings.language == "en");
+                notify(notifications::Kind::WindowError, english);
             }
             #[cfg(target_os = "linux")]
             Work::RecoverWindow => {
                 let needs_window = tokio::task::spawn_blocking(|| {
                     let preview = preview_only();
-                    !request(Role::Tray, Intent::Probe, preview).unwrap_or(false)
-                        && !request(Role::Gui, Intent::Probe, preview).unwrap_or(false)
+                    !crate::probe_tray(preview).unwrap_or(false)
+                        && !crate::request(Role::Gui, Intent::Probe, preview).unwrap_or(false)
                 })
                 .await
                 .unwrap_or(false);
                 if needs_window {
-                    activate_gui(Intent::Show, false).await;
+                    self.controller.submit(Intent::Show, false);
                 }
-                return true;
             }
-            Work::Activate(intent) => intent,
-            Work::Action(Action::Open) => Intent::Show,
-            #[cfg(windows)]
-            Work::Action(Action::Toggle) => Intent::Toggle,
-            Work::Action(Action::Exit) => Intent::Quit,
             Work::Action(action) => {
                 let client = self.client().await;
                 let command = match action {
@@ -434,30 +459,20 @@ impl Worker {
                         match client.status().await {
                             Ok(snapshot) if snapshot.settings.automatic => Command::Resume,
                             _ => {
-                                activate_gui(Intent::EnableAutomatic, false).await;
-                                return true;
+                                self.controller.submit(Intent::EnableAutomatic, false);
+                                return;
                             }
                         }
                     }
-                    _ => return true,
+                    _ => return,
                 };
                 if let Ok(reply) = client.command(command).await {
                     if let Ok(snapshot) = reply.snapshot() {
                         self.publish(snapshot);
                     }
                 }
-                return true;
             }
-        };
-        if intent == Intent::Quit {
-            if tokio::task::spawn_blocking(quit_gui).await.unwrap_or(false) {
-                let _ = self.updates.send(Update::Quit).await;
-                return false;
-            }
-        } else {
-            activate_gui(intent, false).await;
         }
-        true
     }
 }
 
@@ -465,95 +480,4 @@ fn notify(kind: notifications::Kind, english: bool) {
     tokio::spawn(async move {
         let _ = notifications::show(kind, english).await;
     });
-}
-
-fn quit_gui() -> bool {
-    let deadline = Instant::now() + Duration::from_secs(30);
-    let mut accepted = false;
-    while Instant::now() < deadline {
-        let intent = if accepted {
-            Intent::Probe
-        } else {
-            Intent::Quit
-        };
-        match request(Role::Gui, intent, preview_only()) {
-            Err(error) if no_endpoint(&error) => return true,
-            Err(error) if activation_retryable(&error) => {}
-            Ok(false) => {}
-            // The GUI reopened because a save or another in-progress operation
-            // failed. Keep the tray available so the user can resolve it.
-            Ok(true) if accepted => return false,
-            Ok(true) => accepted = true,
-            Err(_) => return false,
-        }
-        thread::sleep(Duration::from_millis(45));
-    }
-    false
-}
-
-async fn activate_gui(intent: Intent, system: bool) {
-    let _ = tokio::task::spawn_blocking(move || {
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let mut intent = intent;
-        loop {
-            match request(Role::Gui, intent, preview_only()) {
-                Ok(true) => return,
-                Err(error) if no_endpoint(&error) => break,
-                Ok(false) => {}
-                Err(error) if activation_retryable(&error) => {}
-                Err(error)
-                    if error.kind() == io::ErrorKind::InvalidData && intent == Intent::Toggle => {}
-                _ => return,
-            }
-            // When the old window is closing or its acknowledgement was lost,
-            // the outstanding action is to open a window. Replaying Toggle
-            // could close the window of a replacement that just started.
-            if intent == Intent::Toggle {
-                intent = Intent::Show;
-            }
-            if Instant::now() >= deadline {
-                return;
-            }
-            thread::sleep(Duration::from_millis(40));
-        }
-        let mut arguments = vec!["--show", "--tray-child"];
-        if system {
-            arguments.push("--system");
-        }
-        if intent == Intent::EnableAutomatic {
-            arguments.push("--enable-automatic");
-        }
-        for _ in 0..2 {
-            let Ok(mut child) = launch_sibling("bitnet-gui", &arguments) else {
-                return;
-            };
-            #[cfg(windows)]
-            unsafe {
-                use windows_sys::Win32::UI::WindowsAndMessaging::AllowSetForegroundWindow;
-                AllowSetForegroundWindow(child.id());
-            }
-            // Wait for WindowOpened before processing another tray action.
-            let deadline = Instant::now() + Duration::from_secs(4);
-            loop {
-                if request(Role::Gui, Intent::Probe, preview_only()).unwrap_or(false)
-                    || Instant::now() >= deadline
-                {
-                    // Leave a live instance in ownership of the window.
-                    thread::spawn(move || {
-                        let _ = child.wait();
-                    });
-                    return;
-                }
-                match child.try_wait() {
-                    // A concurrent launch can briefly win the single-instance
-                    // slot and exit before it has a window. Retry once.
-                    Ok(Some(status)) if status.success() => break,
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) => {}
-                }
-                thread::sleep(Duration::from_millis(30));
-            }
-        }
-    })
-    .await;
 }
