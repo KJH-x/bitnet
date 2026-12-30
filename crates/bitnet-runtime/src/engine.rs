@@ -402,7 +402,7 @@ impl Engine {
                 ipv6_maintenance: Default::default(),
             }]
         } else {
-            bitnet_platform::network::interfaces()?
+            bitnet_platform::network::interfaces_with_policy(false).await?
         };
         let binding = if self.simulation {
             Some(NetworkBinding {
@@ -1496,7 +1496,9 @@ impl Engine {
                 if self.simulation {
                     health.ipv6_checked_at = Some(now_secs());
                 } else {
-                    let interfaces = bitnet_platform::network::interfaces().unwrap_or_default();
+                    let interfaces = bitnet_platform::network::interfaces_with_policy(true)
+                        .await
+                        .unwrap_or_default();
                     let binding = self.snapshot.active_binding.as_ref();
                     let interface = binding.and_then(|binding| {
                         interfaces.iter().find(|adapter| {

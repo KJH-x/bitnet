@@ -20,11 +20,20 @@ if (-not ('BitNet.IconCheck' -as [type])) {
         public static extern bool DestroyIcon(IntPtr icon);
 '@
 }
+$descriptions=@{
+    'bitnet-engine'='BitNet Background Service';
+    'bitnet-cli'='BitNet Command Line';
+    'bitnet-maint'='BitNet Maintenance Utility';
+    'bitnet-gui'='BitNet Desktop Client';
+    'bitnet-tray'='BitNet System Tray';
+    'bitnet-tui'='BitNet Terminal Client';
+    'bitnet-web'='BitNet Log Viewer'
+}
 foreach($name in @('bitnet-engine','bitnet-cli','bitnet-maint','bitnet-gui','bitnet-tray','bitnet-tui','bitnet-web')) {
     $binary=Join-Path $Directory "$name.exe"
     $info=[Diagnostics.FileVersionInfo]::GetVersionInfo((Resolve-Path -LiteralPath $binary).Path)
-    if ($info.ProductName -cne 'BitNet' -or $info.CompanyName -cne 'BitNet contributors' -or
-        [string]::IsNullOrWhiteSpace($info.FileDescription) -or $info.InternalName -cne $name -or
+    if ($info.ProductName -cne 'BitNet' -or $info.CompanyName -cne 'BitNet Contributors' -or
+        $info.FileDescription -cne $descriptions[$name] -or $info.InternalName -cne $name -or
         $info.OriginalFilename -cne "$name.exe" -or $info.FileVersion -cne $workspaceVersion -or
         $info.ProductVersion -cne $workspaceVersion -or
         "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)" -ne $fixedVersion -or

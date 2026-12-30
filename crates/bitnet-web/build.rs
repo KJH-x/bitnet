@@ -2,5 +2,5 @@
 mod windows_resources;
 
 fn main() {
-    windows_resources::embed(&[("bitnet-web", "BitNet log viewer")]);
+    windows_resources::embed(&[("bitnet-web", "BitNet Log Viewer")]);
 }

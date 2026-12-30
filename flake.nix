@@ -1,5 +1,5 @@
 {
-  description = "BitNet desktop client and personal engine for the BIT campus network";
+  description = "BitNet Desktop Client and Personal Engine for the BIT Campus Network";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-26.05";
 

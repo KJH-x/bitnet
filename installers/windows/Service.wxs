@@ -1,5 +1,5 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="BitNet Background Service" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ServiceProductCode)" UpgradeCode="{7FBA8135-7341-4F91-A39E-615190032EA2}" Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
+  <Package Name="BitNet Background Service" Manufacturer="BitNet Contributors" Version="$(var.Version)" ProductCode="$(var.ServiceProductCode)" UpgradeCode="{7FBA8135-7341-4F91-A39E-615190032EA2}" Scope="perMachine" InstallerVersion="500" Compressed="yes" Language="1033">
     <Property Id="BitNetExecutableHashes" Value="$(var.ExecutableHashes)" />
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
     <Upgrade Id="{7FBA8135-7341-4F91-A39E-615190032EA2}"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
@@ -16,7 +16,7 @@
         <File Id="SystemEngineExe" Source="$(var.Stage)\bitnet-engine.exe" KeyPath="yes" />
         <!-- bitnet-maint configures recovery via SCM after the MSI commits. The
              MSI recovery action can fail with 1939 and roll back registration. -->
-        <ServiceInstall Id="BitNetInstall" Name="BitNet" DisplayName="BitNet campus connection manager" Description="Campus authentication independent of desktop login." Type="ownProcess" Start="auto" ErrorControl="normal" Account="NT SERVICE\BitNet" Arguments="--service" Vital="yes" />
+        <ServiceInstall Id="BitNetInstall" Name="BitNet" DisplayName="BitNet Campus Connection Manager" Description="Campus authentication independent of desktop login." Type="ownProcess" Start="auto" ErrorControl="normal" Account="NT SERVICE\BitNet" Arguments="--service" Vital="yes" />
         <ServiceControl Id="BitNetControl" Name="BitNet" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
       </Component>
       <Component Id="SystemMaintenance" Guid="*"><File Source="$(var.Stage)\bitnet-maint.exe" KeyPath="yes" /></Component>
@@ -32,6 +32,6 @@
         <CreateFolder><PermissionEx Id="PrivateServiceData" Sddl="$(var.ServiceDataSddl)" /></CreateFolder>
       </Component>
     </Directory></StandardDirectory>
-    <Feature Id="Service" Title="Unattended authentication" Level="1"><ComponentRef Id="SystemEngine"/><ComponentRef Id="SystemMaintenance"/><ComponentRef Id="ServiceProjectLicense"/><ComponentRef Id="ServiceGatewayNotice"/><ComponentRef Id="ServiceThirdPartyNotices"/><ComponentRef Id="ServiceThirdPartyMetadata"/><ComponentRef Id="PreservedServiceData"/></Feature>
+    <Feature Id="Service" Title="Unattended Authentication" Level="1"><ComponentRef Id="SystemEngine"/><ComponentRef Id="SystemMaintenance"/><ComponentRef Id="ServiceProjectLicense"/><ComponentRef Id="ServiceGatewayNotice"/><ComponentRef Id="ServiceThirdPartyNotices"/><ComponentRef Id="ServiceThirdPartyMetadata"/><ComponentRef Id="PreservedServiceData"/></Feature>
   </Package>
 </Wix>

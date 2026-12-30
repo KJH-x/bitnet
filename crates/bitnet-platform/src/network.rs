@@ -10,9 +10,32 @@ mod native;
 #[path = "network_unix.rs"]
 mod native;
 
+#[cfg(windows)]
+pub(crate) use native::has_dns_servers;
+
 pub fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
     native::interfaces()
 }
+
+/// Policy reads may start PowerShell. Keep them off the engine runtime and
+/// out of ordinary route selection. Maintenance always requires a fresh read.
+pub async fn interfaces_with_policy(force: bool) -> Result<Vec<NetworkInterface>, AppError> {
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        native::refresh_ipv6_policy(force);
+        #[cfg(not(windows))]
+        let _ = force;
+        interfaces()
+    })
+    .await
+    .map_err(|_| {
+        AppError::new(
+            bitnet_core::ErrorCode::Unavailable,
+            "Could not read network interfaces",
+        )
+    })?
+}
+
 pub fn preferred_binding(target: Ipv4Addr) -> Result<Option<NetworkBinding>, AppError> {
     native::preferred_binding(target)
 }

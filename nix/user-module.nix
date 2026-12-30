@@ -3,14 +3,14 @@ self: homeManager:
 let
   cfg = config.services.bitnet;
   service = {
-    description = "BitNet desktop client";
+    description = "BitNet Desktop Client";
     command = "${cfg.package}/bin/bitnet-gui" +
       lib.optionalString cfg.silentStart " --silent";
     session = "graphical-session";
   };
 in {
   options.services.bitnet = {
-    enable = lib.mkEnableOption "BitNet desktop client";
+    enable = lib.mkEnableOption "BitNet Desktop Client";
     package = lib.mkPackageOption self.packages.${pkgs.stdenv.hostPlatform.system} "bitnet" { };
     autoStart = lib.mkOption {
       type = lib.types.bool;

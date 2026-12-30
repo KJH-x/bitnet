@@ -1,6 +1,7 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
 mod activity;
+mod browser_check;
 mod dashboard;
 mod design;
 fn animation_snapshot() -> Option<Duration> {
@@ -206,11 +207,22 @@ enum HealthDetail {
     Ipv6,
 }
 
+#[derive(Clone)]
+enum BrowserCheckOutcome {
+    Complete(Arc<browser_detection::Report>),
+    TimedOut,
+    Failed,
+}
+
 #[derive(Default)]
 enum BrowserDetectionScan {
     #[default]
     Ready,
-    Reading,
+    Reading {
+        previous: Option<Arc<browser_detection::Report>>,
+        cached: Option<(usize, usize)>,
+    },
+    Slow,
     Complete(Arc<browser_detection::Report>),
     Failed,
     Preview,
@@ -530,7 +542,7 @@ fn ipv6_action_available(
     adapter: &bitnet_core::NetworkInterface,
     action: &MaintenanceAction,
 ) -> bool {
-    if !adapter.ipv6_operable() {
+    if !adapter.ipv6_operable() || !adapter.ipv6_config.trusted {
         return false;
     }
     match action {
@@ -619,7 +631,7 @@ enum Message {
     HealthDetail(Option<HealthDetail>),
     BrowserDetectionOpen(bool),
     ReadBrowserDetection,
-    BrowserDetectionRead(Result<Arc<browser_detection::Report>, ()>),
+    BrowserDetectionRead(BrowserCheckOutcome),
     LanguageChanged(Language),
     AppearanceChanged(Appearance),
     LogLevelChanged(String),
@@ -927,6 +939,7 @@ struct App {
     traffic_editor: Option<TrafficDraft>,
     traffic_pending: bool,
     browser_detection_scan: BrowserDetectionScan,
+    browser_checked: Option<Instant>,
     native_service: Option<bitnet_core::ServiceStatus>,
     deferred_scope: Option<Scope>,
     commit_scope: fn(Scope) -> Result<bool, AppError>,
@@ -1024,6 +1037,7 @@ impl App {
             traffic_editor: None,
             traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
+            browser_checked: None,
             native_service: None,
             deferred_scope: None,
             commit_scope: Self::commit_scope_change,
@@ -2349,6 +2363,7 @@ impl App {
                     update,
                     log_size,
                     ipv6_recheck,
+                    self.check_browsers(false),
                 ])
             }
             Message::NotificationSent(result) => {
@@ -2404,7 +2419,7 @@ impl App {
                 } else {
                     Task::none()
                 };
-                Task::batch([ipv6, automatic])
+                Task::batch([ipv6, automatic, self.check_browsers(false)])
             }
             Message::Refreshed(epoch, result) => {
                 self.polling = false;
@@ -2756,7 +2771,7 @@ impl App {
                 Page::Status | Page::Dashboard => {
                     self.enabling_automatic = false;
                     self.page = page;
-                    self.refresh_view_ipv6(true)
+                    Task::batch([self.refresh_view_ipv6(true), self.check_browsers(false)])
                 }
                 _ => {
                     self.enabling_automatic = false;
@@ -2781,8 +2796,14 @@ impl App {
                             .into()
                         } else if result.details["slaac_refresh_requested"] == true {
                             self.t(
-                                "已请求刷新 SLAAC，请查看 IPv6 检测结果",
-                                "SLAAC refresh requested. Check IPv6 status.",
+                                "已请求刷新 SLAAC（重置 IPv6 绑定），请查看 IPv6 检测结果",
+                                "SLAAC refresh (IPv6 binding reset) requested. Check IPv6 status.",
+                            )
+                            .into()
+                        } else if result.details["ipv6_binding_reset"] == true {
+                            self.t(
+                                "已重置 IPv6 绑定，请查看 IPv6 检测结果",
+                                "IPv6 binding reset. Check IPv6 status.",
                             )
                             .into()
                         } else {
@@ -2850,35 +2871,31 @@ impl App {
             }
             Message::BrowserDetectionOpen(open) => {
                 self.browser_detection_open = open;
-                Task::none()
-            }
-            Message::ReadBrowserDetection => {
-                if !self.browser_detection_open
-                    || matches!(self.browser_detection_scan, BrowserDetectionScan::Reading)
-                {
-                    return Task::none();
+                if open {
+                    self.check_browsers(false)
+                } else {
+                    Task::none()
                 }
-                if preview_only() {
-                    self.browser_detection_scan = BrowserDetectionScan::Preview;
-                    return Task::none();
-                }
-                self.browser_detection_scan = BrowserDetectionScan::Reading;
-                Task::perform(
-                    async {
-                        tokio::task::spawn_blocking(browser_detection::scan)
-                            .await
-                            .map(Arc::new)
-                            .map_err(|_| ())
-                    },
-                    Message::BrowserDetectionRead,
-                )
             }
-            Message::BrowserDetectionRead(result) => {
-                self.browser_detection_scan = match result {
-                    Ok(report) => BrowserDetectionScan::Complete(report),
-                    Err(()) => BrowserDetectionScan::Failed,
-                };
-                Task::none()
+            Message::ReadBrowserDetection if self.browser_detection_open => {
+                self.check_browsers(true)
+            }
+            Message::ReadBrowserDetection => Task::none(),
+            Message::BrowserDetectionRead(outcome) => {
+                if let Some(counts) = self.finish_browser_check(outcome) {
+                    Task::future(async move {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            crate::gui_preferences::save_browser_counts(counts)
+                        })
+                        .await;
+                    })
+                    .discard()
+                } else {
+                    Task::none()
+                }
+            }
+            Message::Run(Command::Check) if !self.busy => {
+                Task::batch([self.execute(Command::Check), self.check_browsers(true)])
             }
             Message::Run(Command::Resume)
                 if self
@@ -3941,6 +3958,7 @@ mod tests {
             traffic_editor: None,
             traffic_pending: false,
             browser_detection_scan: BrowserDetectionScan::default(),
+            browser_checked: None,
             native_service: None,
             deferred_scope: None,
             commit_scope: |_| Ok(true),
@@ -4801,7 +4819,8 @@ mod tests {
             BrowserDetectionScan::Ready
         ));
 
-        app.browser_detection_scan = BrowserDetectionScan::Reading;
+        app.window_ready = true;
+        assert_eq!(app.check_browsers(false).units(), 1);
         assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
         let _ = app.update(Message::Escape);
         assert_eq!(app.page, Page::Status);
@@ -4809,7 +4828,9 @@ mod tests {
 
         let _ = app.update(Message::BrowserDetectionOpen(true));
         assert_eq!(app.update(Message::ReadBrowserDetection).units(), 0);
-        let _ = app.update(Message::BrowserDetectionRead(Ok(Arc::default())));
+        let _ = app.update(Message::BrowserDetectionRead(
+            BrowserCheckOutcome::Complete(Arc::default()),
+        ));
         assert!(matches!(
             app.browser_detection_scan,
             BrowserDetectionScan::Complete(_)

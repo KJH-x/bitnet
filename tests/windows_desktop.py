@@ -303,6 +303,8 @@ def main():
         harness.start()
         preview.start()
         preview.exercise(args.rounds)
+        require(not (harness.data_dir / "desktop" / "browser-counts.json").exists(),
+                "Simulation must never persist a browser check from the live desktop")
         harness.stop()
     finally:
         preview.close()

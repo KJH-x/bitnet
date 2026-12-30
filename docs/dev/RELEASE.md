@@ -1,10 +1,10 @@
 # 构建、签名与分发
 
-仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.3.7。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
+仅在明确要求时打包。每轮从上次实际打包的版本提升一次。重大变动或重构、用户指定或用户同意建议时可调整版本策略。当前源码版本为 0.3.7；开发分支包含 2026-12-30 的改动，未重新打包，最新状态见[实现与验收状态](STATUS.md)。平台、包型和验收覆盖见 [平台对照](PLATFORM-PARITY.md)。
 
 输出目录形如 `dist/BitNet-0.3.7-windows-x64`，安装文件也带版本号。工作区版本允许预发布后缀。MSI 的 `ProductVersion` 取数字版本，ProductCode 使用完整版本派生。Windows 打包脚本使用 pwsh 7。
 
-0.3.7 Windows x64 开发包包含 Setup、便携 EXE、ZIP、个人客户端 MSI、全机客户端 MSI 和服务 MSI。六个文件的 Minisign 签名及 `SHA256SUMS` 校验通过，源码指纹和构建参数见输出目录的 `build-source.json` 与 `build-info.json`。
+当前工作区尚无本轮打包产物。历史上 0.3.7 Windows x64 开发包（对应 `398ea2c` 工作树）曾包含 Setup、便携 EXE、ZIP、个人客户端 MSI、全机客户端 MSI 和服务 MSI，六个文件的 Minisign 签名及 `SHA256SUMS` 校验通过，源码指纹和构建参数见输出目录的 `build-source.json` 与 `build-info.json`；该记录属于历史证据，详见文末「历史构建与验证证据」。
 
 `bitnet-tray` 随客户端与便携包分发。Windows 放在 GUI 同级目录，macOS 放在 `BitNet.app/Contents/MacOS`，Linux 放在 GUI 软件包、RPM 和便携载荷中。独立托盘负责唤出 GUI，认证引擎保留自己的服务和生命周期。
 
@@ -34,7 +34,7 @@ Legacy 内部 Debian 版本使用 `<版本>~legacy1`，使 dpkg 按前一稳定�
 
 每次发布在「升级与已知限制」中列出受影响的平台、版本、旧入口与当前做法、可沿用的数据、需要重设的内容和操作步骤。对缺少验证的项目直接注明验证范围。
 
-跨越 v0.3.7 的发布说明须在下载表下写明兼容政策、数据和备份要求，在升级段写明 `bitctl` → `bitnet-cli`、`bitengine` → `bitnet-engine`、`bitmaint` → `bitnet-maint`。示例及启动项处理见[程序名称与脚本](../INSTALL.md#程序名称与脚本)。[发布页检查](../../scripts/release_page.py)核对上述关键词。人工复核命令对应关系、隐藏窗口时的保存提示和便捷模式的管理范围。发布说明列出 [IPv6 维护脚本](UPDATES.md#windows-ipv6-操作)中 `ipv6-renew` 的替换方式，说明 SLAAC 刷新会短时中断 IPv6。
+跨越 v0.3.7 的发布说明须在下载表下写明兼容政策、数据和备份要求，在升级段写明 `bitctl` → `bitnet-cli`、`bitengine` → `bitnet-engine`、`bitmaint` → `bitnet-maint`。示例及启动项处理见[程序名称与脚本](../INSTALL.md#程序名称与脚本)。[发布页检查](../../scripts/release_page.py)核对上述关键词。人工复核命令对应关系、隐藏窗口时的保存提示和便捷模式的管理范围。发布说明写明浏览器检查在 GUI 打开时自动执行，列出本地计数缓存范围。发布说明列出 [IPv6 维护脚本](UPDATES.md#windows-ipv6-操作)中 `ipv6-renew` 的替换方式，说明 SLAAC 刷新会短时中断 IPv6。
 
 ### 下载与版本说明
 
@@ -207,7 +207,9 @@ minisign -Vm SHA256SUMS -x SHA256SUMS.minisig2 -p bitnet-release.minisign2.pub
 
 ## 现有证据与待验收
 
-### 0.3.7 主线与开发包
+### v0.3.7 已发布与历史开发包记录
+
+本节记录 v0.3.7 标签（`2af2259`）与 `398ea2c` 工作树的历史构建/发布证据；开发分支的 2026-12-30 改动没有重新打包，`dist/` 无本轮产物，以下本机开发包摘要不代表当前 HEAD 可复现结果。
 
 [合并提交 2af2259](https://github.com/KJH-x/bitnet/commit/2af2259b867ab35d3ef1896f3701278beba4169c) 与 `398ea2c` 的 Git 文件树一致。[预发布任务](https://github.com/KJH-x/bitnet/actions/runs/52083490516)以标签 `v0.3.7` 为输入。[v0.3.7](https://github.com/KJH-x/bitnet/releases/tag/v0.3.7) 的公开清单覆盖 38 个分发文件。连同清单和签名共 40 个附件。留存的发布页快照、签名清单和公钥验签结果与[公开附件白名单](#公开附件白名单)一致。首发时额外上传的 28 份内部 JSON 仅作历史排查。
 
@@ -223,6 +225,10 @@ Windows x64 开发包使用 `398ea2c` 工作树和 Rust 1.93.1。169 个构建�
 | Service MSI | `26092b16bf13` |
 
 六个文件的开发签名与摘要已核对，`installation_tested=false`。同版本首轮开发包另有七个 PE 文件的图标、版本和静态运行库检查及三份 MSI 只读审查。GitHub 发行资产使用独立的发布密钥与签名清单。
+
+## 历史构建与验证证据（存档，不代表当前 HEAD）
+
+以下为 0.2.x–0.3.4 时期及更早的构建、安装器和只读验证记录，保留当时提交、工作树与测试数字；旧名称（如 `bitmaint`）仅在对应历史版本语境中出现，当前开发分支命令名见[程序名称与脚本](../INSTALL.md#程序名称与脚本)。
 
 ### 0.3.4 Windows 安装器开发检查
 

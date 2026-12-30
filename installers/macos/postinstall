@@ -12,7 +12,7 @@ if ! /usr/bin/dscl . -read /Users/_bitnet >/dev/null 2>&1; then
     /usr/bin/dscl . -create /Users/_bitnet PrimaryGroupID "$candidate"
     /usr/bin/dscl . -create /Users/_bitnet UserShell /usr/bin/false
     /usr/bin/dscl . -create /Users/_bitnet NFSHomeDirectory /var/empty
-    /usr/bin/dscl . -create /Users/_bitnet RealName 'BitNet background service'
+    /usr/bin/dscl . -create /Users/_bitnet RealName 'BitNet Background Service'
     /usr/bin/dscl . -create /Users/_bitnet IsHidden 1
     /usr/bin/dscl . -create /Users/_bitnet AuthenticationAuthority ';DisabledUser;'
 fi

@@ -3,7 +3,7 @@ mod windows_resources;
 
 fn main() {
     windows_resources::embed(&[
-        ("bitnet-engine", "BitNet background service"),
-        ("bitnet-maint", "BitNet maintenance utility"),
+        ("bitnet-engine", "BitNet Background Service"),
+        ("bitnet-maint", "BitNet Maintenance Utility"),
     ]);
 }

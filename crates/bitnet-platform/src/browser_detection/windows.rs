@@ -410,9 +410,9 @@ pub(super) fn system(_: &Context) -> Vec<Observation> {
         Err(status) => Observation::new(Source::SystemProxyRegistry, status),
     };
     let mut dns = Observation::new(Source::SystemDns, ProbeStatus::Unknown);
-    if let Ok(interfaces) = crate::network::interfaces() {
-        dns.dns_endpoint_configured = interfaces.iter().any(|interface| !interface.dns.is_empty());
-        dns.status = if dns.dns_endpoint_configured {
+    if let Ok(configured) = crate::network::has_dns_servers() {
+        dns.dns_endpoint_configured = configured;
+        dns.status = if configured {
             ProbeStatus::Observed
         } else {
             ProbeStatus::Absent

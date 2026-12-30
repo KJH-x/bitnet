@@ -124,12 +124,12 @@ if [ "$profile" != lite ]; then
 Package: bitnet-core
 Version: $deb_version
 Architecture: $arch
-Maintainer: BitNet contributors <maintainers@example.invalid>
+Maintainer: BitNet Contributors <maintainers@example.invalid>
 Depends: libc6 (>= $glibc_min)$ssl_dep, systemd (>= $systemd_min)
 Suggests: libsecret-tools, gnome-keyring | keepassxc
 Section: net
 Priority: optional
-Description: BitNet campus network engine, CLI, TUI, and log viewer
+Description: BitNet Campus Network Engine, CLI, TUI, and Log Viewer
 EOF
     if [ "$profile" = legacy-system ]; then
         printf 'Conflicts: bitnet-gui\n' >> "$core/DEBIAN/control"
@@ -154,12 +154,12 @@ if [ "$profile" = full ]; then
 Package: bitnet-gui
 Version: $version
 Architecture: $arch
-Maintainer: BitNet contributors <maintainers@example.invalid>
+Maintainer: BitNet Contributors <maintainers@example.invalid>
 Depends: bitnet-core (= $version), libx11-6, libxkbcommon0, libwayland-client0, libfontconfig1
 Recommends: libsecret-tools, gnome-keyring | keepassxc, pkexec | policykit-1, iproute2, xdg-utils
 Section: net
 Priority: optional
-Description: BitNet graphical desktop client and tray
+Description: BitNet Graphical Desktop Client and Tray
 EOF
     asset=$out/bitnet-gui_${version}_${arch}.deb
     python3 "$root/scripts/build-deb.py" "$gui" "$asset"

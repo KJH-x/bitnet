@@ -761,8 +761,8 @@ impl App {
                 .into();
         }
         let row_height = match (editable, size.width < 480.0) {
-            (true, true) => 124.0,
-            (true, false) => 84.0,
+            (true, true) => 144.0,
+            (true, false) => 104.0,
             (false, _) => 54.0,
         };
         let capacity = page_capacity(size.height, 200.0, row_height, 8);
@@ -775,7 +775,9 @@ impl App {
                 heading =
                     heading.push(badge(self.t("当前网卡", "Active adapter"), design::success));
             }
-            let operable = editable && ipv6_maintenance_target(adapter).is_some();
+            let operable = editable
+                && ipv6_maintenance_target(adapter).is_some()
+                && adapter.ipv6_config.trusted;
             let mut caption = self.ipv6_address_summary(adapter);
             if !operable {
                 caption.push_str(" · ");
@@ -812,6 +814,9 @@ impl App {
         if !editable {
             return self.t("只读", "Read only");
         }
+        if !adapter.ipv6_config.trusted {
+            return self.t("策略待刷新，只读", "Policy pending refresh · Read only");
+        }
         match adapter.ipv6_maintenance {
             NoHost => self.t("无有效主机配置", "No usable host configuration"),
             HostOnly => self.t("仅限主机内部网络", "Host-only network"),
@@ -831,8 +836,8 @@ impl App {
             None => self.t("IPv6 绑定未知", "IPv6 binding unknown"),
         };
         let mut parts = vec![binding.to_owned()];
-        // Source labels describe actual addresses. An enabled M flag can allow
-        // a renewal attempt without proving the adapter has a DHCPv6 lease.
+        // Source labels describe actual addresses; policy values come from the
+        // fresh Get-NetIPInterface snapshot.
         let global = adapter.ipv6_details.iter().filter(|a| a.is_global());
         if global.clone().next().is_none() {
             if adapter
@@ -844,6 +849,9 @@ impl App {
                 parts.push(self.t("来源未知", "Unknown source").into());
             } else if adapter.ipv6_enabled == Some(true) {
                 parts.push(self.t("无全局地址", "No global address").into());
+            }
+            if !adapter.ipv6_config.trusted {
+                parts.push(self.t("策略待刷新", "Policy pending refresh").into());
             }
             return parts.join(" · ");
         }
@@ -876,6 +884,9 @@ impl App {
         {
             parts.push(self.t("无首选地址", "No preferred address").into());
         }
+        if !adapter.ipv6_config.trusted {
+            parts.push(self.t("策略待刷新", "Policy pending refresh").into());
+        }
         parts.join(" · ")
     }
 
@@ -883,31 +894,58 @@ impl App {
         let Some(interface) = ipv6_maintenance_target(adapter) else {
             return Space::new().into();
         };
+        if !adapter.ipv6_config.trusted {
+            return Space::new().into();
+        }
         let editable =
             !self.busy && !self.connecting && self.ipv6_maintenance_adapter(&interface).is_some();
         let d = design::get();
+        let update = adapter.ipv6_update();
+        let mut entries: Vec<(MaintenanceAction, &'static str, bool)> = Vec::new();
+        if update.dhcp {
+            entries.push((
+                MaintenanceAction::RenewDhcpv6 {
+                    interface: interface.clone(),
+                },
+                self.ipv6_renew_action_label(update.dhcp_recommended),
+                update.dhcp_recommended,
+            ));
+        }
+        if update.slaac {
+            entries.push((
+                MaintenanceAction::RefreshSlaac {
+                    interface: interface.clone(),
+                },
+                self.ipv6_slaac_action_label(update.slaac_recommended),
+                update.slaac_recommended,
+            ));
+        }
+        if adapter.ipv6_enabled == Some(true) {
+            if !update.slaac {
+                let reset = MaintenanceAction::ResetIpv6 {
+                    interface: interface.clone(),
+                };
+                let label = self.ipv6_repair_label(&reset);
+                entries.push((reset, label, false));
+            }
+            let disable = MaintenanceAction::DisableIpv6 {
+                interface: interface.clone(),
+            };
+            let label = self.ipv6_repair_label(&disable);
+            entries.push((disable, label, false));
+        } else {
+            let enable = MaintenanceAction::EnableIpv6 { interface };
+            let label = self.ipv6_repair_label(&enable);
+            entries.push((enable, label, true));
+        }
         let mut actions = row![].spacing(d.space.sm);
-        for action in [
-            MaintenanceAction::RenewDhcpv6 {
-                interface: interface.clone(),
-            },
-            MaintenanceAction::RefreshSlaac {
-                interface: interface.clone(),
-            },
-            MaintenanceAction::ResetIpv6 {
-                interface: interface.clone(),
-            },
-            MaintenanceAction::DisableIpv6 {
-                interface: interface.clone(),
-            },
-            MaintenanceAction::EnableIpv6 { interface },
-        ] {
+        for (action, label, primary) in entries {
             if !ipv6_action_available(adapter, &action) {
                 continue;
             }
-            let control = button(text(self.ipv6_repair_label(&action)).size(d.typography.body))
-                .padding([d.space.xs + 2.0, d.space.sm]);
-            let control = if matches!(action, MaintenanceAction::EnableIpv6 { .. }) {
+            let control =
+                button(text(label).size(d.typography.body)).padding([d.space.xs + 2.0, d.space.sm]);
+            let control = if primary {
                 control.style(design::solid)
             } else {
                 control.style(design::bare_button)
@@ -915,6 +953,13 @@ impl App {
             actions = actions.push(control.on_press_maybe(
                 editable.then_some(Message::Ask(Confirmation::Maintenance(action))),
             ));
+        }
+        if let Some(hint) = self.ipv6_recommendation_hint(update) {
+            actions = actions.push(
+                text(hint)
+                    .size(d.typography.meta)
+                    .style(design::text_style(design::success)),
+            );
         }
         actions.wrap().into()
     }

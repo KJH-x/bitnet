@@ -141,7 +141,7 @@ impl App {
                 self.lifecycle.started.elapsed().as_millis()
             ),
         );
-        Self::focus_window(id)
+        Task::batch([Self::focus_window(id), self.check_browsers(false)])
     }
 
     fn open_timed_out(&mut self, id: window::Id) -> Task<Message> {

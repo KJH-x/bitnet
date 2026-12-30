@@ -547,7 +547,11 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                         true,
                     ));
                 }
-                if cfg!(windows) && !simulation && adapter.ipv6_operable() {
+                if cfg!(windows)
+                    && !simulation
+                    && adapter.ipv6_operable()
+                    && adapter.ipv6_config.trusted
+                {
                     if let Ok(interface) = InterfaceTarget::from_interface(adapter) {
                         let (label, action) = if adapter.ipv6_enabled == Some(true) {
                             (
@@ -568,25 +572,41 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
                         items.push(service_action(&label, action));
                         let update = adapter.ipv6_update();
                         if update.dhcp {
+                            let label = if update.dhcp_recommended {
+                                format!("续租 {} DHCPv6", adapter.name)
+                            } else {
+                                format!(
+                                    "强制续租 {} DHCPv6 · 会短暂中断全部 IPv6 连接",
+                                    adapter.name
+                                )
+                            };
                             items.push(service_action(
-                                &format!("续租 {} DHCPv6", adapter.name),
+                                &label,
                                 MaintenanceAction::RenewDhcpv6 {
                                     interface: interface.clone(),
                                 },
                             ));
                         }
                         if update.slaac {
-                            items.push(service_action(
-                                &format!(
-                                    "刷新 {} SLAAC · 重置 IPv6 绑定，连接将短暂中断",
+                            let label = if update.slaac_recommended {
+                                format!(
+                                    "刷新 {} SLAAC（重置 IPv6 绑定）· 连接将短暂中断",
                                     adapter.name
-                                ),
+                                )
+                            } else {
+                                format!(
+                                    "强制刷新 {} SLAAC（重置 IPv6 绑定）· 会短暂中断全部 IPv6 连接",
+                                    adapter.name
+                                )
+                            };
+                            items.push(service_action(
+                                &label,
                                 MaintenanceAction::RefreshSlaac {
                                     interface: interface.clone(),
                                 },
                             ));
                         }
-                        if adapter.ipv6_enabled == Some(true) {
+                        if adapter.ipv6_enabled == Some(true) && !update.slaac {
                             items.push(service_action(
                                 &format!("重置 {} IPv6 绑定 · 远程连接可能中断", adapter.name),
                                 MaintenanceAction::ResetIpv6 { interface },
@@ -849,4 +869,120 @@ pub(super) fn entries(app: &App) -> Vec<Entry> {
         Page::Service | Page::History => {}
     }
     items
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+    use bitnet_core::{
+        Ipv6AddressInfo, Ipv6AddressState, Ipv6Config, Ipv6Lifetime, Ipv6MaintenanceRole,
+        Ipv6Origin, NetworkInterface,
+    };
+
+    fn adapter(
+        name: &str,
+        config: Ipv6Config,
+        addresses: Vec<Ipv6AddressInfo>,
+    ) -> NetworkInterface {
+        let mut row: NetworkInterface = serde_json::from_value(serde_json::json!({
+            "id": "00112233-4455-6677-8899-aabbccddeeff",
+            "index": 23,
+            "name": name,
+            "ipv4": [],
+            "up": true,
+            "wireless": false,
+            "virtual_adapter": true,
+            "ipv6_enabled": true
+        }))
+        .unwrap();
+        row.ipv6_maintenance = Ipv6MaintenanceRole::Connected;
+        row.ipv6_config = config;
+        row.ipv6_details = addresses;
+        row
+    }
+
+    fn address(state: Ipv6AddressState, origin: Ipv6Origin, host: &str) -> Ipv6AddressInfo {
+        let mut info = Ipv6AddressInfo::unknown(host.parse().unwrap());
+        info.state = state;
+        info.prefix_origin = origin;
+        info.suffix_origin = origin;
+        info.preferred_lifetime = Ipv6Lifetime::Seconds(3600);
+        info.valid_lifetime = Ipv6Lifetime::Seconds(7200);
+        info
+    }
+
+    fn labels(adapter: NetworkInterface) -> Vec<String> {
+        let mut app = App::new(Scope::System);
+        app.page = Page::Networks;
+        let mut snapshot = Snapshot::new(Scope::System);
+        snapshot.interfaces.push(adapter);
+        app.snapshot = Some(snapshot);
+        entries(&app).into_iter().map(|entry| entry.label).collect()
+    }
+
+    #[test]
+    fn ipv6_entries_follow_shared_policy_and_merge_binding_action() {
+        let trusted = Ipv6Config {
+            dhcp: Some(true),
+            managed: Some(true),
+            router_discovery: Some(true),
+            trusted: true,
+        };
+        let dhcp = labels(adapter(
+            "vEthernet (Lab)",
+            trusted,
+            vec![address(
+                Ipv6AddressState::Deprecated,
+                Ipv6Origin::Dhcp,
+                "2001:da8::1",
+            )],
+        ));
+        assert!(dhcp.iter().any(|l| l == "续租 vEthernet (Lab) DHCPv6"));
+        assert!(dhcp
+            .iter()
+            .any(|l| l.starts_with("重置 vEthernet (Lab) IPv6 绑定")));
+        assert!(dhcp
+            .iter()
+            .any(|l| l.starts_with("禁用 vEthernet (Lab) IPv6")));
+        assert!(!dhcp.iter().any(|l| l.contains("SLAAC")));
+
+        let mixed = labels(adapter(
+            "vEthernet (Lab)",
+            trusted,
+            vec![
+                address(Ipv6AddressState::Preferred, Ipv6Origin::Dhcp, "2001:da8::1"),
+                address(
+                    Ipv6AddressState::Deprecated,
+                    Ipv6Origin::RouterAdvertisement,
+                    "2001:da8::2",
+                ),
+            ],
+        ));
+        assert!(mixed
+            .iter()
+            .any(|l| l == "强制续租 vEthernet (Lab) DHCPv6 · 会短暂中断全部 IPv6 连接"));
+        assert!(mixed
+            .iter()
+            .any(|l| l == "刷新 vEthernet (Lab) SLAAC（重置 IPv6 绑定）· 连接将短暂中断"));
+        assert!(!mixed
+            .iter()
+            .any(|l| l.starts_with("重置 vEthernet (Lab) IPv6 绑定")));
+        assert!(!mixed.iter().any(|l| l.contains("强制刷新")));
+
+        let untrusted = labels(adapter(
+            "vEthernet (Lab)",
+            Ipv6Config {
+                trusted: false,
+                ..trusted
+            },
+            vec![address(
+                Ipv6AddressState::Deprecated,
+                Ipv6Origin::Dhcp,
+                "2001:da8::1",
+            )],
+        ));
+        assert!(!untrusted
+            .iter()
+            .any(|l| l.contains("IPv6") || l.contains("DHCPv6")));
+    }
 }

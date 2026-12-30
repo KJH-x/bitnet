@@ -1,8 +1,16 @@
 //! Windows host-side IPv6 maintenance facts, independent of authentication
 //! adapter preference and the user-editable interface alias.
 use super::*;
+use base64::Engine as _;
 use bitnet_core::{Ipv6Config, Ipv6MaintenanceRole};
-use std::collections::HashMap;
+use std::{
+    collections::HashMap,
+    io::Read,
+    path::PathBuf,
+    process::{Command, Stdio},
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
 
 /// The interface LUID is shared across IPv4 and IPv6. Keep the family so
 /// a stale route for a protocol no longer bound cannot qualify an adapter.
@@ -129,51 +137,196 @@ pub(super) fn maintenance_role(
     }
 }
 
-pub(super) fn configuration(
-    luid: &NET_LUID_LH,
-    flags: u32,
-    dhcp_server: Option<IpAddr>,
-) -> Ipv6Config {
-    if flags & IP_ADAPTER_IPV6_ENABLED == 0 {
-        return Ipv6Config::default();
-    }
-    let mut row = MIB_IPINTERFACE_ROW {
-        Family: AF_INET6,
-        InterfaceLuid: *luid,
-        ..Default::default()
-    };
-    // SAFETY: the per-family row is owned by this call and identified by LUID.
-    let found = unsafe { GetIpInterfaceEntry(&mut row) == 0 };
-    configuration_facts(found.then_some(&row), flags, dhcp_server)
+const POLICY_TTL: Duration = Duration::from_secs(30);
+const POLICY_RETRY: Duration = Duration::from_secs(10);
+const POLICY_TIMEOUT: Duration = Duration::from_secs(5);
+const POLICY_OUTPUT_LIMIT: usize = 256 * 1024;
+
+struct PolicyCache {
+    fetched: Instant,
+    ok: bool,
+    adapters: HashMap<u32, Ipv6Config>,
 }
 
-#[allow(non_upper_case_globals)]
-fn configuration_facts(
-    row: Option<&MIB_IPINTERFACE_ROW>,
-    flags: u32,
-    dhcp_server: Option<IpAddr>,
-) -> Ipv6Config {
-    // IP_ADAPTER_DHCP_ENABLED is IPv4. Neither the RA managed bit nor an
-    // absent DHCPv6 server proves the state of the DHCPv6 client.
-    let dhcp = match dhcp_server {
-        Some(IpAddr::V6(ip)) if !ip.is_unspecified() && !ip.is_multicast() && !ip.is_loopback() => {
-            Some(true)
+fn policy_state() -> &'static Mutex<Option<PolicyCache>> {
+    static POLICY: OnceLock<Mutex<Option<PolicyCache>>> = OnceLock::new();
+    POLICY.get_or_init(|| Mutex::new(None))
+}
+
+/// Refresh the cached IPv6 interface policy from Get-NetIPInterface /
+/// MSFT_NetIPInterface. A TTL avoids spawning PowerShell on every poll;
+/// maintenance rechecks pass `force` before re-reading adapters.
+pub(super) fn refresh_policy(force: bool) {
+    // Serialize writers only. Route selection can still read the last snapshot.
+    static REFRESH: Mutex<()> = Mutex::new(());
+    let _writer = REFRESH.lock().unwrap();
+    if !force {
+        let state = policy_state().lock().unwrap();
+        if let Some(cache) = state.as_ref() {
+            let ttl = if cache.ok { POLICY_TTL } else { POLICY_RETRY };
+            if cache.fetched.elapsed() < ttl {
+                return;
+            }
         }
-        _ => None,
-    };
-    let managed = row.map_or(flags & IP_ADAPTER_IPV6_MANAGE_ADDRESS_CONFIG != 0, |row| {
-        row.ManagedAddressConfigurationSupported
-    });
-    let router_discovery = match row.map(|row| row.RouterDiscoveryBehavior) {
-        Some(RouterDiscoveryEnabled) => Some(true),
-        Some(RouterDiscoveryDisabled) => Some(false),
-        _ => None,
-    };
-    Ipv6Config {
-        dhcp,
-        managed: Some(managed),
-        router_discovery,
     }
+    let result = query_policy();
+    let now = Instant::now();
+    let mut state = policy_state().lock().unwrap();
+    match result {
+        Some(adapters) if !adapters.is_empty() => {
+            *state = Some(PolicyCache {
+                fetched: now,
+                ok: true,
+                adapters,
+            });
+        }
+        _ => {
+            *state = Some(PolicyCache {
+                fetched: now,
+                ok: false,
+                adapters: HashMap::new(),
+            });
+        }
+    }
+}
+
+pub(super) fn configuration(index: u32, ipv6_enabled: bool) -> Ipv6Config {
+    let state = policy_state().lock().ok();
+    if let Some(cache) = state.as_ref().and_then(|state| state.as_ref()) {
+        if cache.fetched.elapsed() >= POLICY_TTL {
+            return Ipv6Config::default();
+        }
+        if let Some(config) = cache.adapters.get(&index) {
+            return *config;
+        }
+        // A disabled IPv6 binding may have no IPv6 interface row. Keep the
+        // policy query trusted so the UI can still offer Enable IPv6.
+        if !ipv6_enabled && cache.ok {
+            return Ipv6Config {
+                trusted: true,
+                ..Ipv6Config::default()
+            };
+        }
+    }
+    Ipv6Config::default()
+}
+
+fn query_policy() -> Option<HashMap<u32, Ipv6Config>> {
+    const SCRIPT: &str = r#"
+$ErrorActionPreference = 'Stop'
+$items = @(Get-NetIPInterface -AddressFamily IPv6 -PolicyStore ActiveStore | ForEach-Object {
+    [pscustomobject]@{
+        index = [uint32]$_.InterfaceIndex
+        dhcp = "$($_.Dhcp)"
+        managed = "$($_.ManagedAddressConfiguration)"
+        router_discovery = "$($_.RouterDiscovery)"
+    }
+})
+ConvertTo-Json -InputObject $items -Compress
+"#;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(
+        SCRIPT
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect::<Vec<_>>(),
+    );
+    let executable = std::env::var_os("SystemRoot")
+        .map(PathBuf::from)
+        .map(|root| {
+            root.join("System32")
+                .join("WindowsPowerShell")
+                .join("v1.0")
+                .join("powershell.exe")
+        })
+        .filter(|path| path.is_absolute())?;
+    let mut command = Command::new(executable);
+    command
+        .args([
+            "-NoLogo",
+            "-NoProfile",
+            "-NonInteractive",
+            "-EncodedCommand",
+            &encoded,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+    let mut child = command.spawn().ok()?;
+    let stdout = child.stdout.take()?;
+    let reader = std::thread::Builder::new()
+        .name("bitnet-ipv6-policy".into())
+        .spawn(move || {
+            let mut bytes = Vec::new();
+            stdout
+                .take(POLICY_OUTPUT_LIMIT as u64 + 1)
+                .read_to_end(&mut bytes)
+                .ok()?;
+            (bytes.len() <= POLICY_OUTPUT_LIMIT).then_some(bytes)
+        })
+        .ok()?;
+    let started = Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status.success()),
+            Ok(None) if started.elapsed() < POLICY_TIMEOUT => {
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+    let bytes = reader.join().ok().flatten()?;
+    if !status? {
+        return None;
+    }
+    parse_policy_output(&String::from_utf8_lossy(&bytes))
+}
+
+fn policy_flag(value: Option<&serde_json::Value>) -> Option<bool> {
+    match value?.as_str()?.to_ascii_lowercase().as_str() {
+        "enabled" => Some(true),
+        "disabled" => Some(false),
+        _ => None,
+    }
+}
+
+fn parse_policy_output(output: &str) -> Option<HashMap<u32, Ipv6Config>> {
+    let text = output.trim().trim_start_matches('\u{feff}');
+    let value: serde_json::Value = serde_json::from_str(text).ok()?;
+    let rows = match &value {
+        serde_json::Value::Array(rows) => rows.as_slice(),
+        serde_json::Value::Object(_) => std::slice::from_ref(&value),
+        _ => return None,
+    };
+    let mut adapters = HashMap::new();
+    for row in rows {
+        let index = row
+            .get("index")?
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())?;
+        let dhcp = policy_flag(row.get("dhcp"));
+        let managed = policy_flag(row.get("managed"));
+        let router_discovery = policy_flag(row.get("router_discovery"));
+        let trusted = dhcp.is_some() && managed.is_some() && router_discovery.is_some();
+        adapters.insert(
+            index,
+            Ipv6Config {
+                dhcp,
+                managed,
+                router_discovery,
+                trusted,
+            },
+        );
+    }
+    Some(adapters)
 }
 
 #[cfg(test)]
@@ -346,31 +499,38 @@ mod tests {
     }
 
     #[test]
-    fn dhcpv6_evidence_is_distinct_from_ipv4_dhcp_and_ra_flags() {
-        let mut row = MIB_IPINTERFACE_ROW {
-            ManagedAddressConfigurationSupported: true,
-            RouterDiscoveryBehavior: RouterDiscoveryEnabled,
-            ..Default::default()
-        };
-        let facts = configuration_facts(Some(&row), V6 | IP_ADAPTER_DHCP_ENABLED, None);
-        assert_eq!(facts.dhcp, None);
-        assert_eq!(facts.managed, Some(true));
-        assert_eq!(facts.router_discovery, Some(true));
-        row.ManagedAddressConfigurationSupported = false;
-        row.RouterDiscoveryBehavior = RouterDiscoveryDisabled;
-        let server = "fe80::1".parse().unwrap();
-        let facts = configuration_facts(Some(&row), V6, Some(server));
-        assert_eq!(facts.dhcp, Some(true));
-        assert_eq!(facts.managed, Some(false));
-        assert_eq!(facts.router_discovery, Some(false));
-        row.RouterDiscoveryBehavior = RouterDiscoveryDhcp;
+    fn interface_policy_reads_three_fields_and_marks_unknown_untrusted() {
+        let output = r#"[
+            {"index":23,"dhcp":"Enabled","managed":"Enabled","router_discovery":"Enabled"},
+            {"index":7,"dhcp":"Disabled","managed":"Disabled","router_discovery":"Disabled"}
+        ]"#;
+        let parsed = parse_policy_output(output).unwrap();
         assert_eq!(
-            configuration_facts(Some(&row), V6, None).router_discovery,
-            None
+            parsed[&23],
+            Ipv6Config {
+                dhcp: Some(true),
+                managed: Some(true),
+                router_discovery: Some(true),
+                trusted: true,
+            }
         );
-        let facts = configuration_facts(None, V6 | IP_ADAPTER_IPV6_MANAGE_ADDRESS_CONFIG, None);
-        assert_eq!(facts.router_discovery, None);
-        assert_eq!(facts.managed, Some(true));
-        assert_eq!(facts.dhcp, None);
+        assert_eq!(
+            parsed[&7],
+            Ipv6Config {
+                dhcp: Some(false),
+                managed: Some(false),
+                router_discovery: Some(false),
+                trusted: true,
+            }
+        );
+        let single =
+            r#"{"index":5,"dhcp":"Enabled","managed":"Disabled","router_discovery":"Enabled"}"#;
+        assert_eq!(parse_policy_output(single).unwrap()[&5].dhcp, Some(true));
+        let unknown = r#"[{"index":6,"dhcp":"Enabled","managed":"Disabled","router_discovery":"ControlledByDHCP"}]"#;
+        let parsed = parse_policy_output(unknown).unwrap();
+        assert_eq!(parsed[&6].router_discovery, None);
+        assert!(!parsed[&6].trusted);
+        assert!(parse_policy_output("not json").is_none());
+        assert!(parse_policy_output("[]").unwrap().is_empty());
     }
 }

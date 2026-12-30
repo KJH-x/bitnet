@@ -2,7 +2,7 @@
 
 北京理工大学校园网认证与连接管理器。Rust 引擎为桌面界面、终端界面、命令行和系统后台提供同一套认证逻辑。
 
-**当前源码版本为 0.3.7。** 各平台的实现进度见 [实现与验证状态](docs/dev/STATUS.md)。
+**当前源码版本为 0.3.7。** 已发布基线为 v0.3.7；开发分支 `feat/account-failover-ui-release`（含 2026-12-30 的改动）尚未发版。各平台的实现进度与状态分层见 [实现与验证状态](docs/dev/STATUS.md)。
 
 开发分支采用 `bitnet-engine`、`bitnet-cli` 和 `bitnet-maint`。已发布的 v0.3.7 分别使用 `bitengine`、`bitctl` 和 `bitmaint`。从该版本升级时，请按[程序名称与脚本](docs/INSTALL.md#程序名称与脚本)更新命令。
 
@@ -111,7 +111,7 @@ target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR stop
 
 ## 文档
 
-完整索引见 [docs/README.md](docs/README.md)：当前文档、历史记录（已移出仓库）与「每轮发包前的同步清单」。
+完整索引见 [docs/README.md](docs/README.md)：当前文档、计划未实施、历史记录（已移出仓库）与「每轮发包前的文档同步清单」。
 
 - 安装、模式与静默部署：[docs/INSTALL.md](docs/INSTALL.md)
 - 架构与安全边界（含关键接口契约）：[docs/dev/ARCHITECTURE.md](docs/dev/ARCHITECTURE.md)
@@ -120,7 +120,7 @@ target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR stop
 - 安装维护与签名更新：[docs/dev/UPDATES.md](docs/dev/UPDATES.md)
 - 实现与验证状态：[docs/dev/STATUS.md](docs/dev/STATUS.md)
 - 平台与发行对照：[docs/dev/PLATFORM-PARITY.md](docs/dev/PLATFORM-PARITY.md)
-- 能力覆盖矩阵：[docs/dev/FEATURE-MATRIX.md](docs/dev/FEATURE-MATRIX.md)
+- 历史能力覆盖矩阵（2026-10-31 快照，已归档）：见 [docs/README.md 历史记录](docs/README.md#历史记录已移出仓库跟踪)（本机 `.local/docs-archive-20261230/FEATURE-MATRIX.md`）
 - 依赖许可与来源：[docs/LICENSES.md](docs/LICENSES.md)
 
 代码采用 MIT 许可证。校园网客户端的上游跟进目标是 [BITERNET（bitoolkit/biternet）](https://github.com/bitoolkit/biternet)，原名 BitGateway，协议库现名 `biternet-client`。本项目的 SRUN 编解码移植自迁移前的 `bitgateway-client`，原始提交、版权和许可见 [gateway NOTICE](crates/bitnet-gateway/NOTICE)。`KJH-x/BIT-Connect` 与本地 netdiag 用作需求和设计参考。

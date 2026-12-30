@@ -3,7 +3,7 @@ use super::{
     panels::{probe_badge_width, probe_row},
     viewers, NARROW,
 };
-use crate::{design, App, BrowserDetectionScan, Message};
+use crate::{browser_check::settings_read_counts, design, App, BrowserDetectionScan, Message};
 use bitnet_core::Health;
 use bitnet_platform::browser_detection::{
     Browser, BrowserReport, Observation, ProbeStatus, ProfileSelection, ProxyMode, Report,
@@ -37,57 +37,6 @@ static PREVIEW_REPORT: LazyLock<Report> = LazyLock::new(|| Report {
         .collect(),
 });
 
-fn settings_read_counts(report: &Report) -> (usize, usize) {
-    let mut readable = 0;
-    let mut detected = 0;
-    for browser in &report.browsers {
-        if browser.status == ProbeStatus::Unsupported {
-            continue;
-        }
-        let inputs = browser
-            .observations
-            .iter()
-            .filter(|item| !matches!(item.source, Source::Runtime | Source::TargetRequest));
-        let found = matches!(
-            browser.status,
-            ProbeStatus::Observed | ProbeStatus::PermissionDenied
-        ) || inputs.clone().any(|item| {
-            matches!(
-                item.source,
-                Source::Application
-                    | Source::ProfileIndex
-                    | Source::InstallIndex
-                    | Source::LocalState
-                    | Source::Preferences
-                    | Source::UserPreferences
-                    | Source::LaunchFlags
-                    | Source::ProcessEnvironment
-            ) && (matches!(item.status, ProbeStatus::Observed | ProbeStatus::Conflict)
-                || item.modified.is_some()
-                || item.profile.is_some())
-        });
-        if !found {
-            continue;
-        }
-        detected += 1;
-        let read = inputs.clone().any(|item| {
-            !matches!(
-                item.source,
-                Source::Application | Source::ProfileIndex | Source::InstallIndex
-            ) && (item.status == ProbeStatus::Observed
-                || (item.status == ProbeStatus::Absent && item.modified.is_some()))
-        });
-        let incomplete = inputs.clone().any(|item| {
-            matches!(
-                item.status,
-                ProbeStatus::PermissionDenied | ProbeStatus::Conflict | ProbeStatus::Stale // An empty, filtered command line is also reported as unknown.
-            ) || (item.status == ProbeStatus::Unknown && item.source != Source::LaunchFlags)
-        });
-        readable += usize::from(read && !incomplete);
-    }
-    (readable, detected)
-}
-
 fn settings_read_health(readable: usize, detected: usize) -> Health {
     if detected == 0 {
         Health::Unknown
@@ -103,15 +52,25 @@ fn settings_read_health(readable: usize, detected: usize) -> Health {
 impl App {
     fn browser_detection_current_report(&self) -> Option<&Report> {
         match &self.browser_detection_scan {
-            BrowserDetectionScan::Complete(report) => Some(report),
+            BrowserDetectionScan::Complete(report)
+            | BrowserDetectionScan::Reading {
+                previous: Some(report),
+                ..
+            } => Some(report),
             BrowserDetectionScan::Preview => Some(&PREVIEW_REPORT),
             _ => None,
         }
     }
 
     pub(super) fn browser_detection_entry(&self) -> Element<'_, Message> {
-        let (count, health) = if let Some(report) = self.browser_detection_current_report() {
-            let (readable, detected) = settings_read_counts(report);
+        let counts = self
+            .browser_detection_current_report()
+            .map(settings_read_counts)
+            .or(match &self.browser_detection_scan {
+                BrowserDetectionScan::Reading { cached, .. } => *cached,
+                _ => None,
+            });
+        let (count, health) = if let Some((readable, detected)) = counts {
             let health = settings_read_health(readable, detected);
             (format!("{readable}/{detected}"), health)
         } else {
@@ -122,8 +81,16 @@ impl App {
             };
             ("—".into(), health)
         };
-        let caption = if matches!(self.browser_detection_scan, BrowserDetectionScan::Reading) {
-            self.t("读取中", "Reading")
+        let caption = if counts.is_none()
+            && matches!(
+                self.browser_detection_scan,
+                BrowserDetectionScan::Reading { .. } | BrowserDetectionScan::Ready
+            ) {
+            self.t("检测中", "Testing")
+        } else if counts.is_none()
+            && matches!(self.browser_detection_scan, BrowserDetectionScan::Slow)
+        {
+            self.t("超时", "Timeout")
         } else {
             health_badge_label(&health, self.english())
         };
@@ -140,11 +107,16 @@ impl App {
     }
 
     pub(super) fn browser_detection_refresh(&self) -> Element<'_, Message> {
-        let reading = matches!(self.browser_detection_scan, BrowserDetectionScan::Reading);
-        let caption = match self.browser_detection_scan {
-            BrowserDetectionScan::Ready => self.t("读取配置", "Read settings"),
-            BrowserDetectionScan::Reading => self.t("正在读取…", "Reading…"),
-            _ => self.t("重新读取", "Read again"),
+        let reading = matches!(
+            self.browser_detection_scan,
+            BrowserDetectionScan::Reading { .. }
+                | BrowserDetectionScan::Ready
+                | BrowserDetectionScan::Slow
+        );
+        let caption = if reading {
+            self.t("正在检测…", "Checking…")
+        } else {
+            self.t("重新读取", "Read again")
         };
         button(text(caption).size(design::get().typography.body))
             .on_press_maybe((!reading).then_some(Message::ReadBrowserDetection))
@@ -155,8 +127,8 @@ impl App {
     pub(super) fn browser_detection_dialog(&self) -> Element<'_, Message> {
         let d = design::get();
         let description = self.t(
-            "只读检查当前用户的浏览器代理、安全 DNS 和策略。浏览器一行的计数为成功读取配置的浏览器数与检出的浏览器数。",
-            "Inspect browser proxy, secure DNS, and policies for this user. The Browsers row shows successful settings reads out of the browsers detected.",
+            "自动检查当前用户的浏览器代理、安全 DNS 和策略。计数表示成功读取配置的浏览器数与检出数。",
+            "Browser proxy, secure DNS and policies are checked automatically. The count shows successful settings reads out of the browsers detected.",
         );
         let mut content = column![text(description)
             .size(d.typography.meta)
@@ -165,9 +137,22 @@ impl App {
         .width(Length::Fill);
         if matches!(self.browser_detection_scan, BrowserDetectionScan::Failed) {
             content = content.push(
-                text(self.t("读取配置失败，请重试。", "Settings read failed. Try again."))
-                    .size(d.typography.body)
-                    .style(design::text_style(design::warning)),
+                text(self.t(
+                    "检测失败，将自动重试。",
+                    "Check failed. BitNet will retry automatically.",
+                ))
+                .size(d.typography.body)
+                .style(design::text_style(design::warning)),
+            );
+        }
+        if matches!(self.browser_detection_scan, BrowserDetectionScan::Slow) {
+            content = content.push(
+                text(self.t(
+                    "检测耗时较长，仍在后台进行。",
+                    "This check is taking longer than expected and is still running in the background.",
+                ))
+                .size(d.typography.body)
+                .style(design::text_style(design::warning)),
             );
         }
         if matches!(self.browser_detection_scan, BrowserDetectionScan::Preview) {
@@ -340,7 +325,7 @@ impl App {
             ),
             (
                 observation.dns_endpoint_configured,
-                self.t("DNS 地址已配置", "DNS endpoint configured"),
+                self.t("活动网卡已配置 DNS", "DNS configured on active adapter"),
             ),
         ] {
             if present {

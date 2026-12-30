@@ -2,5 +2,5 @@
 mod windows_resources;
 
 fn main() {
-    windows_resources::embed(&[("bitnet-tui", "BitNet terminal client")]);
+    windows_resources::embed(&[("bitnet-tui", "BitNet Terminal Client")]);
 }

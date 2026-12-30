@@ -3,7 +3,7 @@ mod windows_resources;
 
 fn main() {
     windows_resources::embed(&[
-        ("bitnet-gui", "BitNet desktop client"),
-        ("panel-preview", "BitNet panel preview"),
+        ("bitnet-gui", "BitNet Desktop Client"),
+        ("panel-preview", "BitNet Panel Preview"),
     ]);
 }

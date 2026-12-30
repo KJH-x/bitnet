@@ -1,5 +1,5 @@
 [Unit]
-Description=BitNet campus connection manager
+Description=BitNet Campus Connection Manager
 After=network.target
 StartLimitIntervalSec=60
 StartLimitBurst=3

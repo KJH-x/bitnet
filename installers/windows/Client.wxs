@@ -12,7 +12,7 @@
     <?define ClientDeployment = "personal" ?>
     <?define ClientScopeCondition = "NOT ALLUSERS" ?>
   <?endif?>
-  <Package Name="$(var.ClientName)" Manufacturer="BitNet contributors" Version="$(var.Version)" ProductCode="$(var.ClientProductCode)" UpgradeCode="$(var.ClientUpgradeCode)" Scope="$(var.ClientScope)" InstallerVersion="500" Compressed="yes" Language="1033">
+  <Package Name="$(var.ClientName)" Manufacturer="BitNet Contributors" Version="$(var.Version)" ProductCode="$(var.ClientProductCode)" UpgradeCode="$(var.ClientUpgradeCode)" Scope="$(var.ClientScope)" InstallerVersion="500" Compressed="yes" Language="1033">
     <Property Id="BitNetExecutableHashes" Value="$(var.ExecutableHashes)" />
     <MajorUpgrade AllowDowngrades="yes" Schedule="afterInstallInitialize" />
     <Upgrade Id="$(var.ClientUpgradeCode)"><UpgradeVersion Minimum="$(var.Version)" IncludeMinimum="no" OnlyDetect="yes" Property="BITNET_NEWER_PRODUCT_FOUND" /></Upgrade>
@@ -70,13 +70,13 @@
         <RegistryValue Root="$(var.ClientRegistryRoot)" Key="Software\BitNet" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
-    <Feature Id="Client" Title="BitNet desktop and command line" Level="1">
+    <Feature Id="Client" Title="BitNet Desktop and Command Line" Level="1">
       <ComponentRef Id="ClientTray"/>
       <ComponentRef Id="ClientFontLicense"/>
       <ComponentRef Id="ClientTui"/><ComponentRef Id="ClientWeb"/>
       <ComponentRef Id="ClientGui"/><ComponentRef Id="ClientCli"/><ComponentRef Id="UserEngine"/><ComponentRef Id="ClientMaintenance"/><ComponentRef Id="ClientProjectLicense"/><ComponentRef Id="ClientGatewayNotice"/><ComponentRef Id="ClientThirdPartyNotices"/><ComponentRef Id="ClientThirdPartyMetadata"/><ComponentRef Id="OfflineService"/><ComponentRef Id="OfflineSignature"/><ComponentRef Id="StartMenuShortcut"/><ComponentRef Id="NotificationIdentity"/>
     </Feature>
-    <Feature Id="DesktopShortcut" Title="Desktop shortcut" Level="2" AllowAdvertise="no">
+    <Feature Id="DesktopShortcut" Title="Desktop Shortcut" Level="2" AllowAdvertise="no">
       <ComponentRef Id="DesktopShortcutComponent" />
     </Feature>
   </Package>

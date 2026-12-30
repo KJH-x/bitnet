@@ -257,45 +257,95 @@ pub struct Ipv6Config {
     pub dhcp: Option<bool>,
     pub managed: Option<bool>,
     pub router_discovery: Option<bool>,
+    /// True only when all three fields came from a fresh Windows interface
+    /// policy read. Unknown policy keeps adapters read-only until refreshed.
+    pub trusted: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Ipv6UpdateTarget {
+    Dhcp,
+    Slaac,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Ipv6Update {
     pub dhcp: bool,
     pub slaac: bool,
+    pub dhcp_recommended: bool,
+    pub slaac_recommended: bool,
 }
 
-impl Ipv6Config {
-    /// Known global addresses take precedence over interface policy. A
-    /// deprecated but still valid lease retains its source until it expires.
-    pub fn updates<'a>(
-        self,
+impl Ipv6Update {
+    pub fn recommended(self) -> Option<Ipv6UpdateTarget> {
+        if self.dhcp_recommended {
+            Some(Ipv6UpdateTarget::Dhcp)
+        } else if self.slaac_recommended {
+            Some(Ipv6UpdateTarget::Slaac)
+        } else {
+            None
+        }
+    }
+}
+
+/// Single policy evaluator shared by management actions and diagnostics.
+pub struct Ipv6UpdatePolicy;
+
+impl Ipv6UpdatePolicy {
+    /// Known global addresses take precedence over interface policy. Only a
+    /// valid Preferred/Deprecated lease counts as an existing global address;
+    /// Invalid or expired rows fall back to the interface policy flags.
+    pub fn evaluate<'a>(
+        config: Ipv6Config,
         addresses: impl IntoIterator<Item = &'a Ipv6AddressInfo>,
-        mut has_global: bool,
     ) -> Ipv6Update {
-        let mut update = Ipv6Update::default();
+        if !config.trusted {
+            return Ipv6Update::default();
+        }
+        let mut has_global = false;
+        let mut dhcp_source = false;
+        let mut slaac_source = false;
+        let mut dhcp_healthy = false;
+        let mut slaac_healthy = false;
         for address in addresses {
-            if !address.is_global() {
+            if !address.is_global()
+                || !matches!(
+                    address.state,
+                    Ipv6AddressState::Preferred | Ipv6AddressState::Deprecated
+                )
+                || address.valid_lifetime == Ipv6Lifetime::Seconds(0)
+            {
                 continue;
             }
             has_global = true;
-            if matches!(
-                address.state,
-                Ipv6AddressState::Preferred | Ipv6AddressState::Deprecated
-            ) && address.valid_lifetime != Ipv6Lifetime::Seconds(0)
-            {
-                update.dhcp |= address.is_dhcp() && self.dhcp != Some(false);
-                update.slaac |= address.is_slaac() && self.router_discovery != Some(false);
+            if address.is_dhcp() {
+                dhcp_source = true;
+                dhcp_healthy |= address.is_preferred();
+            }
+            if address.is_slaac() {
+                slaac_source = true;
+                slaac_healthy |= address.is_preferred();
             }
         }
-        if !has_global {
-            update.dhcp = self.dhcp == Some(true) && self.managed == Some(true);
-            // IP Helper can report the managed bit without confirming the
-            // DHCPv6 client state. Wait for a fresh Windows configuration read.
-            let managed_unknown = self.managed == Some(true) && self.dhcp.is_none();
-            update.slaac = !update.dhcp && !managed_unknown && self.router_discovery == Some(true);
+        if has_global {
+            let dhcp = config.dhcp == Some(true) && dhcp_source;
+            let slaac = config.router_discovery == Some(true) && slaac_source;
+            Ipv6Update {
+                dhcp,
+                slaac,
+                dhcp_recommended: dhcp && !dhcp_healthy,
+                slaac_recommended: slaac && !slaac_healthy,
+            }
+        } else {
+            let dhcp = config.dhcp == Some(true) && config.managed == Some(true);
+            let slaac = !dhcp && config.router_discovery == Some(true);
+            Ipv6Update {
+                dhcp,
+                slaac,
+                dhcp_recommended: dhcp,
+                slaac_recommended: slaac,
+            }
         }
-        update
     }
 }
 
@@ -346,10 +396,7 @@ impl NetworkInterface {
         if !self.ipv6_operable() || self.ipv6_enabled != Some(true) {
             return Ipv6Update::default();
         }
-        self.ipv6_config.updates(
-            &self.ipv6_details,
-            self.ipv6.iter().copied().any(is_public_ipv6),
-        )
+        Ipv6UpdatePolicy::evaluate(self.ipv6_config, &self.ipv6_details)
     }
 
     pub fn binding(&self) -> Option<NetworkBinding> {
@@ -1864,6 +1911,34 @@ mod tests {
         assert_eq!(adapter.ipv6_enabled, None);
     }
 
+    fn ipv6_update(
+        dhcp: bool,
+        slaac: bool,
+        dhcp_recommended: bool,
+        slaac_recommended: bool,
+    ) -> Ipv6Update {
+        Ipv6Update {
+            dhcp,
+            slaac,
+            dhcp_recommended,
+            slaac_recommended,
+        }
+    }
+
+    fn ipv6_global(
+        state: Ipv6AddressState,
+        prefix: Ipv6Origin,
+        suffix: Ipv6Origin,
+    ) -> Ipv6AddressInfo {
+        let mut address = Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap());
+        address.state = state;
+        address.prefix_origin = prefix;
+        address.suffix_origin = suffix;
+        address.preferred_lifetime = Ipv6Lifetime::Seconds(3600);
+        address.valid_lifetime = Ipv6Lifetime::Seconds(7200);
+        address
+    }
+
     #[test]
     fn ipv6_updates_require_a_live_host_and_use_only_valid_global_origins() {
         let mut adapter: NetworkInterface = serde_json::from_value(serde_json::json!({
@@ -1877,36 +1952,91 @@ mod tests {
             dhcp: Some(true),
             managed: Some(true),
             router_discovery: Some(true),
-        };
-        let dhcp = Ipv6Update {
-            dhcp: true,
-            slaac: false,
-        };
-        let ra = Ipv6Update {
-            dhcp: false,
-            slaac: true,
+            trusted: true,
         };
         let none = Ipv6Update::default();
-        assert_eq!(adapter.ipv6_update(), dhcp);
-        adapter.ipv6_config.dhcp = None;
+        assert_eq!(adapter.ipv6_update(), ipv6_update(true, false, true, false));
+        assert_eq!(
+            adapter.ipv6_update().recommended(),
+            Some(Ipv6UpdateTarget::Dhcp)
+        );
+        adapter.ipv6_config.trusted = false;
         assert_eq!(adapter.ipv6_update(), none);
-        let mut address = Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap());
-        address.state = Ipv6AddressState::Deprecated;
-        address.prefix_origin = Ipv6Origin::RouterAdvertisement;
-        adapter.ipv6_details.push(address.clone());
-        assert_eq!(adapter.ipv6_update(), ra);
-        address.address = "2001:da8::2".parse().unwrap();
-        address.suffix_origin = Ipv6Origin::Dhcp;
-        adapter.ipv6_details.push(address);
+        adapter.ipv6_config.trusted = true;
+
+        let mut lease = ipv6_global(
+            Ipv6AddressState::Deprecated,
+            Ipv6Origin::Dhcp,
+            Ipv6Origin::Dhcp,
+        );
+        adapter.ipv6_details.push(lease.clone());
+        assert_eq!(adapter.ipv6_update(), ipv6_update(true, false, true, false));
+        let mut config = adapter.ipv6_config;
+        config.dhcp = None;
+        adapter.ipv6_config = config;
+        assert_eq!(adapter.ipv6_update(), none);
+        config.dhcp = Some(false);
+        adapter.ipv6_config = config;
+        assert_eq!(adapter.ipv6_update(), none);
+        adapter.ipv6_config = Ipv6Config {
+            dhcp: Some(true),
+            managed: Some(true),
+            router_discovery: Some(true),
+            trusted: true,
+        };
+
+        lease.address = "2001:da8::2".parse().unwrap();
+        lease.prefix_origin = Ipv6Origin::RouterAdvertisement;
+        lease.suffix_origin = Ipv6Origin::LinkLayerAddress;
+        adapter.ipv6_details[0] = lease.clone();
+        assert_eq!(adapter.ipv6_update(), ipv6_update(false, true, false, true));
+        lease.state = Ipv6AddressState::Preferred;
+        adapter.ipv6_details[0] = lease.clone();
         assert_eq!(
             adapter.ipv6_update(),
-            Ipv6Update {
-                dhcp: true,
-                slaac: true
-            }
+            ipv6_update(false, true, false, false)
         );
-        adapter.ipv6_details[0].valid_lifetime = Ipv6Lifetime::Seconds(0);
-        assert_eq!(adapter.ipv6_update(), dhcp);
+
+        let mut mixed = adapter.clone();
+        mixed.ipv6_details = vec![
+            ipv6_global(
+                Ipv6AddressState::Deprecated,
+                Ipv6Origin::Dhcp,
+                Ipv6Origin::Dhcp,
+            ),
+            lease.clone(),
+        ];
+        assert_eq!(mixed.ipv6_update(), ipv6_update(true, true, true, false));
+        assert_eq!(
+            mixed.ipv6_update().recommended(),
+            Some(Ipv6UpdateTarget::Dhcp)
+        );
+        mixed.ipv6_details = vec![
+            ipv6_global(
+                Ipv6AddressState::Preferred,
+                Ipv6Origin::Dhcp,
+                Ipv6Origin::Dhcp,
+            ),
+            ipv6_global(
+                Ipv6AddressState::Deprecated,
+                Ipv6Origin::RouterAdvertisement,
+                Ipv6Origin::LinkLayerAddress,
+            ),
+        ];
+        assert_eq!(mixed.ipv6_update(), ipv6_update(true, true, false, true));
+        assert_eq!(
+            mixed.ipv6_update().recommended(),
+            Some(Ipv6UpdateTarget::Slaac)
+        );
+
+        let mut static_only = adapter.clone();
+        static_only.ipv6_details = vec![ipv6_global(
+            Ipv6AddressState::Preferred,
+            Ipv6Origin::Manual,
+            Ipv6Origin::Manual,
+        )];
+        assert_eq!(static_only.ipv6_update(), none);
+
         adapter.up = false;
         assert_eq!(adapter.ipv6_update(), none);
         adapter.up = true;
@@ -1916,22 +2046,69 @@ mod tests {
     }
 
     #[test]
-    fn ipv6_flag_fallback_requires_an_absent_global_address() {
+    fn ipv6_policy_fallback_only_for_absent_or_invalid_global_addresses() {
         let cfg = Ipv6Config {
-            dhcp: Some(false),
+            dhcp: Some(true),
             managed: Some(true),
             router_discovery: Some(true),
+            trusted: true,
         };
-        let mut address = Ipv6AddressInfo::unknown("fe80::1".parse().unwrap());
-        address.state = Ipv6AddressState::Preferred;
-        address.prefix_origin = Ipv6Origin::Dhcp;
-        assert!(cfg.updates([&address], false).slaac);
-        assert_eq!(cfg.updates([&address], true), Ipv6Update::default());
-        address.address = "2001:da8::3".parse().unwrap();
-        for origin in [Ipv6Origin::Manual, Ipv6Origin::Unknown, Ipv6Origin::Dhcp] {
-            address.prefix_origin = origin;
-            assert_eq!(cfg.updates([&address], false), Ipv6Update::default());
+        assert_eq!(
+            Ipv6UpdatePolicy::evaluate(cfg, &[]),
+            ipv6_update(true, false, true, false)
+        );
+        for mut address in [
+            ipv6_global(
+                Ipv6AddressState::Invalid,
+                Ipv6Origin::Dhcp,
+                Ipv6Origin::Dhcp,
+            ),
+            ipv6_global(
+                Ipv6AddressState::Deprecated,
+                Ipv6Origin::Dhcp,
+                Ipv6Origin::Dhcp,
+            ),
+        ] {
+            if address.state == Ipv6AddressState::Deprecated {
+                address.valid_lifetime = Ipv6Lifetime::Seconds(0);
+            }
+            assert_eq!(
+                Ipv6UpdatePolicy::evaluate(cfg, [&address]),
+                ipv6_update(true, false, true, false)
+            );
         }
+        let no_managed = Ipv6Config {
+            dhcp: Some(true),
+            managed: Some(false),
+            router_discovery: Some(true),
+            trusted: true,
+        };
+        assert_eq!(
+            Ipv6UpdatePolicy::evaluate(no_managed, &[]),
+            ipv6_update(false, true, false, true)
+        );
+        let slaac_disabled = Ipv6Config {
+            dhcp: Some(true),
+            managed: Some(false),
+            router_discovery: Some(false),
+            trusted: true,
+        };
+        assert_eq!(
+            Ipv6UpdatePolicy::evaluate(slaac_disabled, &[]),
+            Ipv6Update::default()
+        );
+        let untrusted = Ipv6Config {
+            trusted: false,
+            ..cfg
+        };
+        assert_eq!(
+            Ipv6UpdatePolicy::evaluate(untrusted, &[]),
+            Ipv6Update::default()
+        );
+        let mut address = Ipv6AddressInfo::unknown("2001:da8::3".parse().unwrap());
+        address.state = Ipv6AddressState::Preferred;
+        address.preferred_lifetime = Ipv6Lifetime::Seconds(3600);
+        address.valid_lifetime = Ipv6Lifetime::Seconds(7200);
         assert!(address.is_preferred());
         address.preferred_lifetime = Ipv6Lifetime::Seconds(0);
         assert!(!address.is_preferred());

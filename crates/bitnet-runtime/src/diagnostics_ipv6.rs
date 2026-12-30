@@ -2,7 +2,7 @@ use super::{t, Rows, PROBE_TIMEOUT};
 use crate::{health_probe, maintenance::InterfaceTarget};
 use bitnet_core::{
     DnsProbeResult, HealthStatus, Ipv6AddressInfo, Ipv6AddressState, Ipv6Config, Ipv6Lifetime,
-    Ipv6Origin, Ipv6Update, Settings, DNS_FREE_IPV6_TARGET,
+    Ipv6Origin, Ipv6Update, Ipv6UpdatePolicy, Ipv6UpdateTarget, Settings, DNS_FREE_IPV6_TARGET,
 };
 use serde::Deserialize;
 use std::{
@@ -190,10 +190,14 @@ impl NativeAdapter {
                 _ => None,
             }
         }
+        let dhcp = enabled(&self.dhcp);
+        let managed = enabled(&self.managed_address);
+        let router_discovery = enabled(&self.router_discovery);
         Ipv6Config {
-            dhcp: enabled(&self.dhcp),
-            managed: enabled(&self.managed_address),
-            router_discovery: enabled(&self.router_discovery),
+            dhcp,
+            managed,
+            router_discovery,
+            trusted: dhcp.is_some() && managed.is_some() && router_discovery.is_some(),
         }
     }
 
@@ -255,16 +259,11 @@ impl NativeAddress {
     }
 }
 
-/// A healthy address of the same origin supersedes a retiring address.
-/// Never infer the origin of an existing manual or unclassified address.
+/// Evaluate the requested source through the shared policy. Only a failing
+/// origin is recommended; healthy origins remain available as forced actions.
 fn address_updates(adapter: &NativeAdapter, addresses: &[&NativeAddress]) -> Ipv6Update {
     let facts: Vec<_> = addresses.iter().filter_map(|a| a.info()).collect();
-    let mut update = adapter.config().updates(&facts, false);
-    for address in facts.iter().filter(|a| a.is_global() && a.is_preferred()) {
-        update.dhcp &= !address.is_dhcp();
-        update.slaac &= !address.is_slaac();
-    }
-    update
+    Ipv6UpdatePolicy::evaluate(adapter.config(), &facts)
 }
 
 #[derive(Default, Deserialize)]
@@ -734,16 +733,17 @@ pub(super) fn assess(
                     None,
                 )
             }
-        } else if update.dhcp {
-            (Ipv6Outcome::Failed, label(
-                "没有可用的首选 DHCPv6 地址。续租后若仍不可用，请检查上游 DHCPv6 租期。",
-                "No preferred DHCPv6 address. If renewal fails to restore it, check the upstream lease lifetime.",
-            ), Some(Ipv6RepairKind::RenewDhcp))
-        } else if update.slaac {
-            (Ipv6Outcome::Failed, label(
-                "没有可用的首选 SLAAC 地址。刷新后若仍不可用，请检查路由通告和前缀有效期。",
-                "No preferred SLAAC address. If refreshing fails, check router advertisements and prefix lifetimes.",
-            ), Some(Ipv6RepairKind::RefreshSlaac))
+        } else if let Some(target) = update.recommended() {
+            match target {
+                Ipv6UpdateTarget::Dhcp => (Ipv6Outcome::Failed, label(
+                    "没有可用的首选 DHCPv6 地址。续租后若仍不可用，请检查上游 DHCPv6 租期。",
+                    "No preferred DHCPv6 address. If renewal fails to restore it, check the upstream lease lifetime.",
+                ), Some(Ipv6RepairKind::RenewDhcp)),
+                Ipv6UpdateTarget::Slaac => (Ipv6Outcome::Failed, label(
+                    "没有可用的首选 SLAAC 地址。刷新后若仍不可用，请检查路由通告和前缀有效期。",
+                    "No preferred SLAAC address. If refreshing fails, check router advertisements and prefix lifetimes.",
+                ), Some(Ipv6RepairKind::RefreshSlaac)),
+            }
         } else if !usable {
             (Ipv6Outcome::Failed, label(
                 "所选网卡没有可用的首选公网 IPv6 地址，请核对地址配置和有效期。",
@@ -1200,9 +1200,44 @@ mod tests {
                 None
             );
         }
-        let mut expired = global("Deprecated", "Dhcp");
+        let expired = global("Deprecated", "Dhcp");
+        let mut expired = expired;
         expired.valid_lifetime = "00:00:00".into();
-        assert_eq!(diagnose(vec![expired], false).recommendation, None);
+        assert_eq!(
+            diagnose(vec![expired], false).recommendation,
+            Some(Ipv6RepairKind::RenewDhcp)
+        );
+        assert_eq!(
+            diagnose(vec![global("Invalid", "Dhcp")], false).recommendation,
+            Some(Ipv6RepairKind::RenewDhcp)
+        );
+        let mut untrusted = evidence(true, None, false);
+        untrusted.addresses.clear();
+        let report = assess(
+            &untrusted,
+            observed(None),
+            untrusted.adapters[0].target().as_ref(),
+            None,
+            &ReferenceProbe::default(),
+            false,
+            true,
+        );
+        assert_eq!(report.recommendation, None);
+    }
+
+    #[test]
+    fn healthy_origin_is_forced_while_diagnostic_recommends_only_the_failing_source() {
+        let mut good_dhcp = global("Preferred", "Dhcp");
+        good_dhcp.address = "2001:da8::2".parse().ok();
+        let report = diagnose(
+            vec![global("Deprecated", "RouterAdvertisement"), good_dhcp],
+            false,
+        );
+        assert_eq!(report.recommendation, Some(Ipv6RepairKind::RefreshSlaac));
+        let mut good_slaac = global("Preferred", "RouterAdvertisement");
+        good_slaac.address = "2001:da8::3".parse().ok();
+        let report = diagnose(vec![global("Deprecated", "Dhcp"), good_slaac], false);
+        assert_eq!(report.recommendation, Some(Ipv6RepairKind::RenewDhcp));
     }
 
     #[test]

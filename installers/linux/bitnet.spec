@@ -7,7 +7,7 @@
 Name: bitnet
 Version: %{bitnet_version}
 Release: 1%{?dist}
-Summary: BIT campus network desktop client and personal engine
+Summary: BitNet Campus Network Desktop Client and Personal Engine
 License: MIT
 URL: https://github.com/KJH-x/bitnet
 Source0: %{bitnet_source}

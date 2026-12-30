@@ -94,7 +94,9 @@ pub async fn probe_ipv6_locally(settings: &Settings, simulation: bool) -> Health
     if simulation {
         return health;
     }
-    let interfaces = bitnet_platform::network::interfaces().unwrap_or_default();
+    let interfaces = bitnet_platform::network::interfaces_with_policy(false)
+        .await
+        .unwrap_or_default();
     crate::health_probe::run_ipv6(settings, None, &interfaces, &mut health).await;
     health
 }

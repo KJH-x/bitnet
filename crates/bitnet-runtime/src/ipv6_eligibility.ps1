@@ -44,8 +44,9 @@ function Test-Ipv6Update($operation, $config, $addresses) {
         if ($row.InterfaceIndex -ne $config.InterfaceIndex -or $row.AddressFamily -ne 'IPv6') { continue }
         $bytes = ([ipaddress]$row.IPAddress).GetAddressBytes()
         if (!(Test-GlobalIpv6 $bytes)) { continue }
-        $hasGlobal = $true
+        # Only a valid Preferred/Deprecated global address counts as present.
         if ($row.AddressState -notin @('Preferred','Deprecated') -or $row.ValidLifetime -le [TimeSpan]::Zero) { continue }
+        $hasGlobal = $true
         if ($row.PrefixOrigin -eq 'Dhcp' -or $row.SuffixOrigin -eq 'Dhcp') {
             $dhcp = $true
         } elseif ($row.PrefixOrigin -eq 'RouterAdvertisement') {

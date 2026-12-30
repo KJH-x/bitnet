@@ -434,13 +434,50 @@ impl App {
         )
     }
 
+    pub(crate) fn ipv6_renew_action_label(&self, recommended: bool) -> &'static str {
+        if recommended {
+            self.t("续租 DHCPv6", "Renew DHCPv6")
+        } else {
+            self.t("强制续租 DHCPv6", "Force Renew DHCPv6")
+        }
+    }
+
+    pub(crate) fn ipv6_slaac_action_label(&self, recommended: bool) -> &'static str {
+        if recommended {
+            self.t(
+                "刷新 SLAAC（重置 IPv6 绑定）",
+                "Refresh SLAAC (Reset IPv6 Binding)",
+            )
+        } else {
+            self.t(
+                "强制刷新 SLAAC（重置 IPv6 绑定）",
+                "Force Refresh SLAAC (Reset IPv6 Binding)",
+            )
+        }
+    }
+
+    pub(crate) fn ipv6_recommendation_hint(
+        &self,
+        update: bitnet_core::Ipv6Update,
+    ) -> Option<&'static str> {
+        match (update.dhcp_recommended, update.slaac_recommended) {
+            (true, true) => Some(self.t(
+                "推荐修复：续租 DHCPv6 / 刷新 SLAAC",
+                "Recommended: Renew DHCPv6 / Refresh SLAAC",
+            )),
+            (true, false) => Some(self.t("推荐修复：续租 DHCPv6", "Recommended: Renew DHCPv6")),
+            (false, true) => Some(self.t("推荐修复：刷新 SLAAC", "Recommended: Refresh SLAAC")),
+            _ => None,
+        }
+    }
+
     pub(crate) fn ipv6_repair_label(&self, action: &MaintenanceAction) -> &'static str {
         match action {
             MaintenanceAction::EnableIpv6 { .. } => self.t("启用 IPv6", "Enable IPv6"),
             MaintenanceAction::DisableIpv6 { .. } => self.t("禁用 IPv6", "Disable IPv6"),
-            MaintenanceAction::RenewDhcpv6 { .. } => self.t("续租 DHCPv6", "Renew DHCPv6"),
-            MaintenanceAction::RefreshSlaac { .. } => self.t("刷新 SLAAC", "Refresh SLAAC"),
-            MaintenanceAction::ResetIpv6 { .. } => self.t("重置 IPv6 绑定", "Reset IPv6 binding"),
+            MaintenanceAction::RenewDhcpv6 { .. } => self.ipv6_renew_action_label(true),
+            MaintenanceAction::RefreshSlaac { .. } => self.ipv6_slaac_action_label(true),
+            MaintenanceAction::ResetIpv6 { .. } => self.t("重置 IPv6 绑定", "Reset IPv6 Binding"),
             MaintenanceAction::RestartIpv6Adapter { .. } => {
                 self.t("重启这块网卡", "Restart this adapter")
             }
@@ -459,16 +496,16 @@ impl App {
                 "IPv6 connections on this adapter will drop until you enable IPv6 again. Remote Desktop may disconnect. Administrator approval is required.",
             ),
             MaintenanceAction::RenewDhcpv6 { .. } => self.t(
-                "仅请求续租这块网卡的 DHCPv6 地址，保持 IPv6 绑定。需要管理员确认。",
-                "Request a DHCPv6 lease renewal on this adapter. IPv6 stays enabled. Administrator approval is required.",
+                "请求续租这块网卡的 DHCPv6 地址；续租期间会短暂中断本网卡全部 IPv6 连接。需要管理员确认。",
+                "Request a DHCPv6 lease renewal on this adapter; all IPv6 connections on it may briefly drop. Administrator approval is required.",
             ),
             MaintenanceAction::RefreshSlaac { .. } => self.t(
-                "重置这块网卡的 IPv6 绑定，重新请求路由器通告。所有 IPv6 连接会短暂中断。需要管理员确认。",
-                "Reset this adapter’s IPv6 binding to request router advertisements. All IPv6 connections on it briefly drop. Administrator approval is required.",
+                "重置这块网卡的 IPv6 绑定并重新请求路由器通告；会短暂中断本网卡全部 IPv6 连接。需要管理员确认。",
+                "Reset this adapter’s IPv6 binding to request router advertisements; all IPv6 connections on it briefly drop. Administrator approval is required.",
             ),
             MaintenanceAction::ResetIpv6 { .. } => self.t(
-                "临时禁用并重新启用这块网卡的 IPv6。连接会短暂中断，远程桌面可能断开。需要管理员确认。",
-                "Disable and re-enable IPv6 on this adapter. IPv6 connections briefly drop and Remote Desktop may disconnect. Administrator approval is required.",
+                "临时禁用并重新启用这块网卡的 IPv6；会短暂中断本网卡全部 IPv6 连接，远程桌面可能断开。需要管理员确认。",
+                "Disable and re-enable IPv6 on this adapter; all IPv6 connections on it briefly drop and Remote Desktop may disconnect. Administrator approval is required.",
             ),
             MaintenanceAction::ResetIpv6Stack => self.t(
                 "BitNet 会先备份本机 IPv6 配置。重置会影响所有网卡，可能移除静态地址、路由和 DNS 设置，远程桌面可能断开。请在方便重启 Windows 时继续。",

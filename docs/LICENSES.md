@@ -1,6 +1,6 @@
 # 分发许可文件
 
-项目本体采用根目录 `LICENSE` 中的 MIT 文本，版权行为 `Copyright (c) 2026 BitNet contributors`。网关协议适配的来源、上游作者版权和 MIT 文本另外保留在 `crates/bitnet-gateway/NOTICE`。两份原文均随客户端、系统后台及便携包分发。
+项目本体采用根目录 `LICENSE` 中的 MIT 文本，版权行为 `Copyright (c) 2026 BitNet Contributors`。网关协议适配的来源、上游作者版权和 MIT 文本另外保留在 `crates/bitnet-gateway/NOTICE`。两份原文均随客户端、系统后台及便携包分发。
 
 `scripts/generate-notices.py` 使用 Python 标准库和 Cargo 的离线依赖数据，读取当前机器已有的依赖缓存。默认选择 `rustc` 报告的宿主目标，发布时应显式指定目标。缺少目标依赖缓存时返回错误。
 

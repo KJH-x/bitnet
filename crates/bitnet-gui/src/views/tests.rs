@@ -221,6 +221,12 @@ fn ipv6_host_adapter() -> bitnet_core::NetworkInterface {
     adapter.alternate_adapter = true;
     adapter.ipv6_enabled = Some(true);
     adapter.ipv6_maintenance = bitnet_core::Ipv6MaintenanceRole::Connected;
+    adapter.ipv6_config = bitnet_core::Ipv6Config {
+        dhcp: Some(true),
+        managed: Some(true),
+        router_discovery: Some(true),
+        trusted: true,
+    };
     adapter.ipv6_details.push(Ipv6AddressInfo {
         state: bitnet_core::Ipv6AddressState::Deprecated,
         prefix_origin: bitnet_core::Ipv6Origin::Dhcp,
@@ -264,6 +270,13 @@ fn ipv6_maintenance_checks_host_role_binding_and_current_address_source() {
     adapter.ipv6_config.managed = Some(true);
     assert!(ipv6_action_available(&adapter, &renew));
     assert!(!app.ipv6_address_summary(&adapter).contains("DHCPv6"));
+    adapter.ipv6_config.dhcp = None;
+    assert!(!ipv6_action_available(&adapter, &renew));
+    adapter.ipv6_config.trusted = false;
+    assert!(!ipv6_action_available(&adapter, &enable));
+    assert!(app.ipv6_address_summary(&adapter).contains("策略待刷新"));
+    adapter.ipv6_config.trusted = true;
+    adapter.ipv6_config.dhcp = Some(true);
     adapter.ipv6_enabled = Some(false);
     assert!(ipv6_action_available(&adapter, &enable));
     assert!(!ipv6_action_available(&adapter, &renew));
@@ -319,9 +332,12 @@ async fn ipv6_mixed_source_controls_fit_compact_and_normal_widths() {
             assert_eq!(output.labels.len(), 4);
             for name in [
                 app.t("续租 DHCPv6", "Renew DHCPv6"),
-                app.t("刷新 SLAAC", "Refresh SLAAC"),
-                app.t("重置 IPv6 绑定", "Reset IPv6 binding"),
+                app.t(
+                    "强制刷新 SLAAC（重置 IPv6 绑定）",
+                    "Force Refresh SLAAC (Reset IPv6 Binding)",
+                ),
                 app.t("禁用 IPv6", "Disable IPv6"),
+                app.t("推荐修复：续租 DHCPv6", "Recommended: Renew DHCPv6"),
             ] {
                 let (_, bounds) = output
                     .labels
@@ -337,6 +353,70 @@ async fn ipv6_mixed_source_controls_fit_compact_and_normal_widths() {
             }
         }
     }
+    let mut reverse = ipv6_host_adapter();
+    reverse.ipv6_details = vec![
+        Ipv6AddressInfo {
+            state: bitnet_core::Ipv6AddressState::Preferred,
+            prefix_origin: bitnet_core::Ipv6Origin::Dhcp,
+            suffix_origin: bitnet_core::Ipv6Origin::Dhcp,
+            ..Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap())
+        },
+        Ipv6AddressInfo {
+            state: bitnet_core::Ipv6AddressState::Deprecated,
+            prefix_origin: bitnet_core::Ipv6Origin::RouterAdvertisement,
+            ..Ipv6AddressInfo::unknown("2001:da8::2".parse().unwrap())
+        },
+    ];
+    for language in [Language::English, Language::Chinese] {
+        app.language = language;
+        let viewport = Size::new(476., 240.);
+        let mut view = app.ipv6_actions(&reverse);
+        let mut tree = Tree::empty();
+        tree.diff(view.as_widget_mut());
+        let node = view.as_widget_mut().layout(
+            &mut tree,
+            &renderer,
+            &layout::Limits::new(Size::ZERO, viewport),
+        );
+        let mut output = AddressRows::default();
+        view.as_widget_mut().operate(
+            &mut tree,
+            Layout::new(&node),
+            &Rectangle::with_size(viewport),
+            &renderer,
+            &mut output,
+        );
+        for name in [
+            app.t("强制续租 DHCPv6", "Force Renew DHCPv6"),
+            app.t(
+                "刷新 SLAAC（重置 IPv6 绑定）",
+                "Refresh SLAAC (Reset IPv6 Binding)",
+            ),
+            app.t("推荐修复：刷新 SLAAC", "Recommended: Refresh SLAAC"),
+        ] {
+            assert!(output.labels.iter().any(|(label, _)| label == name));
+        }
+    }
+    let mut untrusted = reverse.clone();
+    untrusted.ipv6_config.trusted = false;
+    let viewport = Size::new(476., 240.);
+    let mut view = app.ipv6_actions(&untrusted);
+    let mut tree = Tree::empty();
+    tree.diff(view.as_widget_mut());
+    let node = view.as_widget_mut().layout(
+        &mut tree,
+        &renderer,
+        &layout::Limits::new(Size::ZERO, viewport),
+    );
+    let mut output = AddressRows::default();
+    view.as_widget_mut().operate(
+        &mut tree,
+        Layout::new(&node),
+        &Rectangle::with_size(viewport),
+        &renderer,
+        &mut output,
+    );
+    assert!(output.labels.is_empty());
 }
 
 #[tokio::test]
@@ -579,6 +659,51 @@ async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
         assert!((browser.height - ipv6.height).abs() < 0.5);
         assert!((count.x + count.width - ipv6_time.x - ipv6_time.width).abs() < 0.5);
         assert!((badge.x - count.x - count.width - 12.).abs() < 0.5);
+
+        // A recreated GUI reuses a fresh aggregate until the background
+        // check returns. Neither state needs a click to start reading.
+        app.browser_detection_scan = BrowserDetectionScan::Reading {
+            previous: None,
+            cached: Some((2, 2)),
+        };
+        let restored = inspect(app.shell(), size);
+        for expected in ["2/2", app.t("正常", "OK")] {
+            assert!(restored.labels.iter().any(|(label, _)| label == expected));
+        }
+        app.browser_detection_scan = BrowserDetectionScan::Reading {
+            previous: None,
+            cached: None,
+        };
+        let initial = inspect(app.shell(), size);
+        assert!(initial
+            .labels
+            .iter()
+            .any(|(v, _)| v == app.t("检测中", "Testing")));
+        assert!(initial
+            .horizontal_overflow
+            .iter()
+            .all(|width| *width <= 0.5));
+
+        app.browser_detection_scan = BrowserDetectionScan::Slow;
+        let timeout = inspect(app.shell(), size);
+        assert!(timeout
+            .labels
+            .iter()
+            .any(|(v, _)| v == app.t("超时", "Timeout")));
+        assert!(timeout
+            .horizontal_overflow
+            .iter()
+            .all(|width| *width <= 0.5));
+        app.browser_detection_open = true;
+        let slow = inspect(app.shell(), size);
+        assert!(slow.labels.iter().any(|(label, _)| {
+            label
+                == app.t(
+                    "检测耗时较长，仍在后台进行。",
+                    "This check is taking longer than expected and is still running in the background.",
+                )
+        }));
+        app.browser_detection_open = false;
 
         app.dashboard.compact = true;
         app.page = Page::Status;

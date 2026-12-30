@@ -2,5 +2,5 @@
 mod windows_resources;
 
 fn main() {
-    windows_resources::embed(&[("bitnet-tray", "BitNet system tray")]);
+    windows_resources::embed(&[("bitnet-tray", "BitNet System Tray")]);
 }

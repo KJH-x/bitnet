@@ -255,6 +255,10 @@ pub(super) fn interfaces() -> Result<Vec<NetworkInterface>, AppError> {
         .collect())
 }
 
+pub(super) fn refresh_ipv6_policy(force: bool) {
+    ipv6::refresh_policy(force);
+}
+
 struct AdapterEntry {
     interface: NetworkInterface,
     system_route_eligible: bool,
@@ -292,40 +296,146 @@ fn external_switch_port_and_host_adapter_have_distinct_roles() {
     assert!(!allows_system_route(ethernet, "mihomo", true));
 }
 
-fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
-    unsafe {
-        let mut size = 16 * 1024u32;
-        let mut storage = Vec::<u64>::new();
-        let flags = GAA_FLAG_INCLUDE_ALL_INTERFACES
-            | GAA_FLAG_INCLUDE_GATEWAYS
-            | GAA_FLAG_SKIP_ANYCAST
-            | GAA_FLAG_SKIP_MULTICAST;
-        let mut code = 111;
-        for _ in 0..3 {
-            if size > 16 * 1024 * 1024 {
-                return Err(error(
-                    ErrorCode::Network,
-                    "Adapter snapshot exceeds safety limit",
-                ));
-            }
-            storage.resize((size as usize).div_ceil(8), 0);
-            code = GetAdaptersAddresses(
+fn adapter_addresses(flags: GET_ADAPTERS_ADDRESSES_FLAGS) -> Result<Vec<u64>, AppError> {
+    use windows_sys::Win32::Foundation::{ERROR_BUFFER_OVERFLOW, ERROR_SUCCESS};
+    let mut size = 16 * 1024u32;
+    let mut storage = Vec::<u64>::new();
+    for _ in 0..3 {
+        if size > 16 * 1024 * 1024 {
+            return Err(error(
+                ErrorCode::Network,
+                "Adapter snapshot exceeds safety limit",
+            ));
+        }
+        storage.resize((size as usize).div_ceil(8), 0);
+        // The buffer is aligned for IP_ADAPTER_ADDRESSES_LH. The linked
+        // records share its allocation, so never resize it after success.
+        let code = unsafe {
+            GetAdaptersAddresses(
                 AF_UNSPEC as u32,
                 flags,
                 ptr::null(),
                 storage.as_mut_ptr().cast(),
                 &mut size,
-            );
-            if code != 111 {
-                break;
+            )
+        };
+        match code {
+            ERROR_SUCCESS => return Ok(storage),
+            ERROR_BUFFER_OVERFLOW => continue,
+            _ => break,
+        }
+    }
+    Err(error(
+        ErrorCode::Network,
+        "Native network interface enumeration failed",
+    ))
+}
+
+/// Browser checks need only DNS presence on active adapters with IPv4 or
+/// IPv6 enabled. Any address family with a non-empty DNS server list counts;
+/// adapters that are down, disabled or not bound to IPv4/IPv6 do not.
+/// Avoid querying WLAN/SSID, route tables, interface policy and per-adapter
+/// registry settings on each scan.
+pub(crate) fn has_dns_servers() -> Result<bool, AppError> {
+    let storage = adapter_addresses(
+        GAA_FLAG_SKIP_UNICAST
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST
+            | GAA_FLAG_SKIP_FRIENDLY_NAME,
+    )?;
+    // SAFETY: all records remain valid for the lifetime of this buffer.
+    Ok(unsafe { dns_present(storage.as_ptr().cast()) })
+}
+
+// The caller keeps the adapter list and its nested DNS records alive.
+unsafe fn dns_present(mut adapter: *const IP_ADAPTER_ADDRESSES_LH) -> bool {
+    while let Some(row) = adapter.as_ref() {
+        let active = row.OperStatus == IfOperStatusUp
+            && row.Anonymous2.Flags & (IP_ADAPTER_IPV4_ENABLED | IP_ADAPTER_IPV6_ENABLED) != 0;
+        if active {
+            let mut server = row.FirstDnsServerAddress;
+            while let Some(entry) = server.as_ref() {
+                if socket_ip(entry.Address).is_some_and(|ip| !ip.is_unspecified()) {
+                    return true;
+                }
+                server = entry.Next;
             }
         }
-        if code != 0 {
-            return Err(error(
-                ErrorCode::Network,
-                "Native network interface enumeration failed",
-            ));
+        adapter = row.Next;
+    }
+    false
+}
+
+#[test]
+fn browser_dns_presence_accepts_either_family_and_skips_empty_records() {
+    fn present(oper_status: i32, flags: u32, address: SOCKET_ADDRESS) -> bool {
+        let mut server = IP_ADAPTER_DNS_SERVER_ADDRESS_XP {
+            Address: address,
+            ..Default::default()
+        };
+        let mut missing = IP_ADAPTER_DNS_SERVER_ADDRESS_XP {
+            Next: &mut server,
+            ..Default::default()
+        };
+        let mut active = IP_ADAPTER_ADDRESSES_LH {
+            OperStatus: oper_status,
+            Anonymous2: IP_ADAPTER_ADDRESSES_LH_1 { Flags: flags },
+            FirstDnsServerAddress: &mut missing,
+            ..Default::default()
+        };
+        let first = IP_ADAPTER_ADDRESSES_LH {
+            Next: &mut active,
+            ..Default::default()
+        };
+        unsafe { dns_present(&first) }
+    }
+    let empty = SOCKET_ADDRESS::default();
+    let up = IfOperStatusUp;
+    assert!(!present(up, IP_ADAPTER_IPV4_ENABLED, empty));
+    let mut v4 = SOCKADDR_IN {
+        sin_family: AF_INET,
+        ..Default::default()
+    };
+    v4.sin_addr.S_un.S_addr = u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets());
+    let v4_address = SOCKET_ADDRESS {
+        lpSockaddr: ptr::from_mut(&mut v4).cast(),
+        iSockaddrLength: size_of::<SOCKADDR_IN>() as i32,
+    };
+    assert!(present(up, IP_ADAPTER_IPV4_ENABLED, v4_address));
+    let mut v6 = SOCKADDR_IN6 {
+        sin6_family: AF_INET6,
+        ..Default::default()
+    };
+    v6.sin6_addr.u.Byte = Ipv6Addr::LOCALHOST.octets();
+    let v6_address = SOCKET_ADDRESS {
+        lpSockaddr: ptr::from_mut(&mut v6).cast(),
+        iSockaddrLength: size_of::<SOCKADDR_IN6>() as i32,
+    };
+    assert!(present(up, IP_ADAPTER_IPV6_ENABLED, v6_address));
+    assert!(!present(up, 0, v6_address));
+    assert!(!present(
+        IfOperStatusDown,
+        IP_ADAPTER_IPV6_ENABLED,
+        v6_address
+    ));
+    assert!(!present(
+        up,
+        IP_ADAPTER_IPV6_ENABLED,
+        SOCKET_ADDRESS {
+            lpSockaddr: ptr::from_mut(&mut v6).cast(),
+            iSockaddrLength: 1,
         }
+    ));
+}
+
+fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
+    let storage = adapter_addresses(
+        GAA_FLAG_INCLUDE_ALL_INTERFACES
+            | GAA_FLAG_INCLUDE_GATEWAYS
+            | GAA_FLAG_SKIP_ANYCAST
+            | GAA_FLAG_SKIP_MULTICAST,
+    )?;
+    unsafe {
         let routes = ipv6::DefaultRoutes::read();
         let mut out = Vec::new();
         let mut row = storage.as_ptr().cast::<IP_ADAPTER_ADDRESSES_LH>();
@@ -478,7 +588,7 @@ fn adapter_inventory() -> Result<Vec<AdapterEntry>, AppError> {
                         .as_ref()
                         .map(|routes| routes.contains(a.Luid.Value, flags)),
                 ),
-                ipv6_config: ipv6::configuration(&a.Luid, flags, socket_ip(a.Dhcpv6Server)),
+                ipv6_config: ipv6::configuration(index, flags & IP_ADAPTER_IPV6_ENABLED != 0),
             };
             out.push(AdapterEntry {
                 interface,

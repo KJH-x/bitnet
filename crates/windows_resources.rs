@@ -83,7 +83,7 @@ fn version_info(name: &str, description: &str) -> Vec<u8> {
     .collect();
     let filename = format!("{name}.exe");
     let strings = [
-        ("CompanyName", "BitNet contributors"),
+        ("CompanyName", "BitNet Contributors"),
         ("FileDescription", description),
         ("FileVersion", version),
         ("InternalName", name),

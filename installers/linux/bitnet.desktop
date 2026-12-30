@@ -1,7 +1,7 @@
 [Desktop Entry]
 Type=Application
 Name=BitNet
-Comment=BIT campus network connection manager
+Comment=BitNet Campus Network Connection Manager
 Exec=bitnet-gui
 Icon=bitnet
 Terminal=false

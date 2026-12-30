@@ -356,20 +356,7 @@ mod windows {
             return false;
         }
         match action {
-            MaintenanceAction::RenewDhcpv6 { .. } => {
-                // Without a lease IP Helper may have no DHCPv6 server to report.
-                // Let Get-NetIPInterface verify DHCP + Managed under the lock
-                // only when no global address supplies stronger evidence.
-                adapter.ipv6_update().dhcp
-                    || (adapter.ipv6_config.dhcp.is_none()
-                        && adapter.ipv6_config.managed == Some(true)
-                        && !adapter
-                            .ipv6
-                            .iter()
-                            .copied()
-                            .any(bitnet_core::is_public_ipv6)
-                        && !adapter.ipv6_details.iter().any(|row| row.is_global()))
-            }
+            MaintenanceAction::RenewDhcpv6 { .. } => adapter.ipv6_update().dhcp,
             MaintenanceAction::RefreshSlaac { .. } => adapter.ipv6_update().slaac,
             MaintenanceAction::DisableIpv6 { .. }
             | MaintenanceAction::ResetIpv6 { .. }
@@ -404,11 +391,10 @@ mod windows {
         action: &MaintenanceAction,
         interface: &InterfaceTarget,
     ) -> Result<MaintenanceResult, AppError> {
-        // Authorization can outlive the original snapshot. Read the native
-        // inventory again as admin, then recheck under the per-adapter lock.
-        let adapters = tokio::task::spawn_blocking(bitnet_platform::network::interfaces)
-            .await
-            .map_err(|_| err(ErrorCode::Unavailable, "Could not verify Windows adapters"))??;
+        // Authorization can outlive the original snapshot. Refresh the policy
+        // cache, read the native inventory again as admin, then recheck under
+        // the per-adapter lock.
+        let adapters = bitnet_platform::network::interfaces_with_policy(true).await?;
         if !adapter_allows(action, &adapters) {
             return Err(adapter_changed());
         }
@@ -442,7 +428,11 @@ mod windows {
             ),
             MaintenanceAction::RefreshSlaac { .. } => (
                 "Windows reset the IPv6 binding to refresh SLAAC on the selected adapter",
-                json!({"slaac_refresh_requested": true}),
+                json!({"slaac_refresh_requested": true, "ipv6_binding_reset": true}),
+            ),
+            MaintenanceAction::ResetIpv6 { .. } => (
+                "Windows reset the IPv6 binding on the selected adapter",
+                json!({"ipv6_binding_reset": true}),
             ),
             MaintenanceAction::RestartIpv6Adapter { .. } => (
                 "Windows restarted the selected adapter",
@@ -452,7 +442,7 @@ mod windows {
                 "Windows cleared the DNS client cache",
                 json!({"dns_cache_flushed": true}),
             ),
-            MaintenanceAction::EnableIpv6 { .. } | MaintenanceAction::ResetIpv6 { .. } => (
+            MaintenanceAction::EnableIpv6 { .. } => (
                 "Verified IPv6 enabled on the selected network adapter",
                 json!({"ipv6_enabled": true}),
             ),
@@ -658,6 +648,7 @@ mod windows {
             row.ipv6_config.dhcp = Some(true);
             row.ipv6_config.managed = Some(true);
             row.ipv6_config.router_discovery = Some(true);
+            row.ipv6_config.trusted = true;
             let mut address = Ipv6AddressInfo::unknown("2001:da8::1".parse().unwrap());
             address.state = Ipv6AddressState::Deprecated;
             address.valid_lifetime = Ipv6Lifetime::Seconds(3600);
@@ -674,17 +665,23 @@ mod windows {
             let allowed =
                 |action, row: &NetworkInterface| adapter_allows(action, std::slice::from_ref(row));
             assert!(allowed(&slaac, &row));
+            assert!(row.ipv6_update().slaac_recommended);
             assert!(!allowed(&dhcp, &row));
             row.ipv6_config.dhcp = None;
             assert!(!allowed(&dhcp, &row));
             let mut empty = row.clone();
             empty.ipv6_details.clear();
-            assert!(allowed(&dhcp, &empty));
+            assert!(!allowed(&dhcp, &empty));
+            assert!(allowed(&slaac, &empty));
             empty.ipv6_config.managed = Some(false);
             assert!(!allowed(&dhcp, &empty));
+            row.ipv6_config.dhcp = Some(true);
             row.ipv6_details[0].prefix_origin = Ipv6Origin::Dhcp;
             assert!(allowed(&dhcp, &row));
             assert!(!allowed(&slaac, &row));
+            row.ipv6_config.dhcp = Some(false);
+            assert!(!allowed(&dhcp, &row));
+            row.ipv6_config.dhcp = Some(true);
             assert!(!adapter_allows(&dhcp, &[row.clone(), row.clone()]));
             row.ipv6_maintenance = Ipv6MaintenanceRole::HostOnly;
             assert!(!allowed(&dhcp, &row));
@@ -697,6 +694,8 @@ mod windows {
             row.index -= 1;
             row.id = "e47d5e9c-1234-4321-abcd-1234567890ac".into();
             assert!(!allowed(&enable, &row));
+            row.ipv6_config.trusted = false;
+            assert!(!allowed(&dhcp, &row));
         }
 
         #[tokio::test]
@@ -750,6 +749,16 @@ $dhcp.InterfaceIndex = 99
 Check-Methods @($dhcp,$ra) $false $true 26
 $config.RouterDiscovery = 'Disabled'
 Check-Methods @($ra) $false $false 27
+$config.RouterDiscovery = 'Enabled'
+$config.ManagedAddressConfiguration = 'Enabled'
+$invalid = $ra.Clone()
+$invalid.AddressState = 'Invalid'
+Check-Methods @($invalid) $true $false 29
+$expired = $ra.Clone()
+$expired.ValidLifetime = [TimeSpan]::Zero
+Check-Methods @($expired) $true $false 30
+$config.ManagedAddressConfiguration = 'Disabled'
+Check-Methods @($invalid) $false $true 31
 "#
             );
             assert_eq!(
@@ -775,7 +784,20 @@ Check-Methods @($ra) $false $false 27
             assert!(result.details.get("slaac_refresh_requested").is_none());
             let result = elevated_result(&refresh, 0).unwrap();
             assert_eq!(result.details["slaac_refresh_requested"], true);
+            assert_eq!(result.details["ipv6_binding_reset"], true);
             assert!(result.details.get("dhcpv6_renew_requested").is_none());
+            let reset = MaintenanceAction::ResetIpv6 {
+                interface: target.clone(),
+            };
+            let result = elevated_result(&reset, 0).unwrap();
+            assert_eq!(result.details["ipv6_binding_reset"], true);
+            assert!(result.details.get("ipv6_enabled").is_none());
+            assert!(result.message.contains("reset the IPv6 binding"));
+            let enable = MaintenanceAction::EnableIpv6 {
+                interface: target.clone(),
+            };
+            let result = elevated_result(&enable, 0).unwrap();
+            assert_eq!(result.details["ipv6_enabled"], true);
             let action = MaintenanceAction::RestartIpv6Adapter { interface: target };
             let result = elevated_result(&action, 0).unwrap();
             assert_eq!(result.details["adapter_restarted"], true);
