@@ -8,7 +8,9 @@
 
 桌面端可在六面板看板与 320 × 262 紧凑窗口之间切换。在「网络检测」中点击「浏览器」右侧的状态徽标，可查看本机代理与安全 DNS 配置。详见[桌面布局](docs/dev/UI-030-LAYOUT.md)。
 
-公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。桌面端可在连接页仅登录本次，也可验证并保存账户。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
+公开分发入口为 [GitHub Releases](https://github.com/KJH-x/bitnet/releases)。Windows、macOS 和支持 StatusNotifierItem 的 Linux 桌面可用 `--silent` 启动至托盘。
+
+桌面端可在连接页单次登录，也可验证并保存账号。开发分支的「登录校园网」窗口默认单次登录，在密码框按回车即可提交。要留存账号，请点「验证并保存」。删除已登录账号时，可勾选「登出账号并删除」。详见[登录与账号管理](docs/dev/FRONTENDS.md#登录与账号管理)。
 
 Windows 安装器提供两种模式：**为所有人安装**（随系统后台运行，Windows 登录前即可连网，推荐）和**仅为自己安装**（登录 Windows 后才能连网，适合公用电脑）。安装后可在「后台服务」页改用另一种形态；安装、升级与静默参数见 [安装与维护](docs/INSTALL.md)。
 
@@ -120,7 +122,7 @@ target/debug/bitnet-cli.exe --data-dir $env:BITNET_DATA_DIR stop
 - 安装维护与签名更新：[docs/dev/UPDATES.md](docs/dev/UPDATES.md)
 - 实现与验证状态：[docs/dev/STATUS.md](docs/dev/STATUS.md)
 - 平台与发行对照：[docs/dev/PLATFORM-PARITY.md](docs/dev/PLATFORM-PARITY.md)
-- 历史能力覆盖矩阵（2026-10-31 快照，已归档）：见 [docs/README.md 历史记录](docs/README.md#历史记录已移出仓库跟踪)（本机 `.local/docs-archive-20261230/FEATURE-MATRIX.md`）
+- 历史能力覆盖矩阵（2026-10-31 快照，已归档）：见 [docs/README.md 历史记录](docs/README.md#历史记录已移出仓库跟踪)（本机 `.local/archive/docs-archive-20261230/FEATURE-MATRIX.md`）
 - 依赖许可与来源：[docs/LICENSES.md](docs/LICENSES.md)
 
 代码采用 MIT 许可证。校园网客户端的上游跟进目标是 [BITERNET（bitoolkit/biternet）](https://github.com/bitoolkit/biternet)，原名 BitGateway，协议库现名 `biternet-client`。本项目的 SRUN 编解码移植自迁移前的 `bitgateway-client`，原始提交、版权和许可见 [gateway NOTICE](crates/bitnet-gateway/NOTICE)。`KJH-x/BIT-Connect` 与本地 netdiag 用作需求和设计参考。

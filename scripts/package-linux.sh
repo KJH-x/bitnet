@@ -84,7 +84,7 @@ if [ "$profile" = full ]; then
     if printf '%s\n' "$native" | grep -Eq '"lib(ssl|crypto)\.so\.3"'; then
         ssl_dep=', libssl3'
     fi
-    for copyright in "$bin/OPENSSL-COPYRIGHT.txt" "$root/.local/linux-openssl/OpenSSL-COPYRIGHT.txt" /usr/share/doc/libssl3/copyright /usr/share/doc/libssl3t64/copyright; do
+    for copyright in "$bin/OPENSSL-COPYRIGHT.txt" "$root/.local/tools/linux-openssl/OpenSSL-COPYRIGHT.txt" /usr/share/doc/libssl3/copyright /usr/share/doc/libssl3t64/copyright; do
         if [ -r "$copyright" ]; then set -- "$@" --extra-license "OpenSSL=$copyright"; break; fi
     done
     if [ -r /usr/share/common-licenses/Apache-2.0 ]; then

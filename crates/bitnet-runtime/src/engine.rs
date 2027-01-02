@@ -33,7 +33,9 @@ enum Vault {
 }
 #[derive(Clone, Copy)]
 enum AccountActivation<'a> {
-    Verify,
+    Verify {
+        allow_sign_out: bool,
+    },
     Switch {
         confirmed: bool,
     },
@@ -98,6 +100,9 @@ impl Engine {
         snapshot.capabilities.push("enable_automatic".into());
         snapshot.capabilities.push("verify_account".into());
         snapshot.capabilities.push("switch_account".into());
+        snapshot
+            .capabilities
+            .push("logout_and_delete_account".into());
         snapshot.capabilities.push("traffic_switch".into());
         snapshot.capabilities.push("login_once".into());
         snapshot.capabilities.push("network_permissions".into());
@@ -1024,6 +1029,24 @@ impl Engine {
             .ok_or_else(verification_network_changed)
     }
 
+    fn verification_gateway(&self) -> Result<GatewayClient, AppError> {
+        let mut config = self.snapshot.settings.gateway.clone();
+        config.timeout_secs = self
+            .snapshot
+            .settings
+            .request_timeout_secs
+            .min(VERIFICATION_STEP_TIMEOUT_SECS);
+        GatewayClient::new(config).map_err(|error| error.into_app_error())
+    }
+
+    fn verification_changes(&self) -> Option<watch::Receiver<u64>> {
+        let mut changes = self.network_changes.clone().filter(|_| !self.simulation);
+        if let Some(changes) = &mut changes {
+            changes.borrow_and_update();
+        }
+        changes
+    }
+
     async fn verification_status(
         &self,
         gateway: &GatewayClient,
@@ -1045,13 +1068,7 @@ impl Engine {
         GatewayClient::validate_credentials(&username, password.expose())
             .map_err(|error| error.into_app_error())?;
         let binding = self.verification_binding(expected_network, None).await?;
-        let mut config = self.snapshot.settings.gateway.clone();
-        config.timeout_secs = self
-            .snapshot
-            .settings
-            .request_timeout_secs
-            .min(VERIFICATION_STEP_TIMEOUT_SECS);
-        let gateway = GatewayClient::new(config).map_err(|error| error.into_app_error())?;
+        let gateway = self.verification_gateway()?;
         let current = self
             .verification_status(&gateway, &binding, &mut None)
             .await?;
@@ -1113,18 +1130,9 @@ impl Engine {
                 ));
             }
         };
-        let mut changes = self.network_changes.clone().filter(|_| !self.simulation);
-        if let Some(changes) = &mut changes {
-            changes.borrow_and_update();
-        }
+        let mut changes = self.verification_changes();
         let binding = self.verification_binding(expected_network, None).await?;
-        let mut config = self.snapshot.settings.gateway.clone();
-        config.timeout_secs = self
-            .snapshot
-            .settings
-            .request_timeout_secs
-            .min(VERIFICATION_STEP_TIMEOUT_SECS);
-        let gateway = GatewayClient::new(config).map_err(|error| error.into_app_error())?;
+        let gateway = self.verification_gateway()?;
         let original = self
             .verification_status(&gateway, &binding, &mut changes)
             .await?;
@@ -1136,6 +1144,22 @@ impl Engine {
         }
         self.verification_binding(expected_network, Some(&binding))
             .await?;
+        if matches!(
+            activation,
+            AccountActivation::Verify {
+                allow_sign_out: false
+            }
+        ) && original.auth == AuthState::Authenticated
+        {
+            // The first-use form showed an offline session. A sign-in since
+            // then must survive verification, even for the same username.
+            self.snapshot.session = original;
+            self.next_check = 0;
+            return Err(AppError::new(
+                ErrorCode::ConfirmationRequired,
+                "校园网已登录，已保留当前连接。请刷新后重试",
+            ));
+        }
         if let AccountActivation::Traffic {
             from,
             binding: expected,
@@ -1259,7 +1283,7 @@ impl Engine {
                     "未确认恢复原会话，自动认证已暂停"
                 };
                 let operation = match activation {
-                    AccountActivation::Verify => "账号验证失败，凭据未保存",
+                    AccountActivation::Verify { .. } => "账号验证失败，凭据未保存",
                     AccountActivation::Switch { .. } => "账号切换失败",
                     AccountActivation::Traffic { .. } => "流量自动切换失败",
                 };
@@ -1281,7 +1305,7 @@ impl Engine {
         self.snapshot.next_retry_at = None;
         self.next_check = 0;
         let save = match activation {
-            AccountActivation::Verify => self.save_verified_account(candidate),
+            AccountActivation::Verify { .. } => self.save_verified_account(candidate),
             AccountActivation::Switch { .. } | AccountActivation::Traffic { .. } => {
                 self.select_saved_account(&candidate.id)
             }
@@ -1297,7 +1321,7 @@ impl Engine {
         self.event(
             "login_success",
             match activation {
-                AccountActivation::Verify => "新凭据登录成功并已复核",
+                AccountActivation::Verify { .. } => "新凭据登录成功并已复核",
                 AccountActivation::Switch { .. } => "已切换账号并确认登录",
                 AccountActivation::Traffic { .. } => "网关用量达到阈值，已按顺序切换并确认登录",
             },
@@ -1325,6 +1349,23 @@ impl Engine {
         Ok(())
     }
 
+    async fn logout_bound_account(
+        &mut self,
+        gateway: &GatewayClient,
+        username: &str,
+        binding: &NetworkBinding,
+        changes: &mut Option<watch::Receiver<u64>>,
+    ) -> Result<(), AppError> {
+        if self.simulation {
+            self.logout_gateway().await?;
+        } else {
+            self.close_online_window();
+            self.snapshot.session =
+                observe_verification(gateway.logout(username, Some(binding)), changes).await?;
+        }
+        Ok(())
+    }
+
     async fn test_account_credentials(
         &mut self,
         gateway: &GatewayClient,
@@ -1333,17 +1374,16 @@ impl Engine {
         (expected_network, expected_binding): (&str, &NetworkBinding),
         changes: &mut Option<watch::Receiver<u64>>,
     ) -> Result<GatewaySession, AppError> {
-        if let Some(username) = original.username.as_deref() {
+        if let Some(username) = original
+            .username
+            .as_deref()
+            .filter(|_| original.auth == AuthState::Authenticated)
+        {
             let binding = self
                 .verification_binding(expected_network, Some(expected_binding))
                 .await?;
-            if self.simulation {
-                self.logout_gateway().await?;
-            } else {
-                self.close_online_window();
-                self.snapshot.session =
-                    observe_verification(gateway.logout(username, Some(&binding)), changes).await?;
-            }
+            self.logout_bound_account(gateway, username, &binding, changes)
+                .await?;
         }
         let binding = self
             .verification_binding(expected_network, Some(expected_binding))
@@ -1439,7 +1479,7 @@ impl Engine {
 
     fn save_verified_account(&mut self, candidate: AccountSecret) -> Result<(), AppError> {
         let id = candidate.id.clone();
-        self.detach_traffic_identity(&id, Some(&candidate.username))?;
+        self.detach_traffic_identity(&id, &candidate.username)?;
         let mut settings = self.snapshot.settings.clone();
         settings.selected_account = Some(id.clone());
         settings.blocked_accounts.retain(|blocked| blocked != &id);
@@ -1477,6 +1517,126 @@ impl Engine {
         self.event("account_saved", "验证成功的账号已安全保存", Some(&id), None);
         Ok(())
     }
+    fn check_account_revision(&self, scope: Scope, revision: u64) -> Result<(), AppError> {
+        if self.snapshot.scope != scope || self.snapshot.settings.revision != revision {
+            return Err(AppError::new(
+                ErrorCode::Busy,
+                "账号或后台设置已变化，请刷新后重新选择",
+            ));
+        }
+        Ok(())
+    }
+
+    fn pause_for_logout(&mut self) -> Result<(), AppError> {
+        // Persist intent BEFORE sending a potentially uncertain logout request.
+        let mut settings = self.snapshot.settings.clone();
+        settings.paused = true;
+        settings.revision = settings.revision.saturating_add(1);
+        persistence::write_settings(&self.paths.config_file, &settings)?;
+        self.snapshot.settings = settings;
+        self.snapshot.state = EngineState::Paused;
+        self.emit();
+        self.recovery_started = None;
+        Ok(())
+    }
+
+    fn delete_saved_account(&mut self, id: &str) -> Result<(), AppError> {
+        let accounts = self
+            .accounts
+            .iter()
+            .filter(|a| a.id != id)
+            .cloned()
+            .collect::<Vec<_>>();
+        // Commit credentials last so a settings write failure cannot delete them.
+        let mut settings = self.snapshot.settings.clone();
+        let detached = Self::remove_from_traffic_order(&mut settings, id);
+        if settings.selected_account.as_deref() == Some(id) {
+            settings.selected_account = None;
+        }
+        settings.revision = settings.revision.saturating_add(1);
+        persistence::write_settings(&self.paths.config_file, &settings)?;
+        if let Err(error) = self.save_accounts(&accounts) {
+            if persistence::write_settings(&self.paths.config_file, &self.snapshot.settings)
+                .is_err()
+            {
+                self.snapshot.settings = settings;
+            }
+            return Err(error);
+        }
+        self.snapshot.settings = settings;
+        self.accounts = accounts;
+        self.account_metadata();
+        if detached {
+            self.record_traffic_detachment(id);
+        }
+        Ok(())
+    }
+
+    async fn logout_and_delete_account(
+        &mut self,
+        id: &str,
+        username: &str,
+        expected_network: &str,
+    ) -> Result<(), AppError> {
+        if !self
+            .accounts
+            .iter()
+            .any(|a| a.id == id && a.username == username)
+        {
+            return Err(AppError::new(ErrorCode::Credentials, "保存的账号已不可用"));
+        }
+        let mut changes = self.verification_changes();
+        let previous = self.snapshot.active_binding.clone();
+        let binding = self
+            .verification_binding(expected_network, previous.as_ref())
+            .await?;
+        let gateway = self.verification_gateway()?;
+        // Selection and the cached session can both differ from the online account.
+        let current = self
+            .verification_status(&gateway, &binding, &mut changes)
+            .await?;
+        self.verification_binding(expected_network, Some(&binding))
+            .await?;
+        if changes
+            .as_ref()
+            .is_some_and(|changes| changes.has_changed().unwrap_or(true))
+        {
+            return Err(verification_network_changed());
+        }
+        if current.auth != AuthState::Authenticated || current.username.as_deref() != Some(username)
+        {
+            self.next_check = 0;
+            return Err(AppError::new(
+                ErrorCode::ConfirmationRequired,
+                "当前在线账号已变化，请刷新后重新确认",
+            ));
+        }
+        self.snapshot.session = current;
+        self.pause_for_logout()?;
+        self.next_check = 0;
+        self.logout_bound_account(&gateway, username, &binding, &mut changes)
+            .await?;
+        self.verification_binding(expected_network, Some(&binding))
+            .await?;
+        if changes
+            .as_ref()
+            .is_some_and(|changes| changes.has_changed().unwrap_or(true))
+        {
+            return Err(verification_network_changed());
+        }
+        if self.snapshot.session.auth != AuthState::Unauthenticated {
+            return Err(AppError::new(
+                ErrorCode::GatewayUnavailable,
+                "未能确认登出，已保留保存的账号",
+            ));
+        }
+        self.temporary_login = None;
+        self.event("logout", "手动注销；自动认证已持续暂停", None, None);
+        self.delete_saved_account(id)?;
+        self.event("account_deleted", "已登出并删除保存的账号", Some(id), None);
+        Ok(())
+    }
+
     pub async fn execute(
         &mut self,
         command: Command,
@@ -1821,12 +1981,7 @@ impl Engine {
                         SYSTEM_AUTHENTICATION_MESSAGE,
                     ));
                 }
-                // Persist intent BEFORE sending a potentially uncertain logout request.
-                self.snapshot.settings.paused = true;
-                self.persist()?;
-                self.snapshot.state = EngineState::Paused;
-                self.emit();
-                self.recovery_started = None;
+                self.pause_for_logout()?;
                 network?;
                 self.logout_gateway().await?;
                 self.snapshot.state = EngineState::Paused;
@@ -1853,7 +2008,7 @@ impl Engine {
                 if accounts.len() >= 32 {
                     return Err(AppError::new(ErrorCode::InvalidInput, "最多保存 32 个账号"));
                 }
-                self.detach_traffic_identity(&id, Some(&username))?;
+                self.detach_traffic_identity(&id, &username)?;
                 accounts.push(AccountSecret {
                     id: id.clone(),
                     username,
@@ -1882,6 +2037,7 @@ impl Engine {
                 username,
                 password,
                 expected_network,
+                allow_sign_out,
             } => {
                 self.activate_account(
                     AccountSecret {
@@ -1890,31 +2046,29 @@ impl Engine {
                         password,
                     },
                     &expected_network,
-                    AccountActivation::Verify,
+                    AccountActivation::Verify { allow_sign_out },
                 )
                 .await?;
             }
             Command::AccountDelete { id } => {
-                self.detach_traffic_identity(&id, None)?;
-                let accounts = self
-                    .accounts
-                    .iter()
-                    .filter(|a| a.id != id)
-                    .cloned()
-                    .collect::<Vec<_>>();
-                self.save_accounts(&accounts)?;
-                self.accounts = accounts;
-                if self.snapshot.settings.selected_account.as_ref() == Some(&id) {
-                    self.snapshot.settings.selected_account = None;
-                }
-                self.persist()?;
-                self.account_metadata();
+                self.delete_saved_account(&id)?;
                 self.event(
                     "account_deleted",
                     "已删除保存的账号；现有会话保持不变",
                     Some(&id),
                     None,
                 );
+            }
+            Command::LogoutAndDeleteAccount {
+                id,
+                expected_username,
+                expected_network,
+                expected_scope,
+                expected_revision,
+            } => {
+                self.check_account_revision(expected_scope, expected_revision)?;
+                self.logout_and_delete_account(&id, &expected_username, &expected_network)
+                    .await?;
             }
             Command::AccountSelect { id } => {
                 if !self.accounts.iter().any(|a| a.id == id) {
@@ -1939,14 +2093,7 @@ impl Engine {
                 expected_revision,
                 confirmed,
             } => {
-                if self.snapshot.scope != expected_scope
-                    || self.snapshot.settings.revision != expected_revision
-                {
-                    return Err(AppError::new(
-                        ErrorCode::Busy,
-                        "账号或后台设置已变化，请刷新后重新选择",
-                    ));
-                }
+                self.check_account_revision(expected_scope, expected_revision)?;
                 let candidate = self
                     .accounts
                     .iter()
@@ -2877,7 +3024,7 @@ pub async fn run(scope: Scope, simulation: bool) -> Result<(), AppError> {
                 if service::is_stopping() { break; }
                 let Some(envelope)=envelope else{break};
                 let request_id=envelope.request.request_id;
-                let verification=matches!(&envelope.request.command,Command::VerifyAccount{..}|Command::SwitchAccount{..});
+                let verification=matches!(&envelope.request.command,Command::VerifyAccount{..}|Command::SwitchAccount{..}|Command::LogoutAndDeleteAccount{..});
                 let fresh_credentials=verification || matches!(&envelope.request.command,Command::LoginOnce{..});
                 if fresh_credentials {
                     if envelope.answer.is_closed() {
@@ -3500,6 +3647,178 @@ mod tests {
         );
     }
 
+    fn logout_and_delete_demo(engine: &Engine) -> Command {
+        Command::LogoutAndDeleteAccount {
+            id: "demo".into(),
+            expected_username: "demo".into(),
+            expected_network: network_fingerprint(&engine.snapshot).unwrap(),
+            expected_scope: engine.snapshot.scope,
+            expected_revision: engine.snapshot.settings.revision,
+        }
+    }
+
+    #[tokio::test]
+    async fn logout_and_delete_only_removes_the_confirmed_account_and_persists_pause() {
+        let (mut e, paths) = traffic_fixture("logout-delete").await;
+        let revision = e.snapshot.settings.revision;
+        let cursor = e.history.as_ref().unwrap().last_insert_id();
+        assert!(e
+            .snapshot
+            .capabilities
+            .iter()
+            .any(|c| c == "logout_and_delete_account"));
+        e.execute(logout_and_delete_demo(&e), &owner())
+            .await
+            .unwrap();
+        assert_eq!(e.simulation_session.auth, AuthState::Unauthenticated);
+        assert_eq!(e.snapshot.session.auth, AuthState::Unauthenticated);
+        assert_eq!(e.snapshot.state, EngineState::Paused);
+        assert!(!e.snapshot.accounts.iter().any(|a| a.id == "demo"));
+        assert_eq!(e.accounts.len(), 2);
+        let persisted = persistence::read_settings(&paths.config_file).unwrap();
+        assert!(persisted.paused);
+        // One revision for the pause, one for removal and selection together.
+        assert_eq!(persisted.revision, revision + 2);
+        assert_eq!(persisted.selected_account, None);
+        assert_eq!(persisted.traffic_switch.unwrap().order, ["b", "c"]);
+        let events = e.history.as_ref().unwrap().since(cursor).unwrap();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == "traffic_switch")
+                .count(),
+            1
+        );
+        e.periodic_check(None).await.unwrap();
+        assert_eq!(e.simulation_session.auth, AuthState::Unauthenticated);
+    }
+
+    #[tokio::test]
+    async fn logout_and_delete_checks_the_live_gateway_even_with_an_online_snapshot() {
+        let (mut e, _) = traffic_fixture("logout-delete-changed").await;
+        let before = e.snapshot.settings.clone();
+        for (auth, username) in [
+            (AuthState::Authenticated, Some("student-b".into())),
+            (AuthState::Authenticated, None),
+            (AuthState::Unauthenticated, None),
+            (AuthState::Unknown, None),
+        ] {
+            e.simulation_session.auth = auth;
+            e.simulation_session.username = username;
+            let gateway = e.simulation_session.clone();
+            assert_eq!(e.snapshot.session.username.as_deref(), Some("demo"));
+            assert!(e
+                .execute(logout_and_delete_demo(&e), &owner())
+                .await
+                .is_err());
+            assert_eq!(e.simulation_session, gateway);
+            assert_eq!(e.snapshot.settings, before);
+            assert_eq!(e.accounts.len(), 3);
+        }
+        // The original delete-only choice must never target a gateway session.
+        e.simulation_session = e.snapshot.session.clone();
+        let gateway = e.simulation_session.clone();
+        e.execute(Command::AccountDelete { id: "demo".into() }, &owner())
+            .await
+            .unwrap();
+        assert_eq!(e.simulation_session, gateway);
+        assert!(!e.snapshot.settings.paused);
+        assert_eq!(e.accounts.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn logout_and_delete_rolls_back_selection_and_traffic_order_on_vault_failure() {
+        let (mut e, paths) = traffic_fixture("delete-vault-failure").await;
+        let mut expected = e.snapshot.settings.clone();
+        let cursor = e.history.as_ref().unwrap().last_insert_id();
+        // Reject reopening the vault before touching a real credential store.
+        // The settings file remains writable for the staged change and rollback.
+        e.vault = None;
+        e.paths.data_dir.clear();
+        for logout in [false, true] {
+            let command = if logout {
+                expected.paused = true;
+                expected.revision += 1;
+                logout_and_delete_demo(&e)
+            } else {
+                Command::AccountDelete { id: "demo".into() }
+            };
+            let error = e.execute(command, &owner()).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::InvalidInput);
+            assert_eq!(e.snapshot.settings, expected);
+            assert_eq!(
+                persistence::read_settings(&paths.config_file).unwrap(),
+                expected
+            );
+            assert_eq!(e.accounts.len(), 3);
+            assert_eq!(e.snapshot.accounts[0].id, "demo");
+        }
+        assert_eq!(e.simulation_session.auth, AuthState::Unauthenticated);
+        let events = e.history.as_ref().unwrap().since(cursor).unwrap();
+        assert!(events.iter().any(|event| event.kind == "logout"));
+        assert!(!events
+            .iter()
+            .any(|event| matches!(event.kind.as_str(), "traffic_switch" | "account_deleted")));
+    }
+
+    #[tokio::test]
+    async fn logout_and_delete_preserves_credentials_if_selection_cannot_be_saved() {
+        let (mut e, paths) = isolated("delete-write-failure");
+        e.snapshot.settings.selected_account = Some("demo".into());
+        e.paths.config_file = paths.data_dir;
+        assert!(e.delete_saved_account("demo").is_err());
+        assert_eq!(
+            e.snapshot.settings.selected_account.as_deref(),
+            Some("demo")
+        );
+        assert_eq!(e.accounts[0].id, "demo");
+        assert_eq!(e.snapshot.accounts[0].id, "demo");
+    }
+
+    #[tokio::test]
+    async fn logout_and_delete_rejects_stale_or_unauthorized_requests_before_logout() {
+        let (mut e, paths) = traffic_fixture("logout-delete-stale").await;
+        let before = e.snapshot.settings.clone();
+        let network = network_fingerprint(&e.snapshot).unwrap();
+        let rev = before.revision;
+        for (id, username, fingerprint, expected_scope, expected_revision) in [
+            ("b", "demo", &network[..], Scope::User, rev),
+            ("demo", "student-b", &network[..], Scope::User, rev),
+            ("demo", "demo", "stale", Scope::User, rev),
+            ("demo", "demo", &network[..], Scope::System, rev),
+            ("demo", "demo", &network[..], Scope::User, rev + 1),
+        ] {
+            let command = Command::LogoutAndDeleteAccount {
+                id: id.into(),
+                expected_username: username.into(),
+                expected_network: fingerprint.into(),
+                expected_scope,
+                expected_revision,
+            };
+            assert!(e.execute(command, &owner()).await.is_err());
+        }
+        let stranger = Caller {
+            owner: false,
+            administrator: false,
+        };
+        assert_eq!(
+            e.execute(logout_and_delete_demo(&e), &stranger)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        // Failing to persist the pause must leave both session and credentials intact.
+        e.paths.config_file = paths.data_dir;
+        assert!(e
+            .execute(logout_and_delete_demo(&e), &owner())
+            .await
+            .is_err());
+        assert_eq!(e.simulation_session.username.as_deref(), Some("demo"));
+        assert_eq!(e.snapshot.settings, before);
+        assert_eq!(e.accounts.len(), 3);
+    }
+
     fn saved_switch(engine: &Engine, id: &str, confirmed: bool) -> Command {
         Command::SwitchAccount {
             id: id.into(),
@@ -3800,6 +4119,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn offline_verification_preserves_a_session_started_after_the_form_was_shown() {
+        let (mut engine, _) = isolated("verify-offline-race");
+        engine.check(false).await.unwrap();
+        assert_eq!(engine.snapshot.session.auth, AuthState::Unauthenticated);
+        let settings = engine.snapshot.settings.clone();
+        let accounts = engine.accounts.len();
+        let verify = Command::VerifyAccount {
+            id: "new".into(),
+            username: "new-user".into(),
+            password: Secret::new("good"),
+            expected_network: network_fingerprint(&engine.snapshot).unwrap(),
+            allow_sign_out: false,
+        };
+        for username in ["other-user", "new-user"] {
+            let active = GatewaySession {
+                auth: AuthState::Authenticated,
+                username: Some(username.into()),
+                online_seconds: Some(1234),
+                ..GatewaySession::default()
+            };
+            engine.simulation_session = active.clone();
+            let error = engine.execute(verify.clone(), &owner()).await.unwrap_err();
+            assert_eq!(error.code, ErrorCode::ConfirmationRequired);
+            assert!(error.message.contains("刷新"));
+            assert_eq!(engine.simulation_session, active);
+            assert_eq!(engine.snapshot.session, active);
+            assert!(!engine.snapshot.verification_hold);
+            assert_eq!(engine.snapshot.settings, settings);
+            assert_eq!(engine.accounts.len(), accounts);
+        }
+        engine.simulation_session = GatewaySession {
+            auth: AuthState::Unauthenticated,
+            ..GatewaySession::default()
+        };
+        engine.execute(verify, &owner()).await.unwrap();
+        assert_eq!(
+            engine.snapshot.settings.selected_account.as_deref(),
+            Some("new")
+        );
+        assert_eq!(engine.accounts.len(), accounts + 1);
+    }
+
+    #[tokio::test]
     async fn account_verification_saves_only_after_a_fresh_login() {
         let (mut engine, paths) = isolated("verify-account");
         engine
@@ -3814,6 +4176,7 @@ mod tests {
             username: "new-user".into(),
             password: Secret::new(password),
             expected_network,
+            allow_sign_out: true,
         };
 
         let stale = engine
@@ -3869,6 +4232,7 @@ mod tests {
                     username: "candidate".into(),
                     password: Secret::new("wrong"),
                     expected_network,
+                    allow_sign_out: true,
                 },
                 &owner(),
             )

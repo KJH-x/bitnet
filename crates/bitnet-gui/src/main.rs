@@ -412,19 +412,17 @@ const CURRENT_ACCOUNT_DELETE_DELAY: Duration = Duration::from_secs(5);
 #[derive(Clone)]
 enum Confirmation {
     LoginOnce,
-    TemporaryLogin {
-        expected_network: String,
-        username: String,
-    },
     EnableAutomatic {
         expected_network: String,
     },
     SwitchAccount(SavedAccountTarget),
     Logout,
     ForceLogin,
+    DisableTraffic,
     DeleteAccount {
         id: String,
         unlock_at: Option<Instant>,
+        logout: Option<SavedAccountTarget>,
     },
     DeleteRule(String),
     DeleteProfile(String),
@@ -449,7 +447,7 @@ struct NetworkPrompt {
     label: String,
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq)]
 struct SavedAccountTarget {
     id: String,
     username: String,
@@ -469,8 +467,15 @@ impl SavedAccountTarget {
             return None;
         }
         let account = snapshot.accounts.iter().find(|account| account.id == id)?;
-        account.has_password.then_some(Self {
-            id: id.to_owned(),
+        if !account.has_password {
+            return None;
+        }
+        Self::bind(snapshot, account)
+    }
+
+    fn bind(snapshot: &Snapshot, account: &bitnet_core::AccountInfo) -> Option<Self> {
+        Some(Self {
+            id: account.id.clone(),
             username: account.username.clone(),
             network: confirmation_target(snapshot)?.0,
             scope: snapshot.scope,
@@ -479,12 +484,7 @@ impl SavedAccountTarget {
     }
 
     fn matches(&self, snapshot: &Snapshot) -> bool {
-        Self::capture(snapshot, &self.id).is_some_and(|current| {
-            current.network == self.network
-                && current.scope == self.scope
-                && current.revision == self.revision
-                && current.username == self.username
-        })
+        Self::capture(snapshot, &self.id).as_ref() == Some(self)
     }
 }
 
@@ -624,6 +624,7 @@ enum Message {
     Completed(u64, Result<ReplyData, AppError>),
     MaintenanceCompleted(Result<MaintenanceResult, AppError>, Option<bool>),
     AccountDeleteReady,
+    LogoutOnDelete(Option<SavedAccountTarget>),
     Navigate(Page),
     ServiceObserved(Scope, bitnet_core::ServiceStatus),
     AutostartRefreshed(Result<(), AppError>),
@@ -649,7 +650,7 @@ enum Message {
     HealthEntryRemoved(usize),
     SaveHealthEditor,
     CancelHealthEditor,
-    ToggleAlternateAdapters,
+    ToggleAlternateAdapters(usize),
     NetworkBack,
     NetworkPage(usize),
     BeginRule,
@@ -662,7 +663,6 @@ enum Message {
     Confirm,
     Cancel,
     Escape,
-    KeyboardEnter,
     MoveFocus(bool),
     DismissNotice,
     Refresh,
@@ -671,10 +671,16 @@ enum Message {
     AccountAdd,
     AccountPage(usize),
     AccountCancel,
-    AccountSave(String),
+    AccountSave {
+        expected_network: String,
+        allow_sign_out: bool,
+    },
     SwitchAccount(SavedAccountTarget),
     OpenQuickLogin,
-    TemporaryLogin,
+    TemporaryLogin {
+        expected_network: String,
+        username: String,
+    },
     RuleNameChanged(String),
     ProfileNameChanged(String),
     ProfileSave,
@@ -944,6 +950,7 @@ struct App {
     deferred_scope: Option<Scope>,
     commit_scope: fn(Scope) -> Result<bool, AppError>,
     network_offset: usize,
+    primary_adapter_offset: usize,
     notice: Option<(bool, String)>,
     notice_until: Option<Instant>,
     connection_error: Option<AppError>,
@@ -1042,6 +1049,7 @@ impl App {
             deferred_scope: None,
             commit_scope: Self::commit_scope_change,
             network_offset: 0,
+            primary_adapter_offset: 0,
             notice: None,
             notice_until: None,
             connection_error: None,
@@ -1179,8 +1187,13 @@ impl App {
         }
         Some(Secret::new(std::mem::take(&mut draft.password)))
     }
-    fn prepare_login(&mut self, confirmed_network: Option<String>) -> Task<Message> {
-        let temporary = confirmed_network.is_none();
+    fn prepare_login(
+        &mut self,
+        expected_network: String,
+        temporary_username: Option<String>,
+        allow_sign_out: bool,
+    ) -> Task<Message> {
+        let temporary = temporary_username.is_some();
         if multiline(&self.login_draft().password) || multiline(&self.login_draft().username) {
             return Task::none();
         }
@@ -1191,7 +1204,8 @@ impl App {
         {
             return Task::none();
         }
-        let username = self.login_draft().username.trim().to_owned();
+        let username =
+            temporary_username.unwrap_or_else(|| self.login_draft().username.trim().to_owned());
         if username.is_empty() || self.login_draft().password.is_empty() {
             self.show_notice(
                 true,
@@ -1215,6 +1229,10 @@ impl App {
                 )
                 .into(),
             );
+            return Task::none();
+        }
+        if !temporary && !allow_sign_out && snapshot.session.auth == AuthState::Authenticated {
+            self.verification_session_changed();
             return Task::none();
         }
         let capability = if temporary {
@@ -1244,30 +1262,18 @@ impl App {
             );
             return Task::none();
         }
-        let Some((expected_network, _)) = confirmation_target(snapshot) else {
-            self.show_notice(
-                true,
-                self.t(
-                    "请先连接校园网，或在「网络」中选择网卡。",
-                    "Connect to the campus network or choose an adapter under Network.",
-                )
-                .into(),
-            );
-            return Task::none();
-        };
         self.clear_notice();
         self.password_revealed_until = None;
-        if temporary {
-            self.confirmation = Some(Confirmation::TemporaryLogin {
-                expected_network,
-                username,
-            });
-            return Task::none();
-        }
-        let expected_network = confirmed_network.expect("account save supplies a network");
         let Some(password) = self.take_confirmed_password(&username, &expected_network) else {
             return Task::none();
         };
+        if temporary {
+            return self.execute(Command::LoginOnce {
+                username,
+                password,
+                expected_network,
+            });
+        }
         let id = self
             .login_draft()
             .id
@@ -1278,7 +1284,18 @@ impl App {
             username,
             password,
             expected_network,
+            allow_sign_out,
         })
+    }
+    fn verification_session_changed(&mut self) {
+        self.show_notice(
+            true,
+            self.t(
+                "校园网已登录，已保留当前连接。请刷新后重试",
+                "A session is now active. It was kept online. Refresh and try again.",
+            )
+            .into(),
+        );
     }
     fn switch_saved_account(
         &mut self,
@@ -1389,12 +1406,6 @@ impl App {
                 } if modifiers.is_empty() || modifiers == iced::keyboard::Modifiers::SHIFT => {
                     Some(Message::MoveFocus(modifiers.shift()))
                 }
-                iced::keyboard::Event::KeyPressed {
-                    key: iced::keyboard::Key::Named(iced::keyboard::key::Named::Enter),
-                    modifiers,
-                    repeat: false,
-                    ..
-                } if modifiers.is_empty() => Some(Message::KeyboardEnter),
                 _ => None,
             }),
         ])
@@ -1525,6 +1536,13 @@ impl App {
             self.log_size = None;
         }
         let target = confirmation_target(&snapshot);
+        if let Some(draft) = &mut self.quick_login {
+            let old = self.snapshot.as_ref().and_then(confirmation_target);
+            if old.as_ref().map(|(fp, _)| fp) != target.as_ref().map(|(fp, _)| fp) {
+                draft.password.zeroize();
+                self.password_revealed_until = None;
+            }
+        }
         if let Some((fingerprint, _)) = &target {
             if self
                 .skipped_network
@@ -1637,6 +1655,7 @@ impl App {
         self.network_section = NetworkSection::Adapters;
         self.health_detail = None;
         self.network_offset = 0;
+        self.primary_adapter_offset = 0;
         self.settings_actions.reset_scope();
         self.version_clicks = None;
         self.traffic_pending = false;
@@ -1962,6 +1981,25 @@ impl App {
         }
     }
 
+    fn logout_target(&self, id: &str) -> Option<SavedAccountTarget> {
+        let s = self.snapshot.as_ref()?;
+        if !self.snapshot_current
+            || s.session.auth != AuthState::Authenticated
+            || bitnet_runtime::engine::uses_system_authentication(s)
+            || !s
+                .capabilities
+                .iter()
+                .any(|c| c == "logout_and_delete_account")
+        {
+            return None;
+        }
+        let account = s
+            .accounts
+            .iter()
+            .find(|a| a.id == id && s.session.username.as_ref() == Some(&a.username))?;
+        SavedAccountTarget::bind(s, account)
+    }
+
     fn is_current_account(&self, id: &str) -> bool {
         self.snapshot.as_ref().is_some_and(|s| {
             s.settings.selected_account.as_deref() == Some(id)
@@ -2194,6 +2232,19 @@ impl App {
                     }
                 }
                 Task::none()
+            }
+            Message::TrafficSave(false)
+                if self.traffic_editor.as_ref().is_some_and(|editor| {
+                    self.snapshot.as_ref().is_some_and(|s| {
+                        editor.current(s)
+                            && s.settings
+                                .traffic_switch
+                                .as_ref()
+                                .is_some_and(|r| !r.order.is_empty())
+                    })
+                }) =>
+            {
+                self.update(Message::Ask(Confirmation::DisableTraffic))
             }
             Message::TrafficSave(enable) => self.save_traffic(enable),
             Message::CopyVersions => {
@@ -2574,6 +2625,12 @@ impl App {
                         }
                         self.show_notice(false, message);
                     }
+                    Err(error)
+                        if credential_request == Some(CredentialRequest::VerifyQuickLogin)
+                            && error.code == ErrorCode::ConfirmationRequired =>
+                    {
+                        self.verification_session_changed();
+                    }
                     Err(error) if credential_request.is_some() => {
                         self.show_notice(true, error.message)
                     }
@@ -2744,6 +2801,7 @@ impl App {
                     self.page = page;
                     self.network_section = NetworkSection::Adapters;
                     self.network_offset = 0;
+                    self.primary_adapter_offset = 0;
                     Task::none()
                 }
                 Page::Statistics => {
@@ -2915,7 +2973,7 @@ impl App {
             }
             Message::Ask(mut confirmation) => {
                 let mut ready = Task::none();
-                if let Confirmation::DeleteAccount { id, unlock_at } = &mut confirmation {
+                if let Confirmation::DeleteAccount { id, unlock_at, .. } = &mut confirmation {
                     if self.is_current_account(id) {
                         let deadline = Instant::now() + CURRENT_ACCOUNT_DELETE_DELAY;
                         *unlock_at = Some(deadline);
@@ -2929,6 +2987,12 @@ impl App {
                 Task::batch([self.open_window(), ready])
             }
             Message::AccountDeleteReady => Task::none(),
+            Message::LogoutOnDelete(target) => {
+                if let Some(Confirmation::DeleteAccount { logout, .. }) = &mut self.confirmation {
+                    *logout = target;
+                }
+                Task::none()
+            }
             Message::Confirm
                 if self
                     .confirmation
@@ -2938,21 +3002,6 @@ impl App {
                 Task::none()
             }
             Message::Confirm => match self.confirmation.take() {
-                Some(Confirmation::TemporaryLogin {
-                    expected_network,
-                    username,
-                    ..
-                }) => {
-                    let Some(password) = self.take_confirmed_password(&username, &expected_network)
-                    else {
-                        return Task::none();
-                    };
-                    self.execute(Command::LoginOnce {
-                        username,
-                        password,
-                        expected_network,
-                    })
-                }
                 Some(Confirmation::EnableAutomatic {
                     expected_network, ..
                 }) => {
@@ -2973,13 +3022,40 @@ impl App {
                     force: true,
                     confirmed: true,
                 }),
+                Some(Confirmation::DisableTraffic) => self.save_traffic(false),
+                Some(Confirmation::DeleteAccount {
+                    id,
+                    logout: Some(target),
+                    ..
+                }) => {
+                    if self.logout_target(&id).as_ref() != Some(&target) {
+                        self.show_notice(
+                            true,
+                            self.t(
+                                "账号或网络已变化，请刷新后重新选择",
+                                "The account or network changed. Refresh and choose again.",
+                            )
+                            .into(),
+                        );
+                        return Task::none();
+                    }
+                    self.execute(Command::LogoutAndDeleteAccount {
+                        id,
+                        expected_username: target.username,
+                        expected_network: target.network,
+                        expected_scope: target.scope,
+                        expected_revision: target.revision,
+                    })
+                }
                 Some(Confirmation::DeleteAccount {
                     id,
                     unlock_at: None,
+                    ..
                 }) if self.is_current_account(&id) => {
                     self.update(Message::Ask(Confirmation::DeleteAccount {
                         id,
                         unlock_at: None,
+                        logout: None,
                     }))
                 }
                 Some(Confirmation::DeleteAccount { id, .. }) => {
@@ -3073,13 +3149,6 @@ impl App {
                     _ => Task::none(),
                 }
             }
-            Message::KeyboardEnter => {
-                if matches!(self.confirmation, Some(Confirmation::TemporaryLogin { .. })) {
-                    self.update(Message::Confirm)
-                } else {
-                    Task::none()
-                }
-            }
             Message::MoveFocus(previous) => {
                 if previous {
                     iced::widget::operation::focus_previous()
@@ -3156,8 +3225,14 @@ impl App {
                 self.quick_login = Some(AccountDraft::default());
                 iced::widget::operation::focus("quick-login-username")
             }
-            Message::TemporaryLogin => self.prepare_login(None),
-            Message::AccountSave(fingerprint) => self.prepare_login(Some(fingerprint)),
+            Message::TemporaryLogin {
+                expected_network,
+                username,
+            } => self.prepare_login(expected_network, Some(username), false),
+            Message::AccountSave {
+                expected_network,
+                allow_sign_out,
+            } => self.prepare_login(expected_network, None, allow_sign_out),
             Message::SwitchAccount(target) => self.switch_saved_account(target, false),
             Message::LanguageChanged(language) => {
                 self.set_language(language);
@@ -3430,8 +3505,8 @@ impl App {
                 self.clear_notice();
                 Task::none()
             }
-            Message::ToggleAlternateAdapters => {
-                self.alternate_adapters = !self.alternate_adapters;
+            Message::ToggleAlternateAdapters(capacity) => {
+                self.toggle_alternate_adapters(capacity);
                 if !preview_only()
                     && !cfg!(test)
                     && gui_preferences::save_alternate_adapters(self.alternate_adapters).is_err()
@@ -3442,7 +3517,6 @@ impl App {
                             .into(),
                     );
                 }
-                self.network_offset = 0;
                 Task::none()
             }
             Message::NetworkBack => {
@@ -3496,6 +3570,7 @@ impl App {
                     .and_then(|interface| interface.ssid.clone());
                 self.draft.settings.interface_id = selected.map(|interface| interface.id.clone());
                 self.network_offset = 0;
+                self.primary_adapter_offset = 0;
                 self.mark_settings_dirty();
                 self.save_settings()
             }
@@ -3952,6 +4027,7 @@ mod tests {
             alternate_adapters: false,
             network_section: NetworkSection::Adapters,
             network_offset: 0,
+            primary_adapter_offset: 0,
             health_detail: None,
             browser_detection_open: false,
             version_clicks: None,
@@ -4134,7 +4210,18 @@ mod tests {
         assert!(!app.busy);
         let _ = app.update(Message::TrafficOpen(false));
         let _ = app.update(Message::TrafficOpen(true));
+        let _ = app.update(Message::TrafficLimit("610".into()));
         let _ = app.update(Message::TrafficSave(false));
+        assert!(matches!(
+            app.confirmation,
+            Some(Confirmation::DisableTraffic)
+        ));
+        assert!(!app.traffic_pending && !app.busy);
+        let _ = app.update(Message::Escape);
+        assert!(app.confirmation.is_none());
+        assert_eq!(app.traffic_editor.as_ref().unwrap().limit, "610");
+        let _ = app.update(Message::TrafficSave(false));
+        let _ = app.update(Message::Confirm);
         assert!(app.traffic_pending);
         let mut reply = app.snapshot.clone().unwrap();
         reply.settings.traffic_switch = None;
@@ -4440,7 +4527,10 @@ mod tests {
         app.account.password = "incorrect".into();
 
         let (fingerprint, _) = confirmation_target(app.snapshot.as_ref().unwrap()).unwrap();
-        let _ = app.update(Message::AccountSave(fingerprint));
+        let _ = app.update(Message::AccountSave {
+            expected_network: fingerprint,
+            allow_sign_out: true,
+        });
         assert!(app.confirmation.is_none());
         assert!(app.account_editing);
         assert!(app.busy);
@@ -4486,33 +4576,38 @@ mod tests {
         let _ = app.update(Message::AccountAdd);
         app.account.username = "fixture-user".into();
         app.account.password = "fixture-password".into();
-        let _ = app.update(Message::AccountSave(previous));
+        let _ = app.update(Message::AccountSave {
+            expected_network: previous,
+            allow_sign_out: true,
+        });
         assert!(!app.busy);
         assert!(app.account.password.is_empty());
         assert!(app.notice.as_ref().is_some_and(|(error, _)| *error));
     }
     #[test]
-    fn quick_login_uses_explicit_consent_without_changing_account_draft() {
+    fn quick_login_submits_once_without_saving_or_changing_account_draft() {
         let mut app = login_fixture();
+        let expected_network = confirmation_target(app.snapshot.as_ref().unwrap())
+            .unwrap()
+            .0;
         app.account.username = "saved-draft".into();
         app.account.password = "draft-secret".into();
         let _ = app.update(Message::OpenQuickLogin);
         let _ = app.update(Message::UsernameChanged("one-time".into()));
         let _ = app.update(Message::PasswordChanged("one-time-secret".into()));
-        let _ = app.update(Message::TemporaryLogin);
-        assert!(matches!(
-            app.confirmation,
-            Some(Confirmation::TemporaryLogin { .. })
-        ));
-        assert!(!app.busy);
-
-        let _ = app.update(Message::Escape);
-        assert!(app.quick_login.is_some());
-        assert!(!app.busy);
-        let _ = app.update(Message::TemporaryLogin);
-        let _ = app.update(Message::KeyboardEnter);
+        let submit = Message::TemporaryLogin {
+            expected_network,
+            username: "one-time".into(),
+        };
+        let _ = app.update(submit.clone());
+        assert!(app.confirmation.is_none());
+        assert!(app.busy);
+        let epoch = app.request_epoch;
+        let _ = app.update(submit);
+        assert_eq!(epoch, app.request_epoch);
         assert!(app.credential_request == Some(CredentialRequest::TemporaryLogin));
         assert!(app.quick_login.as_ref().unwrap().password.is_empty());
+        assert!(app.pending_account_settings.is_none());
         let _ = app.update(Message::Completed(
             app.request_epoch,
             Ok(ReplyData::Snapshot(Box::new(Snapshot::new(Scope::User)))),
@@ -4520,6 +4615,52 @@ mod tests {
         assert!(app.quick_login.is_none());
         assert_eq!(app.account.username, "saved-draft");
         assert_eq!(app.account.password, "draft-secret");
+    }
+    #[test]
+    fn quick_login_password_is_bound_to_the_network_where_it_was_entered() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::OpenQuickLogin);
+        let _ = app.update(Message::UsernameChanged("fixture-user".into()));
+        let _ = app.update(Message::PasswordChanged("fixture-secret".into()));
+        let mut snapshot = app.snapshot.clone().unwrap();
+        app.apply_snapshot(snapshot.clone());
+        assert!(!app.login_draft().password.is_empty());
+        app.password_revealed_until = Some(Instant::now() + Duration::from_secs(2));
+        snapshot.interfaces[0].gateway = Some(std::net::Ipv4Addr::new(10, 1, 2, 254));
+        app.apply_snapshot(snapshot.clone());
+        assert_eq!(app.login_draft().username, "fixture-user");
+        assert!(app.login_draft().password.is_empty() && app.password_revealed_until.is_none());
+        let _ = app.update(Message::PasswordChanged("new-secret".into()));
+        snapshot.active_binding = None;
+        app.apply_snapshot(snapshot);
+        assert!(app.login_draft().password.is_empty());
+    }
+
+    #[test]
+    fn quick_login_rejects_a_changed_username_or_network() {
+        let mut app = login_fixture();
+        let _ = app.update(Message::OpenQuickLogin);
+        let _ = app.update(Message::UsernameChanged("first".into()));
+        let _ = app.update(Message::PasswordChanged("one-time-secret".into()));
+        let submit = Message::TemporaryLogin {
+            expected_network: confirmation_target(app.snapshot.as_ref().unwrap())
+                .unwrap()
+                .0,
+            username: "first".into(),
+        };
+        let _ = app.update(Message::UsernameChanged("second".into()));
+        let _ = app.update(submit.clone());
+        assert!(!app.busy);
+        assert!(app.credential_request.is_none());
+
+        let _ = app.update(Message::UsernameChanged("first".into()));
+        app.snapshot.as_mut().unwrap().interfaces[0].gateway =
+            Some(std::net::Ipv4Addr::new(10, 1, 2, 254));
+        let _ = app.update(submit);
+        assert!(!app.busy);
+        assert!(app.credential_request.is_none());
+        assert!(app.quick_login.as_ref().unwrap().password.is_empty());
+        assert!(app.notice.as_ref().is_some_and(|(error, _)| *error));
     }
     #[test]
     fn queued_settings_report_each_acknowledged_change() {
@@ -4555,6 +4696,68 @@ mod tests {
     }
 
     #[test]
+    fn logout_on_delete_requires_the_same_live_account_and_network() {
+        let mut app = login_fixture();
+        let s = app.snapshot.as_mut().unwrap();
+        s.capabilities.push("logout_and_delete_account".into());
+        s.settings.selected_account = Some("chosen".into());
+        s.session.auth = AuthState::Authenticated;
+        s.session.username = Some("signed-in".into());
+        for id in ["chosen", "signed-in"] {
+            s.accounts.push(AccountInfo {
+                id: id.into(),
+                username: id.into(),
+                has_password: true,
+            });
+        }
+        assert!(app.logout_target("chosen").is_none());
+        assert!(app.logout_target("signed-in").is_some());
+        let ask = || {
+            Message::Ask(Confirmation::DeleteAccount {
+                id: "signed-in".into(),
+                unlock_at: None,
+                logout: None,
+            })
+        };
+        let _ = app.update(ask());
+        assert!(matches!(
+            app.confirmation,
+            Some(Confirmation::DeleteAccount { logout: None, .. })
+        ));
+        // A refresh can win the race with delivery of the checkbox event.
+        let consent = Message::LogoutOnDelete(app.logout_target("signed-in"));
+        app.snapshot.as_mut().unwrap().settings.revision += 1;
+        let _ = app.update(consent);
+        let _ = app.update(Message::Confirm);
+        assert!(!app.busy && app.confirmation.as_ref().unwrap().is_locked());
+        let Some(Confirmation::DeleteAccount {
+            unlock_at,
+            logout: Some(_),
+            ..
+        }) = &mut app.confirmation
+        else {
+            panic!("missing logout consent");
+        };
+        *unlock_at = Some(Instant::now());
+        let _ = app.update(Message::Confirm);
+        assert!(!app.busy && app.notice.as_ref().unwrap().0);
+        let _ = app.update(ask());
+        let _ = app.update(Message::LogoutOnDelete(app.logout_target("signed-in")));
+        let _ = app.update(Message::LogoutOnDelete(None));
+        assert!(matches!(
+            app.confirmation,
+            Some(Confirmation::DeleteAccount { logout: None, .. })
+        ));
+        let _ = app.update(Message::LogoutOnDelete(app.logout_target("signed-in")));
+        let Some(Confirmation::DeleteAccount { unlock_at, .. }) = &mut app.confirmation else {
+            unreachable!()
+        };
+        *unlock_at = Some(Instant::now());
+        let _ = app.update(Message::Confirm);
+        assert!(app.busy && app.confirmation.is_none());
+    }
+
+    #[test]
     fn only_current_account_is_locked_before_deletion() {
         let mut app = fixture();
         app.snapshot.as_mut().unwrap().settings.selected_account = Some("current".into());
@@ -4562,6 +4765,7 @@ mod tests {
             Message::Ask(Confirmation::DeleteAccount {
                 id: id.into(),
                 unlock_at: None,
+                logout: None,
             })
         };
         let _ = app.update(ask("other"));

@@ -9,7 +9,7 @@
 | 当前状态单一入口 | [实现与验收状态](dev/STATUS.md)（已发布 / 开发分支已提交 / 工作区未提交 / 计划未实施 / 历史） |
 | 已发布基线 | [v0.3.7 已发布基线与功能](dev/STATUS.md#v037-已发布基线与功能) |
 | 开发分支已提交 | [开发分支（基线 019a433）](dev/STATUS.md#开发分支基线-019a433)；[账号接替规则](dev/FRONTENDS.md#按网关用量自动切换账号)、[便捷模式](INSTALL.md#windows-便捷模式) |
-| 开发分支更新（未发版） | [开发分支更新 · 2026-12-30](dev/STATUS.md#开发分支更新--2026-12-30)；本地记录见 `.local/REVISIONS.md`、`.local/IPV6-POLICY-UNIFY-20261230.md`、`.local/TITLE-CASE-METADATA-20261230.md` |
+| 开发分支更新（未发版） | [开发分支更新 · 2026-12-30](dev/STATUS.md#开发分支更新--2026-12-30)；本地记录见 `.local/REVISIONS.md`、`.local/ipv6-policy-20261230/IPV6-POLICY-UNIFY-20261230.md`、`.local/title-case-20261230/TITLE-CASE-METADATA-20261230.md` |
 | 计划未实施 | [三平台加密诊断包](dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md) |
 | 本地 Owner 功能文档 | `C:\Users\NSLC\Downloads\htmls\BitNet-DevDoc\index.html`（网页主入口 `index.html`；仓库外本地未跟踪） |
 
@@ -50,17 +50,17 @@ Windows 的[便捷模式](INSTALL.md#windows-便捷模式)列出单文件版、S
 | 路径 | 用途 |
 | --- | --- |
 | `.local/REVISIONS.md` | 当前要求清单与修订记录（含未提交改动勾选状态） |
-| `.local/IPV6-POLICY-UNIFY-20261230.md` | IPv6 策略统一决策、验证与待验项 |
-| `.local/TITLE-CASE-METADATA-20261230.md` | 软件元数据 Title Case 问题登记与处理 |
+| `.local/ipv6-policy-20261230/IPV6-POLICY-UNIFY-20261230.md` | IPv6 策略统一决策、验证与待验项 |
+| `.local/title-case-20261230/TITLE-CASE-METADATA-20261230.md` | 软件元数据 Title Case 问题登记与处理 |
 | `C:\Users\NSLC\Downloads\htmls\BitNet-DevDoc\index.html` | 面向 Owner 的功能验收文档网页主入口（`index.html`） |
 
 ## 历史记录（已移出仓库跟踪）
 
-以下文档反映当时状态，不再随代码更新。它们保留在本机 `.local/docs-archive-20261206/`、`.local/docs-archive-20261211/` 或 `.local/docs-archive-20261230/`，仓库内的最后快照见所注 git 提交（链接均已指向该提交）：
+以下文档反映当时状态，不再随代码更新。它们保留在本机 `.local/archive/docs-archive-20261206/`、`.local/archive/docs-archive-20261211/` 或 `.local/archive/docs-archive-20261230/`，仓库内的最后快照见所注 git 提交（链接均已指向该提交）：
 
 | 文档 | 状态 | 原内容 |
 | --- | --- | --- |
-| `dev/FEATURE-MATRIX.md` | 历史快照（2026-10-31 原始需求审查，非当前能力清单）；本机 `.local/docs-archive-20261230/FEATURE-MATRIX.md` | V1.0 原始需求覆盖与验证矩阵；最后快照见 [019a433](https://github.com/KJH-x/bitnet/blob/019a4334eecd546c1cbd3254920de60067e7811f/docs/dev/FEATURE-MATRIX.md) |
+| `dev/FEATURE-MATRIX.md` | 历史快照（2026-10-31 原始需求审查，非当前能力清单）；本机 `.local/archive/docs-archive-20261230/FEATURE-MATRIX.md` | V1.0 原始需求覆盖与验证矩阵；最后快照见 [019a433](https://github.com/KJH-x/bitnet/blob/019a4334eecd546c1cbd3254920de60067e7811f/docs/dev/FEATURE-MATRIX.md) |
 | `GUI.md` | 历史快照；见 `416d776` | 旧版 GUI 说明（Iced 0.14 / tiny-skia 时期），内容已并入 `dev/FRONTENDS.md` |
 | `GUI-SMOKE.md` | 历史快照；见 `416d776` | 一次性的图形冒烟检查步骤 |
 | `WINDOWS-FIRST-INSTALL-FEEDBACK.md` | 历史快照；见 `416d776` | 2026-11-16 的首次 Windows 安装反馈汇总 |
@@ -73,7 +73,7 @@ Windows 的[便捷模式](INSTALL.md#windows-便捷模式)列出单文件版、S
 | `DESIGN-AND-PROGRESS.md` | 历史初稿（本地未跟踪文件） | 目标与产品决策见根 `README.md`，排障设计来源见计划文档 `dev/PLANNED-ENCRYPTED-DIAGNOSTICS.md` |
 | `COMPATIBILITY-FINDINGS.md` | 历史调查（本地未跟踪文件） | 2026-12-06 调查初稿，相关结论已并入平台矩阵、凭据交付和验收状态 |
 | `CREDENTIAL-DELIVERY-before-implementation.md` | 历史设计稿（本地未跟踪文件） | Linux 双路径凭据交付实现前的设计稿 |
-| [0.2.7 及更早的验收状态](https://github.com/KJH-x/bitnet/blob/1ac08a2e3298c2212d1b5e4ad870205518cbdb1e/docs/dev/STATUS.md) | 历史快照 | 旧版验收状态；当前版本状态集中在 `dev/STATUS.md`，旧版记录另存于本机 `.local/docs-archive-20261211/` |
+| [0.2.7 及更早的验收状态](https://github.com/KJH-x/bitnet/blob/1ac08a2e3298c2212d1b5e4ad870205518cbdb1e/docs/dev/STATUS.md) | 历史快照 | 旧版验收状态；当前版本状态集中在 `dev/STATUS.md`，旧版记录另存于本机 `.local/archive/docs-archive-20261211/` |
 
 ## 每轮发包前的文档同步清单
 
@@ -86,7 +86,7 @@ Windows 的[便捷模式](INSTALL.md#windows-便捷模式)列出单文件版、S
 3. **`INSTALL.md` 与实际产物一致**：按 v0.3.7 已发布与开发分支未发版分栏标注安装模式、页面流程、MSI 数量与文件名（Client / ClientMachine / Service）、静默参数、Setup 与 `bitnet-maint` 的交接方式。
 4. **`dev/RELEASE.md` 证据段**：源码指纹、签名方式、产物清单、已失效的归档路径要么更新要么删除；历史构建证据与当前发布条件分节。
 5. **`dev/PLATFORM-PARITY.md`**：基线版本、逐行状态标签与平台支持状态；`dev/STATUS.md` 只引用它，不重复写矩阵；0.2.x 表只作历史快照。
-6. **历史快照收折**：不再维护 `dev/FEATURE-MATRIX.md` 当前矩阵；确需存档新的审查快照时写入本机 `.local/docs-archive-<日期>/`，并在「历史记录」表登记最后跟踪提交。`dev/STATUS.md` 的旧版本记录只进入历史附录。
+6. **历史快照收折**：不再维护 `dev/FEATURE-MATRIX.md` 当前矩阵；确需存档新的审查快照时写入本机 `.local/archive/docs-archive-<日期>/`，并在「历史记录」表登记最后跟踪提交。`dev/STATUS.md` 的旧版本记录只进入历史附录。
 7. **`LICENSES.md` 与 `docs/licenses/`**：依赖变化后重跑 `scripts/generate-notices.py`，并确认 `upstream-provenance.json` 的名称/版本/提交与 `Cargo.lock` 一致。
 8. **链接自检**：`README.md`、本文件、`docs/*.md`、`docs/dev/*.md` 中的相对链接和章节锚点都能打开；指向已归档文件的链接必须使用最后跟踪提交的绝对地址。
 9. **`dev/CREDENTIAL-DELIVERY.md`**：systemd 最低版本、双路径实现状态、helper 与 unit 的实际内容是否与代码一致；凭据失败时是否仍然报告就绪；实测记录标注版本与日期范围。

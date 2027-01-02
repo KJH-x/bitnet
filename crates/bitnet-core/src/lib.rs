@@ -1516,9 +1516,18 @@ pub enum Command {
         username: String,
         password: Secret,
         expected_network: String,
+        /// The submitting view warned that verification can sign out an active session.
+        allow_sign_out: bool,
     },
     AccountDelete {
         id: String,
+    },
+    LogoutAndDeleteAccount {
+        id: String,
+        expected_username: String,
+        expected_network: String,
+        expected_scope: Scope,
+        expected_revision: u64,
     },
     AccountSelect {
         id: String,

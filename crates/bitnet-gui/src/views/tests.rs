@@ -11,6 +11,7 @@ use iced::advanced::{
 struct AddressRows {
     rows: Vec<(String, Rectangle)>,
     scrollables: Vec<Rectangle>,
+    inputs: Vec<Rectangle>,
     horizontal_overflow: Vec<f32>,
     bottom: bool,
     scrolled: bool,
@@ -27,6 +28,15 @@ impl Operation for AddressRows {
         if value.starts_with("2001:db8:") {
             self.rows.push((value.to_owned(), bounds));
         }
+    }
+
+    fn text_input(
+        &mut self,
+        _: Option<&Id>,
+        bounds: Rectangle,
+        _: &mut dyn iced::advanced::widget::operation::TextInput,
+    ) {
+        self.inputs.push(bounds);
     }
 
     fn scrollable(
@@ -158,6 +168,7 @@ async fn selected_and_online_accounts_have_distinct_actions_and_delete_protectio
             let _ = app.update(Message::Ask(Confirmation::DeleteAccount {
                 id: id.into(),
                 unlock_at: None,
+                logout: None,
             }));
             let confirmation = app.confirmation.as_ref().unwrap();
             assert_eq!(
@@ -237,6 +248,33 @@ fn ipv6_host_adapter() -> bitnet_core::NetworkInterface {
 }
 
 #[test]
+fn ipv6_pending_policy_explains_unavailable_actions_once() {
+    let mut app = crate::tests::fixture();
+    for language in [Language::English, Language::Chinese] {
+        app.language = language;
+        let mut adapter = ipv6_host_adapter();
+        adapter.ipv6_config.trusted = false;
+        for binding in [Some(true), Some(false), None] {
+            adapter.ipv6_enabled = binding;
+            for editable in [true, false] {
+                let (caption, operable) = app.ipv6_maintenance_caption(&adapter, editable);
+                let pending = app.t("策略待刷新", "Policy pending refresh");
+                assert_eq!(caption.matches(pending).count(), 1);
+                assert!(!caption.contains(app.t("只读", "Read only")));
+                assert!(!operable);
+            }
+            adapter.ipv6_details.clear();
+        }
+        adapter.ipv6_config.trusted = true;
+        adapter.ipv6_enabled = Some(true);
+        let (restricted, operable) = app.ipv6_maintenance_caption(&adapter, false);
+        assert!(restricted.contains(app.t("只读", "Read only")));
+        assert!(!operable);
+        assert!(app.ipv6_maintenance_caption(&adapter, true).1);
+    }
+}
+
+#[test]
 fn ipv6_maintenance_checks_host_role_binding_and_current_address_source() {
     use bitnet_core::{Ipv6MaintenanceRole as Role, Ipv6Origin};
     let mut app = crate::tests::fixture();
@@ -274,7 +312,6 @@ fn ipv6_maintenance_checks_host_role_binding_and_current_address_source() {
     assert!(!ipv6_action_available(&adapter, &renew));
     adapter.ipv6_config.trusted = false;
     assert!(!ipv6_action_available(&adapter, &enable));
-    assert!(app.ipv6_address_summary(&adapter).contains("策略待刷新"));
     adapter.ipv6_config.trusted = true;
     adapter.ipv6_config.dhcp = Some(true);
     adapter.ipv6_enabled = Some(false);
@@ -417,6 +454,146 @@ async fn ipv6_mixed_source_controls_fit_compact_and_normal_widths() {
         &mut output,
     );
     assert!(output.labels.is_empty());
+}
+
+#[tokio::test]
+async fn quick_login_save_uses_the_warning_shown_before_a_new_session_started() {
+    let mut app = crate::tests::login_fixture();
+    app.snapshot.as_mut().unwrap().session.auth = AuthState::Unauthenticated;
+    let _ = app.update(Message::OpenQuickLogin);
+    let _ = app.update(Message::UsernameChanged("fixture-user".into()));
+    let _ = app.update(Message::PasswordChanged("fixture-password".into()));
+    let (_, verify) = app.quick_login_messages(app.quick_login.as_ref().unwrap());
+    app.snapshot.as_mut().unwrap().session.auth = AuthState::Authenticated;
+    let _ = app.update(verify.unwrap());
+    assert!(!app.busy);
+    assert!(app.credential_request.is_none());
+    assert!(app.notice.as_ref().is_some_and(|(error, _)| *error));
+    let (_, verify) = app.quick_login_messages(app.quick_login.as_ref().unwrap());
+    let _ = app.update(verify.unwrap());
+    assert!(app.credential_request == Some(CredentialRequest::VerifyQuickLogin));
+}
+
+#[tokio::test]
+async fn compact_quick_login_keeps_both_actions_visible_and_enter_never_saves() {
+    use iced::{advanced::widget::operation::focusable, keyboard};
+    let renderer = <iced::Renderer as Headless>::new(
+        renderer::Settings {
+            text_size: iced::Pixels(design::get().typography.body),
+            ..Default::default()
+        },
+        Some("vello-cpu"),
+    )
+    .await
+    .unwrap();
+    let size = Size::new(320., 262.);
+    let bounds = Rectangle::with_size(size);
+    let mut app = crate::tests::login_fixture();
+    app.dashboard.compact = true;
+    app.dashboard.size = Some(size);
+    let _ = app.update(Message::OpenQuickLogin);
+    let _ = app.update(Message::UsernameChanged("fixture-user".into()));
+    let _ = app.update(Message::PasswordChanged("fixture-password".into()));
+    for language in [Language::Chinese, Language::English] {
+        app.language = language;
+        for auth in [
+            AuthState::Unauthenticated,
+            AuthState::Unknown,
+            AuthState::Authenticated,
+        ] {
+            app.snapshot.as_mut().unwrap().session.auth = auth.clone();
+            let mut view = app.quick_login_view(app.quick_login.as_ref().unwrap());
+            let mut tree = Tree::empty();
+            tree.diff(view.as_widget_mut());
+            let node =
+                view.as_widget_mut()
+                    .layout(&mut tree, &renderer, &layout::Limits::new(size, size));
+            let mut ui = AddressRows::default();
+            view.as_widget_mut().operate(
+                &mut tree,
+                Layout::new(&node),
+                &bounds,
+                &renderer,
+                &mut ui,
+            );
+            let find = |caption: &str| {
+                ui.labels
+                    .iter()
+                    .find(|(s, _)| s == caption)
+                    .unwrap_or_else(|| panic!("missing {caption}"))
+                    .1
+            };
+            let once = find(app.t("单次登录", "Sign in once"));
+            let save = find(app.t("验证并保存", "Verify & save"));
+            let body = ui.scrollables[0];
+            assert_eq!(ui.inputs.len(), 2);
+            assert!(ui
+                .inputs
+                .iter()
+                .all(|input| input.y >= body.y
+                    && input.y + input.height <= body.y + body.height + 0.5));
+            assert!(once.y >= body.y + body.height && once.x + once.width < save.x);
+            assert!(save.x + save.width <= size.width && once.y == save.y);
+            assert!(once.height > 0. && save.height > 0. && save.y + save.height <= size.height);
+            assert_eq!(
+                ui.labels
+                    .iter()
+                    .any(|(s, _)| s.contains(app.t("远程桌面", "Remote Desktop"))),
+                auth != AuthState::Unauthenticated
+            );
+            let (_, verify) = app.quick_login_messages(app.quick_login.as_ref().unwrap());
+            assert!(
+                matches!(verify, Some(Message::AccountSave { allow_sign_out, .. })
+                if allow_sign_out == (auth != AuthState::Unauthenticated))
+            );
+
+            for id in ["quick-login-username", "quick-login-password"] {
+                view.as_widget_mut().operate(
+                    &mut tree,
+                    Layout::new(&node),
+                    &bounds,
+                    &renderer,
+                    &mut focusable::focus(Id::new(id)),
+                );
+                let mut bus = iced::advanced::shell::Bus::new();
+                view.as_widget_mut().update(
+                    &mut tree,
+                    &iced::Event::Keyboard(keyboard::Event::KeyPressed {
+                        key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        modified_key: keyboard::Key::Named(keyboard::key::Named::Enter),
+                        physical_key: keyboard::key::Physical::Code(keyboard::key::Code::Enter),
+                        location: keyboard::Location::Standard,
+                        modifiers: keyboard::Modifiers::empty(),
+                        text: None,
+                        repeat: false,
+                    }),
+                    Layout::new(&node),
+                    mouse::Cursor::Unavailable,
+                    &renderer,
+                    &mut iced::advanced::Shell::new(
+                        &iced::advanced::graphics::core::window::Headless,
+                        iced::advanced::shell::Waker::noop(),
+                        &mut bus,
+                    ),
+                    &bounds,
+                );
+                let mut messages = bus.drain();
+                let (message, _) = messages
+                    .next()
+                    .expect("Enter should submit the focused field");
+                assert!(messages.next().is_none());
+                if id == "quick-login-username" {
+                    assert!(matches!(message, Message::MoveFocus(false)));
+                } else if auth == AuthState::Authenticated {
+                    assert!(matches!(message, Message::IgnoreEnter));
+                } else {
+                    assert!(
+                        matches!(message, Message::TemporaryLogin { username, .. } if username == "fixture-user")
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[tokio::test]
@@ -670,6 +847,13 @@ async fn browser_detection_fits_the_network_panel_and_compact_dialog() {
         for expected in ["2/2", app.t("正常", "OK")] {
             assert!(restored.labels.iter().any(|(label, _)| label == expected));
         }
+        app.browser_detection_open = true;
+        let cached = inspect(app.shell(), size);
+        assert!(cached.labels.iter().any(|(label, _)| {
+            label == app.t("上次读取 2/2，正在更新", "Last read 2/2 · Updating…")
+        }));
+        assert!(cached.horizontal_overflow.iter().all(|width| *width <= 0.5));
+        app.browser_detection_open = false;
         app.browser_detection_scan = BrowserDetectionScan::Reading {
             previous: None,
             cached: None,

@@ -12,11 +12,28 @@
 | --- | --- | --- |
 | 已发布 | v0.3.7（标签 `2af2259`） | 桌面看板与浏览器诊断；功能与验证见[v0.3.7 已发布基线与功能](#v037-已发布基线与功能) |
 | 开发分支已提交 | `feat/account-failover-ui-release` 基线 `019a433` | 程序命名、桌面生命周期、便捷模式、账号接替、接口资格与最终回归；见[开发分支（基线 019a433）](#开发分支基线-019a433) |
-| 开发分支更新（未发版、未打包） | `019a433` + 2026-12-30 分支更新 | IPv6 策略统一与混合来源交互、浏览器单 worker 与缓存提交收紧、软件元数据 Title Case；见[开发分支更新 · 2026-12-30](#开发分支更新--2026-12-30) |
+| 开发分支已提交 | `8888409` | IPv6 策略统一与混合来源交互、浏览器单 worker 与缓存提交收紧、软件元数据 Title Case；见[开发分支更新 · 2026-12-30](#开发分支更新--2026-12-30) |
+| 工作区验证通过 | `8888409` 上的本地改动 | [首次使用与账号操作](#首次使用与账号操作) · 版本 0.3.7，开发预览 |
 | 计划未实施 | — | [三平台加密诊断包](PLANNED-ENCRYPTED-DIAGNOSTICS.md) |
 | 历史记录 | — | 收折于[历史记录（归档快照，非当前状态）](#历史记录归档快照非当前状态) 与 git 提交记录 |
 
-已发布 v0.3.7、开发分支基线 `019a433` 与当前开发分支的测试数字分别对应各自基线，互不替代。最新的本地要求清单与开发分支记录见 `.local/REVISIONS.md`、`.local/IPV6-POLICY-UNIFY-20261230.md`、`.local/TITLE-CASE-METADATA-20261230.md`。
+已发布 v0.3.7、开发分支基线 `019a433` 与当前开发分支的测试数字分别对应各自基线，互不替代。最新的本地要求清单与开发分支记录见 `.local/REVISIONS.md`、`.local/ipv6-policy-20261230/IPV6-POLICY-UNIFY-20261230.md`、`.local/title-case-20261230/TITLE-CASE-METADATA-20261230.md`。
+
+## 首次使用与账号操作
+
+2027-01-01，分支 `feat/account-failover-ui-release`。本节描述开发工作区，发布版仍为 v0.3.7。使用方式见[登录与账号管理](FRONTENDS.md#登录与账号管理)。
+
+| 用户任务 | 行为与保护 |
+| --- | --- |
+| 首次登录 | 320 × 262 下中英文登录框固定显示两种操作。密码框回车和「单次登录」直接提交手输凭据。网络变化时清空临时密码。未信任的网络使用已存凭据仍需单独授权。 |
+| 验证并保存 | 已登录或状态未知时说明连接中断风险。表单按离线状态提交后，若网关已有在线会话，引擎保留连接并提示刷新。 |
+| 删除账号 | 已选或已登录账号保留 5 秒等待。仅实际登录的目标提供「登出账号并删除」，默认仅删除保存的凭据。勾选时先复核目标和网络，暂停自动认证，确认网关已离线后才删除。凭据写入失败时尝试恢复原选择和切换顺序。 |
+| 停用自动切换 | 已启用的规则经确认才清除，取消保留编辑草稿。仅显示入口时直接隐藏。 |
+| 网络信息 | IPv6 策略待刷新提示只显示一次，维护条件和推荐规则保持原样。仅有浏览器缓存计数时，详情区分上次读取与本次更新。显示备选网卡时定位到含有新增项的页面，隐藏时返回原页。 |
+
+桌面端和后台配套更新。`VerifyAccount` 请求携带 `allow_sign_out`，`LogoutAndDeleteAccount` 使用单独的能力标记。下次发布说明需列明配套升级、单次登录行为和登出后自动认证暂停。
+
+Windows x64 上使用 Rust 1.98.1 离线执行工作区测试，441 项通过、0 项失败、8 项按配置跳过。跳过项包括主机 IPv6 对照、两项安装包测试、交互式桌面和四个 Iced MCP 文档示例。Clippy 全工作区所有目标以 `-D warnings` 通过。同步预览的 180 个文件一致，189 个场景共 378 幅中英文画面，376 组静态渲染的像素与文字坐标一致。离线检查覆盖 3,049 处按钮文字和 52 个重点控件。账号、网关和故障路径使用隔离模拟。真实校园网、跨屏缩放、输入法、提权维护与安装包另行验收。
 
 ## v0.3.7 已发布基线与功能
 
@@ -58,8 +75,8 @@
 - IPv6 策略统一：移除 `Dhcpv6Server` 依赖，平台在阻塞线程池中查询策略，查询期间路由选择与连接采样直接读缓存。按 30 秒 TTL（失败 10 秒重试）缓存 `Get-NetIPInterface` 的 `Dhcp`、`ManagedAddressConfiguration`、`RouterDiscovery` 并附带可信标记；核心新增 `Ipv6UpdatePolicy::evaluate` 与推荐/强制动作标志，GUI、TUI、维护预检、诊断与 PowerShell `Test-Ipv6Update` 共用规则。Invalid/过期地址按无全局处理；SLAAC 刷新与重置绑定合并为单一入口；混合来源管理页主色高亮失效来源、健康来源标为强制并提示会中断全部 IPv6 连接，诊断只显示单一建议动作；`ResetIpv6` 不再复用 `EnableIpv6` 结果。
 - 浏览器自动检查：改为单个常驻 worker + busy 状态，15 秒超时清除旧读数和报告，徽标显示「超时 / Timeout」，详情显示「检测耗时较长，仍在后台进行」，迟到结果丢弃；计数缓存只在真实会话、完整成功且仍处于 Reading 后由 UI 提交落盘。`has_dns_servers()` 保持“活跃且启用 IPv4/IPv6 的适配器任一地址族非空 DNS”语义并更新注释、界面与测试。
 - 软件元数据 Title Case：Windows VERSIONINFO 的 `FileDescription`、`CompanyName`、MSI `Manufacturer`/服务显示名、macOS 服务 RealName、Linux 包描述/Maintainer 与 Nix 描述统一 Title Case；`scripts/check-windows-dependencies.ps1` 同步校验每个描述。
-- 验证：`cargo test --workspace --locked --offline` 428 项通过、0 失败、8 项忽略（含 iced-mcp），渲染器另有 42 项通过，双语面板覆盖超时徽标溢出检查；`cargo fmt --all -- --check` 通过；x64、x86、ARM64 严格 Clippy（`-D warnings`）通过，ARM64 使用 VS Llvm `clang-cl`/`llvm-lib` 仅检查；扩展后的 `.local/checklist-20261230/ipv6-mock.py` 19 组通过；x64 Release 七个程序（`target/release`）通过 `scripts/check-windows-dependencies.ps1` 的描述/CompanyName/图标/依赖检查（`.local/build-release-ipv6.log`）。
-- 未验证：MSI/便携包重新生成、HTML 预览同步、隔离桌面和真实 UAC/续租/绑定切换仍待验证；具体证据见 `.local/REVISIONS.md`、`.local/IPV6-POLICY-UNIFY-20261230.md`、`.local/TITLE-CASE-METADATA-20261230.md` 与本段列出的日志。
+- 验证：`cargo test --workspace --locked --offline` 428 项通过、0 失败、8 项忽略（含 iced-mcp），渲染器另有 42 项通过，双语面板覆盖超时徽标溢出检查；`cargo fmt --all -- --check` 通过；x64、x86、ARM64 严格 Clippy（`-D warnings`）通过，ARM64 使用 VS Llvm `clang-cl`/`llvm-lib` 仅检查；扩展后的 `.local/archive/checklist-20261230/ipv6-mock.py` 19 组通过；x64 Release 七个程序（`target/release`）通过 `scripts/check-windows-dependencies.ps1` 的描述/CompanyName/图标/依赖检查（`.local/ipv6-policy-20261230/build-release-ipv6.log`）。
+- 未验证：MSI/便携包重新生成、HTML 预览同步、隔离桌面和真实 UAC/续租/绑定切换仍待验证；具体证据见 `.local/REVISIONS.md`、`.local/ipv6-policy-20261230/IPV6-POLICY-UNIFY-20261230.md`、`.local/title-case-20261230/TITLE-CASE-METADATA-20261230.md` 与本段列出的日志。
 
 ## 开发分支（基线 019a433）
 
@@ -131,7 +148,7 @@ v0.3.7 现有签名覆盖分发包。引擎启动验签已移出开发和验收�
 
 ## 历史记录（归档快照，非当前状态）
 
-以下内容为历史版本、阶段验收或已被替代的记录，保留当时文本与数字，不代表当前工作区、开发分支 HEAD 或已发布版本。旧版能力矩阵 `FEATURE-MATRIX.md` 已移至本机 `.local/docs-archive-20261230/`，git 中的最后快照见 `019a433`。
+以下内容为历史版本、阶段验收或已被替代的记录，保留当时文本与数字，不代表当前工作区、开发分支 HEAD 或已发布版本。旧版能力矩阵 `FEATURE-MATRIX.md` 已移至本机 `.local/archive/docs-archive-20261230/`，git 中的最后快照见 `019a433`。
 
 ### 浏览器自动检查初版记录（2026-12-30 早前工作区，已被替代）
 

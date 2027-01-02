@@ -102,13 +102,13 @@ fn observed_permission(
         .or(active_trust)
 }
 
-fn adapter_rows<'a>(
-    snapshot: &'a Snapshot,
-    interfaces: &[&'a NetworkInterface],
-) -> Vec<AdapterRow<'a>> {
+fn adapter_rows(snapshot: &Snapshot, show_alternates: bool) -> Vec<AdapterRow<'_>> {
     let settings = &snapshot.settings;
     let mut rows = Vec::new();
-    for &interface in interfaces {
+    for interface in &snapshot.interfaces {
+        if !show_alternates && optional_adapter(snapshot, interface) {
+            continue;
+        }
         let pinned_adapter = settings.interface_id.as_deref() == Some(interface.id.as_str());
         let pinned_ssid = settings
             .interface_ssid
@@ -174,6 +174,20 @@ fn adapter_rows<'a>(
         )
     });
     rows
+}
+
+fn adapter_capacity(height: f32) -> usize {
+    let d = design::get();
+    let row_height = d.networks.row_pad_y * 2.0 + 22.0;
+    let maximum_section_heads = 4.0;
+    let section_head_height = d.space.md * 2.0 + d.typography.meta + 4.0;
+    let reserved = 198.0
+        + if d.networks.group_by_kind {
+            maximum_section_heads * section_head_height
+        } else {
+            0.0
+        };
+    page_capacity(height, reserved, row_height, 12)
 }
 
 fn fitted_text<'a>(value: impl ToString, size: f32) -> Element<'a, Message> {
@@ -265,17 +279,38 @@ impl App {
         }
     }
 
-    pub(super) fn adapter_tools(&self) -> Element<'_, Message> {
+    pub(super) fn adapter_tools(&self, height: f32) -> Element<'_, Message> {
         let mut tools = row![].spacing(6).align_y(alignment::Vertical::Center);
         if !self.compact_dashboard() {
-            if let Some(toggle) = self.alternate_adapter_toggle() {
+            if let Some(toggle) = self.alternate_adapter_toggle(adapter_capacity(height)) {
                 tools = tools.push(toggle);
             }
         }
         tools.push(super::ips_eye_button(self.ips_revealed)).into()
     }
 
-    fn alternate_adapter_toggle(&self) -> Option<Element<'_, Message>> {
+    pub(crate) fn toggle_alternate_adapters(&mut self, capacity: usize) {
+        self.alternate_adapters = !self.alternate_adapters;
+        if !self.alternate_adapters {
+            self.network_offset = self.primary_adapter_offset;
+            return;
+        }
+        self.primary_adapter_offset = self.network_offset;
+        let Some(snapshot) = &self.snapshot else {
+            return;
+        };
+        // Page by rendered rows: one WLAN adapter may have several remembered SSIDs.
+        let rows = adapter_rows(snapshot, true);
+        let newly_visible = |row: &AdapterRow<'_>| optional_adapter(snapshot, row.interface);
+        let current = page_window(rows.len(), self.network_offset, capacity);
+        if !rows[current].iter().any(newly_visible) {
+            if let Some(first) = rows.iter().position(newly_visible) {
+                self.network_offset = page_window(rows.len(), first, capacity).start;
+            }
+        }
+    }
+
+    fn alternate_adapter_toggle(&self, capacity: usize) -> Option<Element<'_, Message>> {
         let snapshot = self.snapshot.as_ref()?;
         let count = alternate_count(snapshot);
         let label = if self.alternate_adapters {
@@ -290,7 +325,7 @@ impl App {
                     .height(Length::Fill)
                     .align_y(alignment::Vertical::Center),
             )
-            .on_press(Message::ToggleAlternateAdapters)
+            .on_press(Message::ToggleAlternateAdapters(capacity))
             .height(super::TOOLBAR_HEIGHT)
             .padding([0, 12])
             .style(design::bare_button)
@@ -321,11 +356,6 @@ impl App {
         let Some(snapshot) = &self.snapshot else {
             return card(text(self.t("尚未连接后台", "Engine disconnected"))).into();
         };
-        let interfaces: Vec<_> = snapshot
-            .interfaces
-            .iter()
-            .filter(|i| self.alternate_adapters || !optional_adapter(snapshot, i))
-            .collect();
         let widths = self.network_columns(size.width);
         let (use_width, type_width, state_width) = widths;
         let name_width = (size.width
@@ -360,19 +390,10 @@ impl App {
         .align_y(alignment::Vertical::Center)
         .padding([0.0, d.space.md]);
 
-        let networks = adapter_rows(snapshot, &interfaces);
+        let networks = adapter_rows(snapshot, self.alternate_adapters);
         let total = networks.len();
         let grouped = d.networks.group_by_kind;
-        let row_height = d.networks.row_pad_y * 2.0 + 22.0;
-        let maximum_section_heads = 4.0;
-        let section_head_height = d.space.md * 2.0 + d.typography.meta + 4.0;
-        let reserved = 198.0
-            + if grouped {
-                maximum_section_heads * section_head_height
-            } else {
-                0.0
-            };
-        let capacity = page_capacity(size.height, reserved, row_height, 12);
+        let capacity = adapter_capacity(size.height);
         let range = page_window(total, self.network_offset, capacity);
         let mut rows = column![].spacing(0.0);
         let mut previous_group = None;
@@ -435,7 +456,7 @@ impl App {
         }
 
         if self.compact_dashboard() {
-            if let Some(toggle) = self.alternate_adapter_toggle() {
+            if let Some(toggle) = self.alternate_adapter_toggle(capacity) {
                 content = content.push(toggle);
             }
         } else {
@@ -775,14 +796,7 @@ impl App {
                 heading =
                     heading.push(badge(self.t("当前网卡", "Active adapter"), design::success));
             }
-            let operable = editable
-                && ipv6_maintenance_target(adapter).is_some()
-                && adapter.ipv6_config.trusted;
-            let mut caption = self.ipv6_address_summary(adapter);
-            if !operable {
-                caption.push_str(" · ");
-                caption.push_str(self.ipv6_read_only_reason(adapter, editable));
-            }
+            let (caption, operable) = self.ipv6_maintenance_caption(adapter, editable);
             let mut entry = column![
                 heading,
                 text(caption)
@@ -806,26 +820,38 @@ impl App {
         card(body).into()
     }
 
-    fn ipv6_read_only_reason(&self, adapter: &NetworkInterface, editable: bool) -> &'static str {
+    pub(super) fn ipv6_maintenance_caption(
+        &self,
+        adapter: &NetworkInterface,
+        editable: bool,
+    ) -> (String, bool) {
         use bitnet_core::Ipv6MaintenanceRole::*;
-        if !adapter.up || adapter.ipv6_maintenance == Disconnected {
-            return self.t("未连接", "Disconnected");
-        }
-        if !editable {
-            return self.t("只读", "Read only");
-        }
+        let mut caption = self.ipv6_address_summary(adapter);
         if !adapter.ipv6_config.trusted {
-            return self.t("策略待刷新，只读", "Policy pending refresh · Read only");
+            caption.push_str(self.t(" · 策略待刷新", " · Policy pending refresh"));
         }
-        match adapter.ipv6_maintenance {
-            NoHost => self.t("无有效主机配置", "No usable host configuration"),
-            HostOnly => self.t("仅限主机内部网络", "Host-only network"),
-            Unsupported => self.t("接口类型仅供查看", "Read-only interface type"),
-            _ => self.t(
-                "网卡状态未确认，仅供查看",
-                "Adapter unconfirmed · Read only",
-            ),
-        }
+        let reason = if !adapter.up || adapter.ipv6_maintenance == Disconnected {
+            self.t("未连接", "Disconnected")
+        } else if !adapter.ipv6_config.trusted {
+            return (caption, false);
+        } else if !editable {
+            self.t("只读", "Read only")
+        } else if ipv6_maintenance_target(adapter).is_some() {
+            return (caption, true);
+        } else {
+            match adapter.ipv6_maintenance {
+                NoHost => self.t("无有效主机配置", "No usable host configuration"),
+                HostOnly => self.t("仅限主机内部网络", "Host-only network"),
+                Unsupported => self.t("接口类型仅供查看", "Read-only interface type"),
+                _ => self.t(
+                    "网卡状态未确认，仅供查看",
+                    "Adapter unconfirmed · Read only",
+                ),
+            }
+        };
+        caption.push_str(" · ");
+        caption.push_str(reason);
+        (caption, false)
     }
 
     pub(super) fn ipv6_address_summary(&self, adapter: &NetworkInterface) -> String {
@@ -849,9 +875,6 @@ impl App {
                 parts.push(self.t("来源未知", "Unknown source").into());
             } else if adapter.ipv6_enabled == Some(true) {
                 parts.push(self.t("无全局地址", "No global address").into());
-            }
-            if !adapter.ipv6_config.trusted {
-                parts.push(self.t("策略待刷新", "Policy pending refresh").into());
             }
             return parts.join(" · ");
         }
@@ -883,9 +906,6 @@ impl App {
             .all(|a| a.state != Ipv6AddressState::Unknown && !a.is_preferred())
         {
             parts.push(self.t("无首选地址", "No preferred address").into());
-        }
-        if !adapter.ipv6_config.trusted {
-            parts.push(self.t("策略待刷新", "Policy pending refresh").into());
         }
         parts.join(" · ")
     }
@@ -1171,6 +1191,50 @@ mod tests {
     use bitnet_core::{NetworkPermission, Scope};
 
     #[test]
+    fn showing_other_adapters_reveals_a_new_row_and_hiding_restores_the_primary_page() {
+        let mut app = crate::tests::login_fixture();
+        app.page = Page::Networks;
+        let snapshot = app.snapshot.as_mut().unwrap();
+        // Both active and pinned virtual adapters are already visible before expansion.
+        snapshot.interfaces[0].alternate_adapter = true;
+        for (index, id, alternate) in [(6, "other", true), (7, "wired", false), (8, "pin", true)] {
+            let mut adapter = snapshot.interfaces[0].clone();
+            adapter.index = index;
+            adapter.id = id.into();
+            adapter.alternate_adapter = alternate;
+            snapshot.interfaces.push(adapter);
+        }
+        snapshot.settings.interface_id = Some("pin".into());
+        app.draft.settings.interface_id = Some("pin".into());
+        let ids = |show| {
+            adapter_rows(snapshot, show)
+                .into_iter()
+                .map(|row| row.interface.id.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(false), ["pin", "ethernet", "wired"]);
+        assert_eq!(ids(true), ["pin", "ethernet", "wired", "other"]);
+
+        let capacity = adapter_capacity(262.);
+        assert_eq!(capacity, 1);
+        let _ = app.update(Message::NetworkPage(1));
+        let _ = app.update(Message::ToggleAlternateAdapters(capacity));
+        assert!(app.alternate_adapters);
+        assert_eq!(app.network_offset, 3);
+        let _ = app.update(Message::NetworkPage(0));
+        let _ = app.update(Message::ToggleAlternateAdapters(capacity));
+        assert!(!app.alternate_adapters);
+        assert_eq!(app.network_offset, 1);
+
+        // Page two already contains the new row when it can fit two entries.
+        let _ = app.update(Message::NetworkPage(2));
+        let _ = app.update(Message::ToggleAlternateAdapters(2));
+        assert_eq!(app.network_offset, 2);
+        assert_eq!(app.draft.settings.interface_id.as_deref(), Some("pin"));
+        assert!(!app.draft.dirty);
+    }
+
+    #[test]
     fn remembered_ssid_keeps_its_pin_and_permission_without_trusting_the_live_network() {
         let mut snapshot = Snapshot::new(Scope::User);
         let wlan: NetworkInterface = serde_json::from_value(serde_json::json!({
@@ -1205,7 +1269,8 @@ mod tests {
                 ssid: remembered.ssid,
                 allowed: true,
             });
-        let rows = adapter_rows(&snapshot, &[&wlan]);
+        snapshot.interfaces.push(wlan);
+        let rows = adapter_rows(&snapshot, false);
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].ssid, Some("Remembered"));
         assert_eq!(rows[0].permission, Some(true));

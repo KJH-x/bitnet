@@ -44,30 +44,48 @@ impl Engine {
         Ok(())
     }
 
+    pub(super) fn remove_from_traffic_order(settings: &mut Settings, id: &str) -> bool {
+        let Some(rule) = settings.traffic_switch.as_mut() else {
+            return false;
+        };
+        let previous_len = rule.order.len();
+        rule.order.retain(|key| key != id);
+        if previous_len == rule.order.len() {
+            return false;
+        }
+        if rule.order.len() < 2 {
+            settings.traffic_switch = None;
+        }
+        true
+    }
+
     // Credentials and settings are separate files. Revoke the old identity
     // before replacing a vault entry, including when a deleted id is reused.
     pub(super) fn detach_traffic_identity(
         &mut self,
         id: &str,
-        new_username: Option<&str>,
+        new_username: &str,
     ) -> Result<(), AppError> {
-        let Some(mut rule) = self.snapshot.settings.traffic_switch.clone() else {
-            return Ok(());
-        };
-        if !rule.order.iter().any(|key| key == id)
+        if self.snapshot.settings.traffic_switch.is_none()
             || self
                 .accounts
                 .iter()
-                .any(|a| a.id == id && Some(a.username.as_str()) == new_username)
+                .any(|a| a.id == id && a.username == new_username)
         {
             return Ok(());
         }
-        rule.order.retain(|key| key != id);
         let mut settings = self.snapshot.settings.clone();
-        settings.traffic_switch = (rule.order.len() >= 2).then_some(rule);
+        if !Self::remove_from_traffic_order(&mut settings, id) {
+            return Ok(());
+        }
         settings.revision = settings.revision.saturating_add(1);
         persistence::write_settings(&self.paths.config_file, &settings)?;
         self.snapshot.settings = settings;
+        self.record_traffic_detachment(id);
+        Ok(())
+    }
+
+    pub(super) fn record_traffic_detachment(&self, id: &str) {
         self.event(
             "traffic_switch",
             if self.snapshot.settings.traffic_switch.is_some() {
@@ -78,7 +96,6 @@ impl Engine {
             Some(id),
             None,
         );
-        Ok(())
     }
 
     // Gateway sessions identify users by username, never by a locally assigned id.

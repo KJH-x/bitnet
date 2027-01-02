@@ -19,7 +19,7 @@ $dotnetRoot=Join-Path $tools 'dotnet-9.0.300'
 if (-not (Test-Path "$dotnetRoot\dotnet.exe")) {throw 'Run scripts/bootstrap-tools.ps1 -DotnetOnly first'}
 $env:DOTNET_ROOT=$dotnetRoot
 $env:PATH="$dotnetRoot;$env:PATH"
-$env:NUGET_PACKAGES=Join-Path $root '.local\nuget-wix'
+$env:NUGET_PACKAGES=Join-Path $root '.local\tools\nuget-wix'
 $build=Join-Path $source 'build'
 New-Item -ItemType Directory -Force "$build\artifacts","$build\native\dutil","$build\native\wixnative" | Out-Null
 # Only this isolated checkout is adapted. Source dependencies replace published WiX packages.

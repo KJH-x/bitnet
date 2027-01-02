@@ -908,16 +908,7 @@ impl App {
             layers = layers.push(layer(self.network_prompt_dialog(prompt), covered));
         }
         if let Some(draft) = &self.quick_login {
-            layers = layers.push(layer(
-                self.dialog(
-                    self.t("登录校园账号", "Sign in to campus account"),
-                    self.quick_login_view(draft),
-                    Message::Cancel,
-                    NARROW,
-                    None,
-                ),
-                covered,
-            ));
+            layers = layers.push(layer(self.quick_login_view(draft), covered));
         }
         if let Some(dialog) = settings_dialog {
             layers = layers.push(layer(dialog, covered));
@@ -1019,6 +1010,10 @@ impl App {
             Message::Navigate(Page::Dashboard | Page::Diagnostics)
         );
         let footer: Option<Element<'_, Message>> = match &close {
+            Message::Cancel => self
+                .quick_login
+                .as_ref()
+                .map(|draft| self.quick_login_actions(draft)),
             Message::AccountCancel => Some(self.add_account_actions()),
             Message::TrafficOpen(false) => self
                 .traffic_editor
@@ -1357,7 +1352,7 @@ impl App {
             width,
             match self.page {
                 Page::Networks if self.network_section == NetworkSection::Adapters => {
-                    Some(self.adapter_tools())
+                    Some(self.adapter_tools(size.height))
                 }
                 Page::Logs => Some(
                     row![
@@ -2220,66 +2215,103 @@ impl App {
         card(details).into()
     }
 
+    fn quick_login_warns_about_sign_out(&self) -> bool {
+        !self.snapshot_current
+            || self
+                .snapshot
+                .as_ref()
+                .is_none_or(|snapshot| snapshot.session.auth != AuthState::Unauthenticated)
+    }
+
+    fn quick_login_messages(&self, draft: &AccountDraft) -> (Option<Message>, Option<Message>) {
+        let username = draft.username.trim();
+        if self.busy || !self.snapshot_current || username.is_empty() || draft.password.is_empty() {
+            return (None, None);
+        }
+        let Some(snapshot) = &self.snapshot else {
+            return (None, None);
+        };
+        let Some((network, _)) = confirmation_target(snapshot) else {
+            return (None, None);
+        };
+        let once =
+            (snapshot.session.auth != AuthState::Authenticated).then(|| Message::TemporaryLogin {
+                expected_network: network.clone(),
+                username: username.to_owned(),
+            });
+        let verify = Message::AccountSave {
+            expected_network: network,
+            allow_sign_out: self.quick_login_warns_about_sign_out(),
+        };
+        (once, Some(verify))
+    }
+
+    fn quick_login_actions(&self, draft: &AccountDraft) -> Element<'_, Message> {
+        let (once, verify) = self.quick_login_messages(draft);
+        row![
+            action_button(self.t("单次登录", "Sign in once"), 128.0)
+                .on_press_maybe(once)
+                .style(design::solid),
+            action_button(self.t("验证并保存", "Verify & save"), 128.0)
+                .on_press_maybe(verify)
+                .style(design::bare_button),
+        ]
+        .spacing(design::get().space.sm)
+        .into()
+    }
+
     fn quick_login_view<'a>(&'a self, draft: &'a AccountDraft) -> Element<'a, Message> {
         let editable = !self.busy;
-        let can_submit = editable
-            && self.snapshot_current
-            && !draft.username.trim().is_empty()
-            && !draft.password.is_empty();
-        let verify = can_submit
-            .then(|| self.snapshot.as_ref().and_then(confirmation_target))
-            .flatten()
-            .map(|(fingerprint, _)| Message::AccountSave(fingerprint));
-        column![
-            input(self.t("校园账号", "Campus username"), &draft.username)
+        let (once, _) = self.quick_login_messages(draft);
+        let mut body = column![
+            input(self.t("校园账号", "Username"), &draft.username)
                 .id("quick-login-username")
                 .on_input_maybe(editable.then_some(Message::UsernameChanged))
                 .on_submit_maybe(editable.then_some(Message::MoveFocus(false)))
                 .padding(10),
             row![
-                input(
-                    self.t("校园网密码", "Campus network password"),
-                    &draft.password
-                )
-                .secure(!self.password_visible())
-                .on_input_maybe(editable.then_some(Message::PasswordChanged))
-                .on_submit(if can_submit {
-                    Message::TemporaryLogin
-                } else {
-                    Message::IgnoreEnter
-                })
-                .padding(10)
-                .width(Length::Fill),
+                input(self.t("密码", "Password"), &draft.password)
+                    .id("quick-login-password")
+                    .secure(!self.password_visible())
+                    .on_input_maybe(editable.then_some(Message::PasswordChanged))
+                    .on_submit(once.unwrap_or(Message::IgnoreEnter))
+                    .padding(10)
+                    .width(Length::Fill),
                 eye_button(self.password_visible()),
             ]
             .spacing(design::get().space.xs)
             .align_y(alignment::Vertical::Center),
-            column![
-                text(self.t(
-                    "验证并保存会先退出当前登录。",
-                    "Verify and save signs out of the current account first.",
-                ))
-                .size(12),
-                text(self.t(
-                    "账号或密码有误可能导致远程桌面断开。",
-                    "An incorrect username or password could disconnect Remote Desktop.",
-                ))
-                .size(12),
-            ]
-            .spacing(design::get().space.xs),
-            row![
-                action_button(self.t("单次登录", "Sign in once"), 128.0)
-                    .on_press_maybe(can_submit.then_some(Message::TemporaryLogin))
-                    .style(design::bare_button),
-                action_button(self.t("验证并保存", "Verify and save"), 128.0)
-                    .on_press_maybe(verify)
-                    .style(design::solid),
-            ]
-            .spacing(10)
-            .wrap(),
         ]
-        .spacing(13)
-        .into()
+        .spacing(design::get().card.gap);
+        if self
+            .snapshot
+            .as_ref()
+            .and_then(confirmation_target)
+            .is_none()
+        {
+            body = body.push(
+                text(self.t(
+                    "请先连接校园网，或在「网络」中选择网卡。",
+                    "Connect to the campus network or choose an adapter under Network.",
+                ))
+                .size(12),
+            );
+        } else if self.quick_login_warns_about_sign_out() {
+            body = body.push(
+                text(self.t(
+                    "验证并保存可能中断当前登录和远程桌面。",
+                    "Verify & save may interrupt your session and Remote Desktop.",
+                ))
+                .size(12),
+            );
+        }
+        self.dialog(
+            self.t("登录校园网", "Campus sign-in"),
+            body.into(),
+            Message::Cancel,
+            NARROW,
+            None,
+        )
     }
 
     fn accounts_view(&self, size: Size) -> Element<'_, Message> {
@@ -2389,6 +2421,7 @@ impl App {
                         Message::Ask(Confirmation::DeleteAccount {
                             id: item.id.clone(),
                             unlock_at: None,
+                            logout: None,
                         }),
                         30.0,
                     )
@@ -2425,7 +2458,10 @@ impl App {
         ready
             .then(|| self.snapshot.as_ref().and_then(confirmation_target))
             .flatten()
-            .map(|(fingerprint, _)| Message::AccountSave(fingerprint))
+            .map(|(expected_network, _)| Message::AccountSave {
+                expected_network,
+                allow_sign_out: true,
+            })
     }
     fn add_account_actions(&self) -> Element<'_, Message> {
         let d = design::get();
@@ -3397,11 +3433,14 @@ impl App {
                 self.ipv6_repair_confirmation(&request.action),
             ),
             Confirmation::DeleteProfile(_) => (self.t("删除保存的认证环境？", "Delete this authentication profile?"), self.t("删除该环境快照，不删除账号密码。实际使用的认证目标和当前会话由引擎按统一规则处理。", "Remove this saved profile without deleting account passwords. The engine applies its shared rules to the active configuration and session.")),
-            Confirmation::LoginOnce => (self.t("确认单次使用已存账号？", "Use saved account once?"), self.t("确认当前网络和认证目标由你信任。本次操作会发送认证材料，但不会保存长期网络信任；后续自动认证仍需明确“信任当前网络”。HTTP 门户无法提供加密的服务器身份保证。", "Confirm that you trust this network and authentication endpoint. This sends authentication material once without saving network trust. Automatic authentication still requires trusting the network. An HTTP portal provides no cryptographic server identity guarantee.")),
-            Confirmation::TemporaryLogin { .. } => (self.t("确认单次登录？", "Sign in once?"), self.t("请确认网卡和认证服务器属于校园网。凭据只用于此次登录。", "Confirm the adapter and authentication server belong to the campus network. Your credentials are used for this sign-in only.")),
+            Confirmation::LoginOnce => (self.t("确认单次使用已存账号？", "Use saved account once?"), self.t("仅授权在此网络登录一次，自动登录仍需信任此网络。", "Allow one sign-in on this network. Automatic sign-in requires network trust.")),
             Confirmation::EnableAutomatic { .. } => (self.t("信任当前网络并启用自动认证？", "Trust this network and enable automatic authentication?"), self.t("BITNET将会主动对此网络尝试自动登录", "BITNET will actively try automatic sign-in on this network.")),
             Confirmation::SwitchAccount(_) => unreachable!(),
             Confirmation::Logout => (self.t("确认注销校园网？", "Disconnect the campus session?"), self.t("可能影响共享这个认证会话的设备。注销后自动认证保持暂停，直到你主动恢复。", "Devices sharing this session may lose connectivity. Automatic authentication stays paused until you resume it.")),
+            Confirmation::DisableTraffic => (
+                self.t("停用自动切换？", "Disable auto-switch?"),
+                self.t("已保存的账号及当前连接保持不变。", "Your saved accounts and current connection will stay the same."),
+            ),
             Confirmation::ForceLogin => (self.t("强制重新认证？", "Force reauthentication?"), self.t("将执行完整的重新认证流程，可能影响共享连接。", "A full reauthentication may affect devices sharing this connection.")),
             Confirmation::DeleteAccount { unlock_at: Some(_), .. } => (
                 self.t("删除正在使用的账号？", "Delete an account in use?"),
@@ -3456,10 +3495,6 @@ impl App {
             .font(design::family_medium())
             .width(Length::Fill)]
         .align_y(alignment::Vertical::Center);
-        let show_gateway = matches!(
-            confirmation,
-            Confirmation::TemporaryLogin { .. } | Confirmation::LoginOnce
-        );
         let heading = if matches!(confirmation, Confirmation::SwitchAccount(_)) {
             heading.push(
                 button(container(text(self.t("关闭", "Close")).size(12)).center_y(TOOLBAR_HEIGHT))
@@ -3468,8 +3503,6 @@ impl App {
                     .on_press_maybe((!self.busy).then_some(Message::Cancel))
                     .style(design::bare_button),
             )
-        } else if show_gateway {
-            heading.push(ips_eye_button(self.ips_revealed))
         } else {
             heading
         };
@@ -3480,6 +3513,23 @@ impl App {
                     .size(d.typography.body)
                     .wrapping(text::Wrapping::WordOrGlyph),
             );
+        }
+        if let Confirmation::DeleteAccount {
+            id,
+            logout,
+            unlock_at: Some(_),
+        } = confirmation
+        {
+            if let Some(target) = logout.clone().or_else(|| self.logout_target(id)) {
+                contents = contents.push(
+                    checkbox(logout.is_some())
+                        .label(self.t("登出账号并删除", "Sign out and delete"))
+                        .text_size(d.typography.body)
+                        .on_toggle(move |checked| {
+                            Message::LogoutOnDelete(checked.then(|| target.clone()))
+                        }),
+                );
+            }
         }
         if let Confirmation::Ipv6Repair(request) = confirmation {
             if let Some(name) = &request.adapter_name {
@@ -3503,21 +3553,11 @@ impl App {
                 text(format!("{} · {}", source, format_log_size(*bytes))).size(d.typography.body),
             );
         }
-        if show_gateway || matches!(confirmation, Confirmation::EnableAutomatic { .. }) {
+        if matches!(
+            confirmation,
+            Confirmation::LoginOnce | Confirmation::EnableAutomatic { .. }
+        ) {
             contents = contents.push(self.network_facts_line());
-        }
-        if show_gateway {
-            if let Some(snapshot) = &self.snapshot {
-                contents = contents.push(
-                    row![
-                        text(self.t("认证服务器", "Authentication server")).size(d.typography.body),
-                        ip_chip(&snapshot.settings.gateway.base_url, self.address_visible()),
-                    ]
-                    .spacing(d.space.md)
-                    .align_y(alignment::Vertical::Center)
-                    .wrap(),
-                );
-            }
         }
 
         iced::widget::mouse_area(
@@ -3532,8 +3572,7 @@ impl App {
                                         button(text(
                                             if matches!(
                                                 confirmation,
-                                                Confirmation::TemporaryLogin { .. }
-                                                    | Confirmation::EnableAutomatic { .. }
+                                                Confirmation::EnableAutomatic { .. }
                                                     | Confirmation::LoginOnce
                                             ) {
                                                 self.t("上一步", "Back")
@@ -3545,7 +3584,9 @@ impl App {
                                         .padding([d.space.xs + 2.0, d.space.md])
                                         .style(design::bare_button),
                                         button(match confirmation {
-                                            Confirmation::TemporaryLogin { .. } =>
+                                            Confirmation::DisableTraffic =>
+                                                self.t("停用并隐藏", "Disable and hide"),
+                                            Confirmation::LoginOnce =>
                                                 self.t("确认登录", "Sign in"),
                                             Confirmation::ClearLogs { .. } =>
                                                 self.t("清除日志", "Clear logs"),
@@ -3566,7 +3607,7 @@ impl App {
                                                 && !confirmation.is_locked()
                                                 && (!matches!(
                                                     confirmation,
-                                                    Confirmation::TemporaryLogin { .. }
+                                                    Confirmation::LoginOnce
                                                 ) || self.snapshot_current))
                                                 .then_some(Message::Confirm)
                                         )
@@ -3576,7 +3617,18 @@ impl App {
                                     .spacing(10)
                                     .wrap(),
                                 )
-                                .spacing(12),
+                                .spacing(
+                                    if self.dashboard.compact
+                                        && matches!(
+                                            confirmation,
+                                            Confirmation::DeleteAccount { .. }
+                                        )
+                                    {
+                                        6
+                                    } else {
+                                        12
+                                    },
+                                ),
                         )
                         .padding(iced::Padding {
                             right: 12.,
@@ -3585,7 +3637,7 @@ impl App {
                     ))
                     .padding(design::get().card.pad)
                     .style(design::elevated)
-                    .width(Length::Fill.max(if show_gateway { WIDE } else { NARROW })),
+                    .width(Length::Fill.max(NARROW)),
                 )
                 .on_press(Message::IgnoreEnter),
             )

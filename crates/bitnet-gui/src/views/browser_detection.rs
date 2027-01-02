@@ -161,6 +161,17 @@ impl App {
         }
         if let Some(report) = self.browser_detection_current_report() {
             content = content.push(self.browser_detection_report(report));
+        } else if let BrowserDetectionScan::Reading {
+            cached: Some((readable, detected)),
+            ..
+        } = self.browser_detection_scan
+        {
+            let status = if self.english() {
+                format!("Last read {readable}/{detected} · Updating…")
+            } else {
+                format!("上次读取 {readable}/{detected}，正在更新")
+            };
+            content = content.push(text(status).size(d.typography.body));
         }
         self.dialog(
             self.t("浏览器探测", "Browser detection"),

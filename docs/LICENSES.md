@@ -36,7 +36,7 @@ GUI 内嵌 Adobe Source Han Sans SC 2.001 的 Regular 与 Medium 子集，原始
 Linux Lite 与 legacy-system 静态链接 Cargo 锁定的 OpenSSL 源码。许可生成器读取 `openssl-src` 中对应版本的原始许可证，并记录版本和源路径。Full 从构建环境中收录系统 OpenSSL 的许可，例如在项目中保留已提取的原始文件后：
 
 ```text
-python scripts/generate-notices.py --target x86_64-unknown-linux-gnu --output-dir build/licenses/linux-amd64 --extra-license OpenSSL=.local/linux-openssl/OpenSSL-COPYRIGHT.txt --extra-license OpenSSL-Apache-2.0=.local/linux-openssl/OpenSSL-APACHE-2.0.txt --strict
+python scripts/generate-notices.py --target x86_64-unknown-linux-gnu --output-dir build/licenses/linux-amd64 --extra-license OpenSSL=.local/tools/linux-openssl/OpenSSL-COPYRIGHT.txt --extra-license OpenSSL-Apache-2.0=.local/tools/linux-openssl/OpenSSL-APACHE-2.0.txt --strict
 ```
 
 `--extra-license [LABEL=]PATH` 可重复使用，额外文本也按原字节计算哈希；未提供的版本/SPDX 不会猜测。打包时应依据实际链接库及版本检查这些来源。OpenSSL 的开发包版权文件可能是指向运行库文档的相对符号链接，应读取其真实目标，不能把 Windows 上不可读的零字节链接当作版权原文。
